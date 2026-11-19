@@ -41,6 +41,9 @@
 #include "vk_fsr3.h"          // (retire old FSR 3.1 images after leaving its upscaler)
 #include "status_line.h"
 #include "vk_reflex.h"
+#ifdef TRACY_ENABLE
+#include "../../host/hos_tracy.h"   // (HOOKSHOT_TRACY: the profiler's zones; nothing in any other build)
+#endif
 #include "vk_antilag.h"
 #include "vk_draw.h"
 #include "vk_dump.h"
@@ -73,6 +76,7 @@
 #include "vk_programs.h"
 #include "readback_late.h"
 #include "hold_gpu.h"   // (hookshot: sync_watch's rule for queues stopped past hold_ms)
+#include "frame_overlap.h"   // (hookshot: when the game's frame wait is answered, and where the presents are made)
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
 
 namespace mkwvk {
@@ -274,6 +278,9 @@ std::atomic<uint64_t> q_values{0};   // the fence values handed out (a submit or
 // sibling = the reserved core itself (shares it with the replay thread), or a hex mask; unset: not pinned
 const bool rec_thread_hook = (::mkwvk::rec::g_thread_start_hook = [] {
     SetThreadDescription(GetCurrentThread(), L"mkw_vk recorder");
+#ifdef TRACY_ENABLE
+    HT_THREAD_NAME("mkw_vk recorder");
+#endif
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     const char* pin = getenv("RX_VK_RECORDER_PIN");
     if (!pin || !*pin) return;
@@ -351,6 +358,9 @@ int recording_index = 0;
 
 /// (a recording slot's last submit done: before it is used again)
 void recording_wait(Recording& r) {
+#ifdef TRACY_ENABLE
+    HT_WAIT(ht_w, "recording_wait");
+#endif
     if (!r.submitted) return;
     FpsRtWait rt_wait(fps_stats::kRtGpu);   // (the FPS counter's render lane)
     if (r.batch) {
@@ -531,6 +541,9 @@ void queue_flush_locked() {   // (dev.present_mu held)
     pend_held.store(false, std::memory_order_release);
 }
 void queue_flush() {
+#ifdef TRACY_ENABLE
+    HT_SCOPE("queue_flush");
+#endif
     std::lock_guard lk(dev.present_mu);
     queue_flush_locked();
 }
@@ -704,21 +717,26 @@ void gpu_tail_compute(uint64_t v, double period) {   // (ts_mu held)
 }
 std::deque<uint64_t> ts_blit_seqs;   // (the submission count at each blit)
 uint64_t ts_seq_submitted, ts_seq_collected;
+// (frame overlap, below with the render thread: what each recording did, and the GPU's time between recordings)
+void fo_recording_begin(const Recording& r);
+void fo_recording_end(const Recording& r);
+void fo_collect(const Recording& r, const uint64_t* t);
 void gpu_time_collect(Recording& r) {
-    if (!ts_pool || !ts_pending[r.slot]) return;
+    if (!ts_pool || !ts_pending[r.slot]) return fo_collect(r, nullptr);
     ts_pending[r.slot] = false;
     const bool up = ts_up_pending[r.slot];
     ts_up_pending[r.slot] = false;
     uint64_t t[4] = {0, 0, 0, 0};
     if (vkGetQueryPoolResults(dev.device, ts_pool, 4 * r.slot + 2, 2, sizeof t[0] * 2, t + 2, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
-        return;
+        return fo_collect(r, nullptr);
     if (up && vkGetQueryPoolResults(dev.device, ts_pool, 4 * r.slot, 2, sizeof t[0] * 2, t, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
         t[0] = t[1] = 0;
-    if (t[3] <= t[2]) return;
+    if (t[3] <= t[2]) return fo_collect(r, nullptr);
     const double period = (double)dev.props.limits.timestampPeriod;
     const int64_t ns = (int64_t)((t[3] - t[2]) * period);
     st_gpu_ns += ns;
     st_gpu_max_ns = std::max(st_gpu_max_ns, ns);
+    fo_collect(r, t + 2);   // (frame overlap: the recording's command buffer, t[2] and t[3] here)
     if (t[1] > t[0]) st_gpu_up_ns += (int64_t)((t[1] - t[0]) * period);
     const uint64_t start = t[0] && t[0] < t[2] ? t[0] : t[2], end = std::max(t[1], t[3]);
     if (ts_last_end && start > ts_last_end && (start - ts_last_end) * period < 2e9) {   // (in order on the one queue; a gap)
@@ -928,6 +946,7 @@ int64_t gpu_time_ns() { return st_gpu_ns; }
 int64_t slot_wait_ns() { return st_wait_ns; }
 namespace {
 void gpu_time_begin(Recording& r) {
+    fo_recording_begin(r);   // (at every recording's start: begin_recording)
     if (!ts_pool) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -984,6 +1003,7 @@ void tl_gpu_dump(int64_t t0_ns) {
     logf("vk: tl gpu end");
 }
 void gpu_time_end(Recording& r, bool uploads = false) {
+    fo_recording_end(r);   // (at every recording's end, right before its submit: submit_recording)
     if (!ts_pool) return;
     vkCmdWriteTimestamp2(r.upload, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, ts_pool, 4 * r.slot + 1);
     vkCmdWriteTimestamp2(r.cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, ts_pool, 4 * r.slot + 3);
@@ -1444,6 +1464,9 @@ void host_read_barrier(VkCommandBuffer cmd) {
     vkCmdPipelineBarrier2(cmd, &d);
 }
 void submit_recording(Recording& r, bool signal_value = true, uint64_t signal_at = 0) {
+#ifdef TRACY_ENABLE
+    HT_SCOPE("submit_recording");
+#endif
     occ_part_lo = UINT64_MAX, occ_part_hi = 0;   // (RX_VK_OCC_COPY: copied only if occ_copy_part did, else read from the pool)
     draw_flush_recording(r.slot);
     const bool uploads = texture_uploads_recorded();
@@ -2072,47 +2095,69 @@ bool ub_read(uint64_t addr, void* dst, uint64_t n) {
 
 namespace {
 
-/// The recording's uniform updates into guest memory (after its draws: the ones that came after an update read
-/// their overlay copies)
-/// The updates [first, end) of `ups` as writes that do not overlap, each given to write(dst, bytes, size): sorted by address, the
-/// ones whose bytes overlap are composed here in stream order into one write over their union (every byte of it is some update's:
-/// overlapping ranges chain), and the others are written as they are. Two vkCmdUpdateBuffer of the same bytes with no barrier
-/// between them may land in either order (the validation layer's sync check: SYNC-HAZARD-WRITE-AFTER-WRITE, ~70 a frame in Kokiri
-/// Forest: the game updates one uniform block many times a recording); disjoint writes need no order, and no barrier is added
-template <class Updates, class Write>
-void ub_disjoint_writes(const Updates& ups, size_t first, size_t end, Write&& write) {
-    thread_local std::vector<size_t> order;
-    thread_local std::vector<uint8_t> merged;
-    order.clear();
-    for (size_t i = first; i < end; i++)
-        if (!ups[i].bytes.empty()) order.push_back(i);
-    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return ups[a].dst != ups[b].dst ? ups[a].dst < ups[b].dst : a < b; });
-    for (size_t g = 0; g < order.size();) {
-        const uint64_t lo = ups[order[g]].dst;
-        uint64_t hi = lo + ups[order[g]].bytes.size();
-        size_t e = g + 1;
-        while (e < order.size() && ups[order[e]].dst < hi) hi = std::max<uint64_t>(hi, ups[order[e]].dst + ups[order[e]].bytes.size()), e++;
-        if (e == g + 1) {
-            write(lo, ups[order[g]].bytes.data(), (uint64_t)ups[order[g]].bytes.size());
-        } else {
-            std::sort(order.begin() + g, order.begin() + e);   // (stream order: the later bytes win)
-            merged.assign(hi - lo, 0);
-            for (size_t k = g; k < e; k++) std::memcpy(merged.data() + (ups[order[k]].dst - lo), ups[order[k]].bytes.data(), ups[order[k]].bytes.size());
-            write(lo, merged.data(), hi - lo);
-        }
-        g = e;
-    }
+/// (hookshot) Uniform updates on their way into one import's buffer as ONE copy from the recording's stream: its regions, and
+/// the destination's bytes they hold (sorted, none overlapping another: a copy's regions may not overlap in the destination,
+/// and two updates of the same bytes have to land in stream order)
+struct UbBatch {
+    VkBuffer src = VK_NULL_HANDLE, dst = VK_NULL_HANDLE;
+    std::vector<VkBufferCopy> regions;
+    std::vector<std::pair<uint64_t, uint64_t>> held;   // ([lo, hi) of dst, by lo)
+};
+/// Whether k bytes at `at` of dst, staged at `from` of src, can join the batch: the same two buffers (another import may hold
+/// the same guest memory: its writes stay behind a barrier), and no byte an earlier region of the batch writes. Joined when true
+bool ub_batch_add(UbBatch& b, VkBuffer src, VkBuffer dst, uint64_t from, uint64_t at, uint64_t k) {
+    if (!b.regions.empty() && (b.src != src || b.dst != dst)) return false;
+    const auto next = std::lower_bound(b.held.begin(), b.held.end(), std::pair<uint64_t, uint64_t>{at, 0});
+    if (next != b.held.end() && next->first < at + k) return false;
+    if (next != b.held.begin() && std::prev(next)->second > at) return false;
+    b.held.insert(next, {at, at + k});
+    b.src = src, b.dst = dst;
+    b.regions.push_back({from, at, k});
+    return true;
+}
+/// The batch recorded: one barrier, then its regions as one copy (what came before it in the stream has landed)
+void ub_batch_emit(VkCommandBuffer cmd, UbBatch& b) {
+    if (b.regions.empty()) return;
+    full_barrier(cmd);   // overlapping inline writes must reach memory in stream order
+    vkCmdCopyBuffer(cmd, b.src, b.dst, (uint32_t)b.regions.size(), b.regions.data());
+    b.regions.clear(), b.held.clear();
 }
 
+/// The recording's uniform updates into guest memory (after its draws: the ones that came after an update read
+/// their overlay copies). (hookshot) Batched: each update's bytes go into the recording's stream, and the updates that
+/// write different bytes of one import land as one copy of many regions behind one barrier. A batch ends, and the next
+/// starts behind a barrier of its own, where an update writes bytes an earlier one of the batch wrote, or goes to another
+/// buffer: stream order, as when each update had its own barrier and vkCmdUpdateBuffer (80 a frame: 0.33 ms of GPU time).
+/// One with no room in the stream is written as before (gpu_put), after the batch before it; bytes no import holds on the CPU
 void flush_ub_updates(VkCommandBuffer cmd) {
     if (ub_first_of_recording >= ub_updates.size()) return;
     memory_writer_note(kRbWriterUb, 0);   // (RX_VK_LOG_RB_WRITERS: what these write is the uniform updates')
     GprofSpan gp(cmd, "ubupd (the stream's uniform updates -> guest memory, with its barriers)");
     gp.items = (int)(ub_updates.size() - ub_first_of_recording);
-    full_barrier(cmd);
-    ub_disjoint_writes(ub_updates, ub_first_of_recording, ub_updates.size(), [&](uint64_t dst, const uint8_t* bytes, uint64_t n) {
-        gpu_write(cmd, dst, bytes, n), gp.bytes += n;
-    });
+    UbBatch batch;
+    for (size_t i = ub_first_of_recording; i < ub_updates.size(); i++) {
+        uint64_t gpu = ub_updates[i].dst, n = ub_updates[i].bytes.size();
+        const uint8_t* d = ub_updates[i].bytes.data();
+        gp.bytes += n;
+        while (n) {
+            uint64_t k = std::min<uint64_t>(n, 65536);
+            const BufferRef b = gpu_piece_bind(gpu, k);
+            const BufferRef s = b ? stream_copy(d, k) : BufferRef{};
+            if (s) {
+                if (!ub_batch_add(batch, s.buffer, b.buffer, s.offset, b.offset, k)) {
+                    ub_batch_emit(cmd, batch);
+                    ub_batch_add(batch, s.buffer, b.buffer, s.offset, b.offset, k);
+                }
+            } else if (b) {   // (a full stream: after what the batch holds, as an update where it can be one)
+                ub_batch_emit(cmd, batch);
+                if (!gpu_put(cmd, b, d, k)) guest_cpu_write(gpu, d, k);
+            } else {
+                guest_cpu_write(gpu, d, k);   // (no import, or a failed one: on the CPU, as gpu_write)
+            }
+            gpu += k, d += k, n -= k;
+        }
+    }
+    ub_batch_emit(cmd, batch);
     full_barrier(cmd);
 }
 
@@ -2927,7 +2972,7 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const uint8_t* 
             }
         }
         // (RX_VK_READBACK_EARLY: this op wrote a page the CPU reads back and has waited for: its part ends here, so the read
-        // waits for the GPU's work up to its writer, not for the ~120 draws a part runs on to. At least early_gap draws into
+        // waits for the GPU's work up to its writer, not for the draws a part runs on to. At least early_gap draws into
         // a part: writers in a row (four dispatches within ten draws) end one part, not four, each end a submit and barriers)
         if (early && !dry && !worker) {
             static const int64_t early_gap = std::max<int64_t>(0, env_int("RX_VK_READBACK_EARLY_GAP", 16));
@@ -2986,10 +3031,14 @@ void ubo_check_refs(uint32_t op, const uint8_t* a, uint32_t avail) {
     }
 }
 
-// ---- chunks: a long submission goes to the GPU in parts (RX_VK_CHUNK=<draws and dispatches a part>, default 120;
+// ---- chunks: a long submission goes to the GPU in parts (RX_VK_CHUNK=<draws and dispatches a part>, default 240;
 // 0: whole), so the GPU starts on its first part while the rest is recorded. The game waits for its fences within
 // the frame: with the whole submission recorded before the GPU saw any of it, its wait was the replay's time plus
-// the GPU's. Only the last part signals the submission's timeline value; the parts' slots free with it. ----
+// the GPU's. Only the last part signals the submission's timeline value; the parts' slots free with it.
+// 240 a part: each part end costs a command buffer, a queue submit and its barriers, and the first part still reaches
+// the GPU within a millisecond or two of the recording's start. Kokiri Forest 63.0 -> 67.9 fps against 120 a part, the
+// Market 68.6 -> 70.8, Hyrule Field the same (RTX 3090, 2560x1440, six interleaved sessions each); 480 was no better,
+// 30 and sending the submission whole were worse (whole: 46 fps, the replay's time and the GPU's added up). ----
 Recording* rec_cur = nullptr;
 uint64_t rec_cur_value = 0;
 int rec_parts = 0;
@@ -3047,13 +3096,13 @@ thread_local bool split_off = false;
 /// A run of mesh draws or dispatches with no plain draw in it is no longer cut: the part after it is shorter by what the
 /// run went over. A plain draw that draw() then leaves out (no targets, a program not ready) still begins the part.
 /// On by default on Intel, where it was measured; RX_VK_SPLIT_BEFORE_DRAW=1 turns it on elsewhere, =0 off (a part ends
-/// after its 120th draw or dispatch, whatever follows, as before)
+/// after its RX_VK_CHUNK-th draw or dispatch, whatever follows, as before)
 bool part_ends_before_draw() {
     return dev.policy.split_before_draw;   // (device_policy.h: Intel, then the switch)
 }
 
 void maybe_split(VkCommandBuffer& cmd) {
-    static const int64_t every = getenv("RX_VK_CHUNK") ? atoll(getenv("RX_VK_CHUNK")) : 120;
+    static const int64_t every = getenv("RX_VK_CHUNK") ? atoll(getenv("RX_VK_CHUNK")) : 240;
     if (split_off || !rec_cur || every <= 0 || ++part_work < every || rec_parts + 1 >= kMaxParts || dump_on()) return;
     if (part_ends_before_draw()) {   // (at the next plain draw: replay(). The submission's end comes first when none follows)
         part_end_wanted = true;
@@ -3067,6 +3116,9 @@ bool early_end_asked = false;   // (early_split asked for the part's end: counte
 
 /// The recording's part ends here and the submission goes on in a new one (maybe_split says when)
 void split_part(VkCommandBuffer& cmd) {
+#ifdef TRACY_ENABLE
+    HT_SCOPE("split_part");
+#endif
     part_end_wanted = false;
     // (asked for in another command buffer of the submission, or before a parallel replay's segments took their parts:
     // what maybe_split refuses is refused here too, and it asks again at the next draw it would cut after)
@@ -3110,6 +3162,9 @@ void split_part(VkCommandBuffer& cmd) {
 /// read waits for a little more than its writer, never less, and no part begins with a mesh draw or a dispatch. With no
 /// plain draw left in the submission its end comes first, and the read waits for the whole submission, as without the switch
 void early_split(VkCommandBuffer& cmd) {
+#ifdef TRACY_ENABLE
+    HT_SCOPE("early_split");
+#endif
     early_end_asked = true;
     if (part_ends_before_draw()) {   // (at the next plain draw: replay())
         part_end_wanted = true;
@@ -3208,6 +3263,9 @@ void par_worker_ideal(int index) {
 }
 void par_worker_main(int index) {
     SetThreadDescription(GetCurrentThread(), L"mkw_vk replay worker");
+#ifdef TRACY_ENABLE
+    HT_THREAD_NAME("mkw_vk replay worker");
+#endif
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     par_worker_ideal(index);
     std::deque<std::function<void()>>& own = par_pool.own[index & 7];
@@ -3220,6 +3278,9 @@ void par_worker_main(int index) {
             fn = std::move(q.front());
             q.pop_front();
         }
+#ifdef TRACY_ENABLE
+        HT_SCOPE("replay worker job");
+#endif
         fn();
         std::lock_guard lk(par_pool.mu);
         if (--par_pool.pending == 0) par_pool.done.notify_all();
@@ -3296,6 +3357,9 @@ struct Segment {
 /// One segment recorded into cmd from the state at its start (any thread: the replay thread's own included)
 
 void record_segment(VkCommandBuffer& cmd, const Segment& g) {
+#ifdef TRACY_ENABLE
+    HT_SCOPE("record_segment");
+#endif
     rmode = Mode::Worker;
     par_stats_segment(true);
     NvnState s = *g.s;
@@ -4219,6 +4283,9 @@ struct SlowWatch {
 /// (replay_mu held). In the order of the submits: one behind its queue's stopped one (submit_job) has it done as it comes.
 void submit_memory_work(uint64_t value) {
     WallAdd wall_mem(rwall.mem_ns);
+#ifdef TRACY_ENABLE
+    HT_SCOPE("submit_memory_work");
+#endif
     PROF(PROF_MEMSYNC);
     jt_mark(15, value);
     struct JtEnd { ~JtEnd() { jt_mark(16, 0); } } jt_end;
@@ -4407,6 +4474,9 @@ void rb_span_begin(uint64_t value, uint64_t part);   // (RX_VK_LOG_RB_WRITERS: b
 void rb_span_end(uint64_t value, uint64_t part);
 /// The recording being made: ended and submitted, the timeline signalled as far as no older submission is unfinished
 void finish_recording(uint64_t value) {
+#ifdef TRACY_ENABLE
+    HT_SCOPE("finish_recording");
+#endif
     (void)value;
     Recording& r = *rec_cur;
     rec_cur = nullptr;
@@ -4722,6 +4792,9 @@ bool sync_waits_on() {
     return !async_on() && !dump_on();
 }
 void sync_drain(int why) {
+#ifdef TRACY_ENABLE
+    HT_SCOPE("sync_drain");
+#endif
     if (!blocked_n.load()) return;
     std::lock_guard lk(sync_order_mu);
     drain(why);
@@ -4729,6 +4802,9 @@ void sync_drain(int why) {
 }
 /// (hookshot) The stopped queues whose waits are met go on; none is forced past its wait
 void sync_settle() {
+#ifdef TRACY_ENABLE
+    HT_SCOPE("sync_settle");
+#endif
     if (!blocked_n.load()) return;
     std::lock_guard lk(sync_order_mu);
     burst_begin(0);
@@ -4807,6 +4883,9 @@ void sync_watch() {
 // doc: docs/design.md#4-the-lessons-from-mkw-as-rules-here (rule 1: cross-queue event waits are honoured)
 /// A submit on the replay thread: replayed as far as its waits allow, or (its queue stopped) after its queue's
 void submit_job(std::vector<uint64_t>& handles, uint64_t value, uint64_t queue) {
+#ifdef TRACY_ENABLE
+    HT_SCOPE("submit_job");
+#endif
     const bool may_stop = !dump_on();
     if (!may_stop) drain(2);
     auto it = qruns.find(queue);
@@ -4835,6 +4914,9 @@ uint64_t get_replayed() {
 /// timeline: true when that recording is known (the result in *ok), false when it is not (f not finished yet)
 static void wait_rec_seq(uint64_t seq, uint64_t timeout_ns, int* ok);
 bool wait_recorded(uint64_t f, uint64_t timeout_ns, int* ok) {
+#ifdef TRACY_ENABLE
+    HT_WAIT(ht_w, "wait_recorded");
+#endif
     if (!rec_timeline) return false;
     uint64_t seq = 0;
     {
@@ -4852,6 +4934,9 @@ bool wait_recorded(uint64_t f, uint64_t timeout_ns, int* ok) {
 /// the thread that replays it: a read from another thread in between waits for that submit here (250 ms at most, then
 /// false: the caller waits as it did before parts were known)
 bool wait_recorded_part(uint64_t part, uint64_t timeout_ns, int* ok) {
+#ifdef TRACY_ENABLE
+    HT_WAIT(ht_w, "wait_recorded_part");
+#endif
     if (!rec_timeline || per_queue_fences_off() || !part) return false;
     uint64_t seq = 0;
     {
@@ -4887,6 +4972,9 @@ void rec_close() {
 /// wrote ~1170 of its bytes later in the same submission. Once the recording is finished every write of that submission is
 /// noted (memory_in_place_writer_part), the uniform updates of its last part's flush too. *ms: the time waited.
 bool early_recorded_wait(uint64_t whole, double* ms) {
+#ifdef TRACY_ENABLE
+    HT_WAIT(ht_w, "early_recorded_wait");
+#endif
     *ms = 0;
     if (rec_open_tag.load(std::memory_order_acquire) != whole) return true;
     const auto t0 = std::chrono::steady_clock::now();
@@ -6190,16 +6278,15 @@ void invalidate(uint64_t gpu, uint64_t size) {
 /// on it and queued to get one back, for nothing to wait for. On the console the call is a cache operation and the thread
 /// runs on. It takes no lock but memory_note_cpu_read's (wb_learn_mu, a leaf, only with RX_VK_WB_MAX_KB) and never waits,
 /// so holding the core here cannot keep another guest thread from what it waits for. Not with invalidate's diagnostics on
-/// (RX_VK_LOG_INVALIDATE, RX_VK_LOG_READBACK); ranges
-/// past 512 GB (virtual pools, not followed) always go the slow way. RX_VK_INVALIDATE_QUICK=0: never, as before
+/// (RX_VK_LOG_INVALIDATE, RX_VK_LOG_READBACK); ranges past 512 GB (virtual pools, not followed) always go the slow way.
+/// RX_VK_INVALIDATE_QUICK=0: never, as before
 int invalidate_quick(uint64_t gpu, uint64_t size) {
     static const bool on = [] {
         const char* q = getenv("RX_VK_INVALIDATE_QUICK");
         const char* rb = getenv("RX_VK_LOG_READBACK");
-        const bool v = (!q || !env_value_off(q)) && !env_on("RX_VK_LOG_INVALIDATE") &&
-                       !(rb && atoll(rb) >= 0);
-        logf("vk: invalidates with nothing to wait for keep their virtual core: %s", v ? "on" : "off (RX_VK_INVALIDATE_QUICK=0, "
-             "or invalidate's logs)");
+        const bool v = (!q || !env_value_off(q)) && !env_on("RX_VK_LOG_INVALIDATE") && !(rb && atoll(rb) >= 0);
+        logf("vk: invalidates with nothing to wait for keep their virtual core: %s",
+             v ? "on" : "off (RX_VK_INVALIDATE_QUICK=0 or invalidate's logs)");
         return v;
     }();
     constexpr uint64_t kFollowed = 1ull << 39;   // (tex_pages' and the marks' window: GPU addresses below 512 GB)
@@ -6453,6 +6540,9 @@ bool replay_render_thread_on() { return async_on(); }
 // (vk_internal.h) One part of a submission done on the GPU: the late pages' fix reads a page of the capture whose fix an earlier
 // part of this submission recorded (vk_memory.cpp, late_fix_cpu_read), after that part's fix has run
 int vk_part_wait(uint64_t part, uint64_t timeout_ns) {
+#ifdef TRACY_ENABLE
+    HT_WAIT(ht_w, "vk_part_wait");
+#endif
     int ok = 0;
     if (!wait_recorded_part(part, timeout_ns, &ok)) return -1;
     return ok ? 1 : 0;
@@ -6837,7 +6927,7 @@ void status_tick() {
         if (f) fprintf(f, "frame,ms,pipe_waits,pipe_wait_ms,left_out,translate_ms,uploads,upload_mb,textures,memsync_ms,pipelines_ms,"
                           "uploads_ms,programs_ms,slot_wait_ms,gpu_behind_ms,draw_ms,desc_ms,cmds_ms,tex_lookup_ms,textures_gone,"
                           "late_wait_ms,readback_wait_ms,tex_frame_ms,game_ms,render_ms,gpu_wait_ms,pace_ms,wait_render_ms,"
-                          "wait_gpu_ms,wait_main_ms,main_cpu_ms,main_blocked_ms,main_vcore_ms,at_ns\n");
+                          "wait_gpu_ms,wait_main_ms,main_cpu_ms,main_blocked_ms,main_vcore_ms,at_ns,ab_side\n");
         return f;
     }();
     // seconds since the process started, for the bench's 66 s cut: the steady clock's offset from the creation time
@@ -6849,6 +6939,9 @@ void status_tick() {
         const auto ft = [](const FILETIME& f) { return (int64_t)(((uint64_t)f.dwHighDateTime << 32) | f.dwLowDateTime); };
         return (ft(now) - ft(c)) * 100 - now_ns;
     }();
+#ifdef TRACY_ENABLE
+    if (last_ns) HT_PLOT("frame ms (renderer)", (now_ns - last_ns) / 1e6);
+#endif
     if (trace && last_ns) {
         static int64_t l_ps, l_pw, l_up, l_upb, l_wait, l_prof[PROF_COUNT];
         static double l_pwms, l_tr;
@@ -6872,8 +6965,15 @@ void status_tick() {
         static int64_t l_mt[3];
         int64_t mt[3] = {0, 0, 0};
         if (host->main_thread_times) host->main_thread_times(mt);
+        // (at_ns: this present on the host's clock, hos_now_ns: the clock of the profile's samples, presents.csv and events.txt,
+        // so a frame is found in them. ab_side (hookshot): the frame's side in an A/B within the run, HOS_AB (host/hos_ab.c):
+        // -1 none, 0 or 1, 2 or 3 in a transition; scripts/ab_summary.py)
+        static int64_t l_at;
+        const int64_t at = host->now_ns ? host->now_ns() : 0;
+        const int ab_side = host->version >= 35 && host->ab_frame ? host->ab_frame(l_at, at) : -1;
+        l_at = at;
         fprintf(trace, "%llu,%.2f,%lld,%.2f,%lld,%.1f,%lld,%.2f,%zu,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%llu,%.2f,%.2f,%.2f,"
-                       "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%lld\n",
+                       "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%lld,%d\n",
                 (unsigned long long)frames, (now_ns - last_ns) / 1e6, (long long)(pw - l_pw), pwms - l_pwms, (long long)(ps - l_ps),
                 tr - l_tr, (long long)(up - l_up), (upb - l_upb) / 1048576.0, texture_count(), dp(PROF_MEMSYNC), dp(PROF_PIPE),
                 dp(PROF_UPLOAD), dp(PROF_PROGRAM), dp(PROF_SLOTWAIT), (st_wait_ns - l_wait) / 1e6, dp(PROF_DRAW), dp(PROF_DESC),
@@ -6883,7 +6983,16 @@ void status_tick() {
                 (mt[2] - l_mt[2]) / 1e6, (mt[1] - l_mt[1]) / 1e6, (mt[0] - l_mt[0]) / 1e6,
                 // (at_ns: this present on the host's clock, hos_now_ns: the clock of the profile's samples, presents.csv and
                 // events.txt, so a frame is found in them)
-                (long long)(host->now_ns ? host->now_ns() : 0));
+                (long long)(host->now_ns ? host->now_ns() : 0), ab_side);
+#ifdef TRACY_ENABLE
+        // (HOOKSHOT_TRACY: the trace's main values as plots, beside the zones)
+        HT_PLOT("game_ms", ff.part[fps_stats::kGame]);
+        HT_PLOT("render_ms", ff.part[fps_stats::kRender]);
+        HT_PLOT("wait_gpu_ms", ff.part[fps_stats::kWaitGpu]);
+        HT_PLOT("wait_render_ms", ff.part[fps_stats::kWaitRender]);
+        HT_PLOT("wait_main_ms", ff.part[fps_stats::kWaitMain]);
+        HT_PLOT("memsync_ms", dp(PROF_MEMSYNC));
+#endif
         l_gone = gone, l_late = late, l_rb = rb, l_tf = tf;
         std::memcpy(l_mt, mt, sizeof l_mt);
         if (frames % 60 == 0) fflush(trace);
@@ -7183,6 +7292,9 @@ void screenshot_capture(VkCommandBuffer cmd, VkImage src, uint32_t sw, uint32_t 
 }
 
 void do_present(const nvn_tex* t, const int crop[4], float cover) {
+#ifdef TRACY_ENABLE
+    HT_SCOPE("do_present");
+#endif
     static PendingShot pending;
     // (hookshot) NVIDIA Reflex (vk_reflex.cpp): this frame's simulation ended, its submission starts; on the way out (after the
     // present) the driver's sleep until the next frame should begin. AMD Anti-Lag 2 (vk_antilag.cpp) waits there as well: the
@@ -7203,6 +7315,7 @@ void do_present(const nvn_tex* t, const int crop[4], float cover) {
     uint32_t sw = 0, sh = 0;
     bool shot = false, interpolated = false;
     VkImage made_src = VK_NULL_HANDLE;
+    int made_index = 0;
     VkImage headless_fx = VK_NULL_HANDLE;   // CRT output at the capture pixel grid, reused by both screenshot routes
     {
         std::lock_guard lk(replay_mu);
@@ -7323,7 +7436,7 @@ void do_present(const nvn_tex* t, const int crop[4], float cover) {
             // (RX_VK_SHOT_MADE=1: the frame interpolation made before it too, written beside it as vk_N_made.png)
             static const bool shot_made = env_on("RX_VK_SHOT_MADE");
             uint32_t mw = 0, mh = 0;
-            made_src = shot && shot_made && interpolated ? framegen_made_image(&mw, &mh) : VK_NULL_HANDLE;
+            made_src = shot && shot_made && interpolated ? framegen_made_image(&mw, &mh, &made_index) : VK_NULL_HANDLE;
             if (made_src && !made_shot_init()) made_src = VK_NULL_HANDLE;
             if (made_src) {
                 image_barrier(r.cmd, made_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -7583,7 +7696,8 @@ void do_present(const nvn_tex* t, const int crop[4], float cover) {
             take(value, presents);
             invalidate_mapped(made_buf_alloc, (uint64_t)kShotW * kShotH * 4);
             char path[1024];
-            snprintf(path, sizeof path, "%s/vk_%06lld_made.png", shots, (long long)presents);
+            if (made_index < 0) snprintf(path, sizeof path, "%s/vk_%06lld_made.png", shots, (long long)presents);
+            else snprintf(path, sizeof path, "%s/vk_%06lld_made%d.png", shots, (long long)presents, made_index);
             write_png(path, (const uint8_t*)made_map, kShotW, kShotH);
         } else if (shot) {
             pending = {true, value, presents, {}};
@@ -7863,6 +7977,9 @@ static bool acquire_fence_ready() {
 }
 
 void present_image(VkImage src, uint32_t sw, uint32_t sh, const int crop[4], VkImageView view) {
+#ifdef TRACY_ENABLE
+    HT_SCOPE("present_image");
+#endif
     std::lock_guard lk(present_image_mu);
     static int hdr_was = -1;   // (the Insert menu's HDR as the swapchain was made for it; -1: not yet looked at)
     const bool hdr_changed = hdr_was >= 0 && hdr_was != opts.hdr;   // (turned on or off: the swapchain's format)
@@ -7871,9 +7988,11 @@ void present_image(VkImage src, uint32_t sw, uint32_t sh, const int crop[4], VkI
     // (and frame generation's multiplier, swapchain_framegen: a spare image a frame; and swapchain_dlssg: FIFO under V-Sync
     // Auto with DLSS Frame Generation making the frames. It turns to no once, when NGX's answer at the first present is a no
     // or fewer frames than the multiplier asks; and past 4x the multiplier itself: under FIFO a set too big for the chain's
-    // spare images takes one set's images, create_swapchain)
+    // spare images takes one set's images, create_swapchain. The multiplier as it runs, framegen_now: DLSS FG's top with a
+    // saved value past it)
+    const int framegen = framegen_now();
     const int vsync_now = menu_vsync() * 16 + swapchain_framegen() * 2 + (swapchain_dlssg() ? 1 : 0) +
-                          (opts.framegen > 4 ? opts.framegen * 256 : 0);
+                          (framegen > 4 ? framegen * 256 : 0);
     const bool vsync_changed = vsync_was >= 0 && vsync_was != vsync_now;
     if (vsync_was < 0) vsync_was = vsync_now;
     if (presenter_surface_lost.exchange(false, std::memory_order_acquire)) {   // (the presenter's present found the surface lost)
@@ -7924,6 +8043,11 @@ void present_image(VkImage src, uint32_t sw, uint32_t sh, const int crop[4], VkI
     Frame& f = frames[slot];
     const int log_slot = (int)slot;
     frame_index = (slot + 1) % slots;
+    // (the presenter thread, RX_VK_PRESENT_THREAD: the present handed over before this one is made first. The swapchain is one
+    // thread's at a time: vkAcquireNextImageKHR below ran beside the presenter's vkQueuePresentKHR and vkWaitForPresentKHR of
+    // the frame before, which waited for it only at this frame's hand-over, after the acquire. One present out at most, as
+    // before; with the presenter off or idle, nothing)
+    present_thread_drain();
     const int64_t fence_t0 = fps_breakdown_on() ? fps_clock() : 0;   // (the FPS counter's Breakdown: this frame slot's last copy)
     if (vkWaitForFences(dev.device, 1, &f.done, VK_TRUE, UINT64_MAX) == VK_ERROR_DEVICE_LOST) device_lost();
     framelog_collect(log_slot);
@@ -8163,6 +8287,9 @@ bool present_commit(const PendingPresent& p) {
 
 // The present of a swapchain image whose copy is submitted, as present_image ended before; qk holds dev.present_mu
 static bool present_out(uint32_t index, std::unique_lock<std::mutex>& qk) {
+#ifdef TRACY_ENABLE
+    HT_SCOPE("present_out");
+#endif
     VkResult res;
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.pNext = reflex_present_id(nullptr);   // (NVIDIA Reflex: the frame's present id, and its present's markers)
@@ -8234,6 +8361,9 @@ namespace {
 /// What follows a present, on the thread that made it. The presenter thread asks the next present_image for a new swapchain (its
 /// swap_resize) rather than making one itself
 void present_finish(VkResult res, bool on_presenter) {
+#ifdef TRACY_ENABLE
+    HT_SCOPE("present_finish");
+#endif
     if (res < 0 && res != VK_ERROR_OUT_OF_DATE_KHR) {   // (a present that failed: said, a few times)
         static int logged;
         if (logged++ < 8) logf("vk: present failed (VkResult %d%s)", (int)res, dev.present_queue_supported ? ", on the presents' own queue" : "");
@@ -8248,14 +8378,16 @@ void present_finish(VkResult res, bool on_presenter) {
 }
 }  // namespace
 
-// (hookshot) The presenter thread (RX_VK_PRESENT_THREAD=1; off by default until the swapchain's external sync and the drain are fixed). With NVIDIA's driver on Wayland, vkQueuePresentKHR waits
+// (hookshot) The presenter thread (RX_VK_PRESENT_THREAD=1; off by default: alone it gains nothing, the game's frame wait holds
+// the game for the same GPU work, docs/development/frame-pipeline.md). With NVIDIA's driver on Wayland, vkQueuePresentKHR waits
 // on the CPU until the frame's copy into the window's image is done on the GPU, after all of the frame's work: 2.4 ms a frame of the
 // game's presentation thread on an RTX 3090 in Kokiri Forest (HOS_CHAIN), on the frame's critical path, since the game's main thread
 // waits for that thread's present to return before it starts the next frame's commands. present_image hands the present to a thread
 // of its own, which waits for the copy's fence, then presents on a queue no other thread uses (dev.presenter_queue, vk_main.cpp
 // create_device: it never takes the replay's queue lock), and the game's thread goes on at once.
-// - One present out at most: the next hand-off waits until it is made; under FIFO (V-Sync On), with VK_KHR_present_wait, until it
-//   is shown. No frame is buffered past what the game's own present gave: the game is never further ahead than before.
+// - One present out at most: the next frame's acquire waits until it is made (present_image: the swapchain is one thread's at a
+//   time); under FIFO (V-Sync On), with VK_KHR_present_wait, until it is shown. No frame is buffered past what the game's own
+//   present gave: the game is never further ahead than before.
 // - The presents in order; a swapchain is made again or dropped only with the presenter idle (present_thread_drain, before the
 //   queue's lock).
 // - Only the presents made right after their copy (present_image; not frame interpolation's, made by present_commit), and NVIDIA
@@ -8273,20 +8405,28 @@ struct Presenter {
     bool started = false;
 };
 Presenter presenter;
-/// The copy's fence, in 100 ms steps: false after 5 s (a GPU that stopped: the present is not made) or a device lost
+/// The copy's fence, in 100 ms steps: false after 4 s (a GPU that stopped: the present is not made) or a device lost. Less
+/// than present_thread_drain's 5 s: a drain that gave up at the moment the presenter did went on to remake the swapchain while
+/// the presenter still held it
 bool presenter_wait_copy(VkFence done) {
-    for (int step = 0; step < 50; step++) {
+#ifdef TRACY_ENABLE
+    HT_WAIT(ht_w, "presenter_wait_copy");
+#endif
+    for (int step = 0; step < 40; step++) {
         const VkResult r = vkWaitForFences(dev.device, 1, &done, VK_TRUE, 100000000ull);
         if (r == VK_SUCCESS) return true;
         if (r == VK_ERROR_DEVICE_LOST) device_lost();
         if (r != VK_TIMEOUT) return false;
     }
     static int told;
-    if (told++ < 4) logf("vk: presenter thread: a frame's copy not done in 5 s: its present not made");
+    if (told++ < 4) logf("vk: presenter thread: a frame's copy not done in 4 s: its present not made");
     return false;
 }
 void presenter_loop() {
     SetThreadDescription(GetCurrentThread(), L"mkw_vk presenter");
+#ifdef TRACY_ENABLE
+    HT_THREAD_NAME("mkw_vk presenter");
+#endif
     static const auto wait_for_present = dev.present_wait
         ? (PFN_vkWaitForPresentKHR)vkGetDeviceProcAddr(dev.device, "vkWaitForPresentKHR") : nullptr;
     VkSwapchainKHR ids_of = VK_NULL_HANDLE;   // (the swapchain the present ids count on: they start again on a new one)
@@ -8360,7 +8500,7 @@ void presenter_loop() {
     }
 }
 bool present_thread_on() {
-    static const bool wanted = [] {   // (off by default until the review's swapchain and drain findings are fixed)
+    static const bool wanted = [] {   // (off by default: no gain alone, docs/development/frame-pipeline.md)
         const char* e = getenv("RX_VK_PRESENT_THREAD");
         return e && atoi(e) != 0;
     }();
@@ -8396,6 +8536,9 @@ bool presenter_wait_idle(std::unique_lock<std::mutex>& lk, int limit_ms = 0) {
 }
 /// The present of image index, whose copy signals done, to the presenter thread (started at the first), once the one before is made
 void present_hand_off(uint32_t index, VkFence done) {
+#ifdef TRACY_ENABLE
+    HT_SCOPE("present_hand_off");
+#endif
     std::unique_lock lk(presenter.mu);
     if (!presenter.started) {
         presenter.started = true;
@@ -8410,6 +8553,9 @@ void present_hand_off(uint32_t index, VkFence done) {
 /// Waits until the presenter thread has made the present it was handed (none: at once). Before a swapchain is made again or destroyed,
 /// and never with dev.present_mu held (a resize must not wait on a present that waits for the window). Gives up after 5 s, said
 void present_thread_drain() {
+#ifdef TRACY_ENABLE
+    HT_WAIT(ht_w, "present_thread_drain");
+#endif
     std::unique_lock lk(presenter.mu);
     if (!presenter_wait_idle(lk, 5000)) logf("vk: presenter thread: its present not made in 5 s; going on without it");
 }
@@ -8519,26 +8665,31 @@ std::deque<Job> q_jobs;
 int q_presents = 0;
 bool q_busy = false;
 uint64_t q_handed = 0, q_done = 0;   // (jobs handed over and done: q_mu)
-// (hookshot, the render thread) Whole frames. The render thread starts a frame's jobs when the frame's present has been
-// handed over, not before, and the present is handed over after the main thread's signal for the frame (present(): the
-// signal the frame's work waits for): the game has then written the whole frame. Replaying a frame's first submits while
-// the game was still writing the rest of that frame (the render thread caught up with the game: 0.3-2 % of the presents
-// in the Market) drew the lit scene black for one frame at 5-15 % of those moments, and never at any other time: what the
-// replay reads from the game's memory and state as they are at the replay is whole once the frame is, and in the making
-// before. Measured in the Market with the flash detector and the meter log (which makes the moments frequent): 15 and 15
-// flashes a session without it and with the gate alone (the present still came before the signal), 0 with both. A frame behind, the replay still runs beside the game for the whole frame (the larger of the two, not their
-// sum), and a frame is shown no later than the replay on the submitting thread shows it. What a game's thread waits for
-// goes on at once (gate_upto: a queue finish, a texture read back, a fence of this frame), and so does a job that has
-// waited RX_VK_FRAME_GATE_MS (1000) with no present behind it (a load that submits without presenting; at 100 a game frame
+// (hookshot, the render thread) Whole frames, a test: RX_VK_FRAME_GATE=1. The render thread then starts a frame's jobs
+// when the frame's present has been handed over, not before, and the present is handed over after the main thread's
+// signal for the frame (present(): the signal the frame's work waits for): the game has then written the whole frame.
+// They were made because replaying a frame's first submits while the game was still writing the rest of that frame (the
+// render thread caught up with the game: 0.3-2 % of the presents in the Market) drew the lit scene black for one frame
+// at 5-15 % of those moments. Measured in the Market with the flash detector and the meter log (which makes the moments
+// frequent): 15 and 15 flashes a session without them and with the gate alone (the present still came before the
+// signal), 0 with both. Those moments were also where a submit's capture missed the pages the replay's collection was
+// marking again (collect_mu, vk_memory.cpp: a third of the captures with jobs replayed as they come, and Kokiri
+// Forest's ground mist gone for a frame in 16 to 89 of 3,600 frames). With that window closed, jobs replayed as they
+// come (the default) drew no such frame on an Arc B580 in 23,400 frames (Kokiri Forest and the Market standing, four
+// sessions), and a frame no longer waits for its present before its replay starts: 86.95 -> 92.4 fps in Kokiri Forest,
+// 53.6 -> 58.0 in the Market (medians of four sessions each, interleaved with four of whole frames). With whole frames,
+// a frame behind, the replay still runs beside the game for the whole frame (the larger of the two, not their sum), and
+// a frame is shown no later than the replay on the submitting thread shows it. What a game's thread waits for goes on
+// at once (gate_upto: a queue finish, a texture read back, a fence of this frame), and so does a job that has waited
+// RX_VK_FRAME_GATE_MS (1000) with no present behind it (a load that submits without presenting; at 100 a game frame
 // stalled by swapping let its first jobs on, and two such frames flashed in 19,763 presents).
-// RX_VK_FRAME_GATE=0 (a test): jobs replayed as they come, as before.
 uint64_t gate_upto = 0;   // (jobs up to this hand-over number go on without their frame's present: q_mu)
 std::deque<std::pair<uint64_t, uint64_t>> gate_values;   // (the last submits' and presents' fence values and hand-over numbers: q_mu)
 struct {
     std::atomic<int64_t> timeouts, demands, fences;
 } gate_st;
 bool gate_on() {
-    static const bool on = async_on() && !(getenv("RX_VK_FRAME_GATE") && atoi(getenv("RX_VK_FRAME_GATE")) == 0);
+    static const bool on = async_on() && env_on("RX_VK_FRAME_GATE");
     return on;
 }
 std::chrono::milliseconds gate_ms() {
@@ -8575,6 +8726,7 @@ void bh_shown(const std::chrono::steady_clock::time_point& handed) {   // (a pre
     if (d > bh_st.lag_max.load()) bh_st.lag_max = d;
 }
 int64_t bh_now() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+void fo_log(double frames);   // (frame overlap, below: the GPU between recordings and what comes after a frame's last reads)
 void bh_log() {
     static int64_t last = bh_now();
     const int64_t now = bh_now();
@@ -8603,20 +8755,193 @@ void bh_log() {
          (long long)bh_st.tex_exact.exchange(0), (long long)bh_st.rb_exact.exchange(0), bh_st.lag_ns.exchange(0) / 1e6 / frames,
          bh_st.lag_max.exchange(0) / 1e6);
     bh_st.held = 0;
+    fo_log(frames);
 }
 int presents_ahead() {   // (RX_VK_PRESENTS_AHEAD=<n>: how many presents the game may hand over ahead of the replay; 1)
     static const int n = std::clamp(getenv("RX_VK_PRESENTS_AHEAD") ? atoi(getenv("RX_VK_PRESENTS_AHEAD")) : 1, 1, 8);
     return n;
 }
 
+// ---- (hookshot) Frame overlap: what each recording does to the game's memory, and the GPU's time between recordings.
+// frame_overlap.h has the rules; docs/development/frame-pipeline.md the frame's sequence. ----
+// The game waits once a frame, with no timeout, for the fence of the frame before's present (OoT's main thread, at
+// 0x8042cde0), and makes the CPU signal its next frame's work waits for only after it: the render thread gets a frame once
+// the GPU has finished the one before. Counted always, with the render thread: per recording, whether it reads the game's
+// memory at the GPU's time (a dispatch, a draw that follows pointers, a binding in place) and whether its part's end writes
+// any back; per frame, how many recordings and how much GPU time come after the last of each kind; and the GPU's time
+// between recordings, idle and in upload command buffers, by where in the frame (bh_log's second line).
+/// Whether recordings are counted: the render thread, its recordings made in order
+bool fo_tracking() {
+    static const bool on = async_on() && !par_threads();
+    return on && rec_timeline != VK_NULL_HANDLE;
+}
+struct FoSlot {
+    uint64_t seq = 0;   // (its number on the recordings' timeline)
+    int column = 0;     // (frame_overlap::gap_column: where in its frame it comes)
+};
+FoSlot fo_slots[kRecordings];   // (replay_mu, as the rest of fo: recordings are begun, ended and collected under it)
+VkQueryPool fo_up_pool = VK_NULL_HANDLE;   // (a timestamp at the start of each recording's upload command buffer, by slot)
+struct {
+    uint64_t last_read = 0, last_touch = 0;   // (the newest recording that read the game's memory, and that read or wrote it)
+    int64_t follows = 0, follows0 = 0, wb0 = 0;   // (reading draws and dispatches so far; at the last recording's end, with the bytes written back)
+    uint64_t last_end = 0;                    // (the GPU's clock at the end of the recording collected last; 0: not known)
+    int64_t work0 = 0;                        // (draws and dispatches so far, at the last recording's end)
+    int frame_working = 0;                    // (this frame's recordings so far that had one)
+    frame_overlap::Frames reads, touches;     // (the frames recorded whole, by their last recording of each kind: for the tails' GPU time)
+} fo;
+std::atomic<uint64_t> fo_present{0};      // (the value of the present being made: its own recording ends its frame)
+struct {
+    std::atomic<int64_t> read_tail, touch_tail, read_tail_ns, touch_tail_ns, idle_ns[frame_overlap::kGapColumns], uploads_ns[frame_overlap::kGapColumns];
+} fo_st;
+// ---- (hookshot) Frame ahead: counters only. What the parts recorded in the signal's job took that came with the signal
+// (frame_overlap.h PartInputs; docs/development/frame-pipeline.md has what is and is not counted, and what the numbers decide).
+struct {
+    frame_overlap::AheadTally tally;   // (replay_mu)
+    int64_t cap0 = 0, live0 = 0;       // (memory_sync_sources at the last part's end, or at the signal's job's start)
+} fa;
+std::atomic<bool> fa_in_signal{false};   // (the render thread is in a signal's job that took a capture)
+struct {
+    std::atomic<int64_t> signals, pages, pools, regs, releases, other_signals, frames_any;
+} fa_st;
+struct FaWindow {   // (the render thread's: the jobs since the frame's last submit)
+    int regs = 0, releases = 0, signals = 0;
+} fa_window;
+/// (the render thread, at a signal's job that brings a capture, before the capture is taken)
+void fa_signal_begin() {
+    if (!fo_tracking()) return;
+    int64_t pages = 0, pools = 0;
+    memory_capture_peek(&pages, &pools);
+    fa_st.signals++, fa_st.pages += pages, fa_st.pools += pools;
+    fa_st.regs += fa_window.regs, fa_st.releases += fa_window.releases, fa_st.other_signals += fa_window.signals;
+    fa_st.frames_any += fa_window.regs || fa_window.releases || fa_window.signals;
+    fa_window = {};
+    std::lock_guard lk(replay_mu);
+    memory_sync_sources(&fa.cap0, &fa.live0);
+    fa_in_signal.store(true, std::memory_order_release);
+}
+void fo_recording_begin(const Recording& r) {
+    if (!fo_tracking()) return;
+    fo_slots[r.slot] = {};
+    if (!fo_up_pool) {
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qi.queryCount = kRecordings;
+        if (vkCreateQueryPool(dev.device, &qi, nullptr, &fo_up_pool) != VK_SUCCESS) fo_up_pool = VK_NULL_HANDLE;
+        if (!fo_up_pool) return;
+    }
+    // (in the upload command buffer itself: one with no uploads is not submitted, and its slot's query keeps an older use's
+    // time, which fo_collect tells by its place)
+    vkCmdResetQueryPool(r.upload, fo_up_pool, (uint32_t)r.slot, 1);
+    vkCmdWriteTimestamp2(r.upload, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, fo_up_pool, (uint32_t)r.slot);
+}
+void fo_recording_end(const Recording& r) {
+    if (!fo_tracking()) return;
+    const uint64_t seq = rec_seq + 1;   // (the number submit_recording gives it next: its callers hold replay_mu)
+    int64_t mirrors = 0, sync_bytes = 0, sync_copies = 0, wb = 0;
+    uint64_t mirror_mb = 0;
+    memory_stats(&mirrors, &mirror_mb, &sync_bytes, &sync_copies, &wb);
+    const frame_overlap::RecordingFacts f{fo.follows - fo.follows0, wb - fo.wb0, memory_in_place_part(), r.part};
+    fo.follows0 = fo.follows, fo.wb0 = wb;
+    if (frame_overlap::reads_game(f)) fo.last_read = seq;
+    if (frame_overlap::touches_game(f)) fo.last_touch = seq;
+    int64_t draws = 0, skipped = 0, dispatches = 0, pipes = 0;
+    draw_stats(&draws, &skipped, &dispatches, &pipes);
+    // (the six submits before the signal's job record no draw: they and the first part after them are the frame's lead)
+    fo_slots[r.slot] = {seq, frame_overlap::gap_column(fo.frame_working)};
+    if (draws + dispatches != fo.work0) {
+        fo.frame_working++;
+        if (fa_in_signal.load(std::memory_order_acquire)) {   // (frame ahead: a part of the signal's job, and what it took)
+            int64_t cap = 0, live = 0;
+            memory_sync_sources(&cap, &live);
+            fa.tally.part({cap - fa.cap0, live - fa.live0});
+            fa.cap0 = cap, fa.live0 = live;
+        }
+    }
+    fo.work0 = draws + dispatches;
+    const uint64_t present = fo_present.load(std::memory_order_acquire);
+    if (!present || r.value != present) return;
+    // (the present's own recording: its frame is recorded whole)
+    fo_present.store(0, std::memory_order_release);
+    fo.frame_working = 0;
+    fa.tally.frame_end();
+    fo.reads.note(present, fo.last_read, seq), fo.touches.note(present, fo.last_touch, seq);
+    fo_st.read_tail += (int64_t)(seq - std::min(fo.last_read, seq)), fo_st.touch_tail += (int64_t)(seq - std::min(fo.last_touch, seq));
+}
+/// A recording's GPU timestamps as its slot comes round (t: its start and end; null: none), in the order the recordings were made
+void fo_collect(const Recording& r, const uint64_t* t) {
+    if (!fo_tracking()) return;
+    if (!t) {
+        fo.last_end = 0;
+        return;
+    }
+    const double period = (double)dev.props.limits.timestampPeriod;
+    const FoSlot& s = fo_slots[r.slot];
+    uint64_t up = 0;
+    if (!fo_up_pool || vkGetQueryPoolResults(dev.device, fo_up_pool, (uint32_t)r.slot, 1, sizeof up, &up, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+        up = 0;
+    const frame_overlap::Gap g = frame_overlap::gap(fo.last_end, up, t[0], period);
+    fo_st.idle_ns[s.column] += g.idle_ns, fo_st.uploads_ns[s.column] += g.uploads_ns;
+    fo.last_end = t[1];
+    const int64_t ns = (int64_t)((double)(t[1] - t[0]) * period);
+    if (fo.reads.after_release(s.seq)) fo_st.read_tail_ns += ns;
+    if (fo.touches.after_release(s.seq)) fo_st.touch_tail_ns += ns;
+}
+void fo_log(double frames) {
+    if (!fo_tracking()) return;
+    constexpr int n = frame_overlap::kGapColumns;
+    double idle[n], up[n], idle_after = 0, up_after = 0;
+    for (int i = 0; i < n; i++) {
+        idle[i] = fo_st.idle_ns[i].exchange(0) / 1e6 / frames, up[i] = fo_st.uploads_ns[i].exchange(0) / 1e6 / frames;
+        if (i) idle_after += idle[i], up_after += up[i];
+    }
+    logf("vk: frame overlap (600 presents): the GPU between recordings, ms a frame, idle + in the next one's uploads: up to a "
+         "frame's first recording with a draw %.2f + %.2f (the window's copy is in the idle), after it %.2f + %.2f; after a "
+         "frame's last recording that reads or writes the game's memory come %.2f recordings (%.2f ms of GPU time), after its "
+         "last that reads it %.2f (%.2f ms)",
+         idle[0], up[0], idle_after, up_after, fo_st.touch_tail.exchange(0) / frames, fo_st.touch_tail_ns.exchange(0) / 1e6 / frames,
+         fo_st.read_tail.exchange(0) / frames, fo_st.read_tail_ns.exchange(0) / 1e6 / frames);
+    {   // (frame ahead: counters only)
+        frame_overlap::AheadTally t;
+        {
+            std::lock_guard lk(replay_mu);
+            t = fa.tally;
+            const int index = t.index;
+            const bool three = t.three;
+            fa.tally = {};
+            fa.tally.index = index, fa.tally.three = three;   // (a frame under way keeps its place)
+        }
+        const double f = (double)std::max<int64_t>(1, t.frames);
+        logf("vk: frame ahead (600 presents): %.2f parts a frame recorded in the signal's job, %.1f%% of them took nothing that "
+             "came with the signal; of the others, %.2f a frame took pages of the signal's capture into a mirror (%.1f pages a "
+             "frame) and %.2f pages read as guest memory had them (%.1f pages a frame); a frame's first part took nothing in "
+             "%lld of %lld frames, its first three in %lld",
+             t.parts / f, frame_overlap::final_share(t), t.by_signal / f, t.signal_pages / f, t.by_live / f, t.live_pages / f,
+             (long long)t.first_final, (long long)t.frames, (long long)t.first_three_final);
+        const int64_t sig = fa_st.signals.exchange(0);
+        const double g = (double)std::max<int64_t>(1, sig);
+        logf("vk: frame ahead, what came with the signal: %lld signals with a capture, each of %.1f pages in %.1f pools; between a "
+             "frame's last submit and that signal %.2f texture and sampler registrations, %.2f releases and %.2f other CPU "
+             "signals a signal (%lld of them with any)",
+             (long long)sig, fa_st.pages.exchange(0) / g, fa_st.pools.exchange(0) / g, fa_st.regs.exchange(0) / g,
+             fa_st.releases.exchange(0) / g, fa_st.other_signals.exchange(0) / g, (long long)fa_st.frames_any.exchange(0));
+    }
+    // (and where in the frame: before each of its recordings with a draw, the second to the twelfth, then all the later ones)
+    char line[512];
+    int at = 0;
+    for (int i = 1; i < n && at < (int)sizeof line - 24; i++)
+        at += snprintf(line + at, sizeof line - at, "%s%.2f+%.2f", i > 1 ? ", " : "", idle[i], up[i]);
+    logf("vk: frame overlap, by place: idle + uploads before a frame's 2nd to %dth recording with a draw, then all later ones: %s",
+         n - 1, line);
+}
+
 /// (hookshot) Whether this run has the render thread, from the one place async_on reads: RX_VK_ASYNC when it is set (the
 /// switch, for testing, over the menu: 0 the submitting thread, any other value the render thread), else the Insert
-/// menu's Threaded rendering as this run resolved it (vk_menu.cpp menu_threaded_rendering: On, or what Auto picks).
-/// Read once: a change of the row applies at the next start
+/// menu's Threaded rendering as this run resolved it, its render thread's half (vk_menu.cpp menu_render_thread: On, or Auto
+/// from 4 cores, in both of its tiers). Read once: a change of the row applies at the next start
 int render_thread_mode() {
     static const int mode = [] {
         const char* e = getenv("RX_VK_ASYNC");
-        return e ? atoi(e) : menu_threaded_rendering() ? 1 : 0;
+        return e ? atoi(e) : menu_render_thread() ? 1 : 0;
     }();
     return mode;
 }
@@ -8643,8 +8968,10 @@ bool async_on() {
     return on;
 }
 // (the recorder's half of the Threaded rendering row: with RX_VK_RECORDER unset, vk_recorder.h's mode_from_env asks the row
-// through this, set before anything runs; the checks that build vk_recorder.h alone leave it null, the recorder off)
-[[maybe_unused]] const bool rec_setting_hooked = (rec::g_setting_thread = menu_threaded_rendering, true);
+// through this, set before anything runs; the checks that build vk_recorder.h alone leave it null, the recorder off. The
+// recorder thread's half (menu_recorder_thread: On, or Auto from 6 cores), not the render thread's: on 4 cores Auto has the
+// render thread alone, as the recorder thread beside it was the slowest there, 18 Nov)
+[[maybe_unused]] const bool rec_setting_hooked = (rec::g_setting_thread = menu_recorder_thread, true);
 
 void readback_fell_back(int what) {
     (what == 0 ? bh_st.rb_fallback : what == 1 ? bh_st.tex_page_only : what == 2 ? bh_st.tex_exact : bh_st.rb_exact)++;
@@ -8678,6 +9005,9 @@ uint64_t fastest_kind_cpus() {
 #endif
 void replay_thread_main() {
     SetThreadDescription(GetCurrentThread(), L"mkw_vk replay");
+#ifdef TRACY_ENABLE
+    HT_THREAD_NAME("mkw_vk replay");
+#endif
     fps_render_thread();   // (the FPS counter's render lane is this thread's)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     // (on the core the host keeps free of the game's threads, hos_reserved_cpus: its last physical one)
@@ -8718,11 +9048,15 @@ void replay_thread_main() {
     bool present_held = false;
     int64_t present_held_at = 0;
     auto held_present_run = [&](bool forced) {
+#ifdef TRACY_ENABLE
+        HT_SCOPE("render job: held present");
+#endif
         bh_st.held_ns += bh_now() - present_held_at, bh_st.held_forced += forced;
         present_held = false;
         const int64_t t0 = bh_now();
         drain(0);
         present_value = held_present.value;
+        fo_present.store(held_present.value, std::memory_order_release);   // (frame overlap: its recording ends the frame)
         do_present(held_present.has_tex ? &held_present.tex : nullptr, held_present.has_crop ? held_present.crop : nullptr, held_present.cover);
         bh_shown(held_present.queued);
         update_blocked();
@@ -8771,6 +9105,16 @@ void replay_thread_main() {
         int64_t d0 = 0, x;
         if (timeline) draw_stats(&d0, &x, &x, &x);
         bool deferred = false;
+        // (frame ahead's counters: what is handed over between a frame's last submit and its signal)
+#ifdef TRACY_ENABLE
+        HT_ZONE(ht_job, "render job");   // (one job of the render thread, from the game's hand-over queue)
+        HT_ZONE_TEXTF(ht_job, "%s, value %llu, waited %.3f ms", j.kind == JOB_SUBMIT ? "submit" : j.kind == JOB_PRESENT ? "present" :
+                      j.kind == JOB_EVENT_SIGNAL ? "event signal" : "other", (unsigned long long)j.value,
+                      std::chrono::duration<double, std::milli>(t_start - j.queued).count());
+#endif
+        if (j.kind == JOB_SUBMIT) fa_window = {};
+        else if (j.kind == JOB_REGISTER_TEXTURE || j.kind == JOB_REGISTER_SAMPLER) fa_window.regs++;
+        else if (j.kind == JOB_TEXTURE_RELEASED || j.kind == JOB_PROGRAM_RELEASED) fa_window.releases++;
         switch (j.kind) {
         case JOB_SUBMIT: submit_job(j.handles, j.value, j.queue); break;
         case JOB_PRESENT:   // (the frame's work whole before it is shown)
@@ -8782,6 +9126,7 @@ void replay_thread_main() {
             }
             drain(0);
             present_value = j.value;
+            fo_present.store(j.value, std::memory_order_release);   // (frame overlap: its recording ends the frame)
             do_present(j.has_tex ? &j.tex : nullptr, j.has_crop ? j.crop : nullptr, j.cover);
             bh_shown(j.queued);
             break;
@@ -8812,7 +9157,12 @@ void replay_thread_main() {
                 std::lock_guard ek(ev_cpu_mu);
                 cpu_events.insert(j.ev_gpu);
             }
+            if (j.id) fa_signal_begin();   // (frame ahead's counters: what this capture brings, before it is taken)
+            else fa_window.signals++;
             if (j.id) {   // (its capture: what the game wrote up to the signal, for the work that waited for it)
+#ifdef TRACY_ENABLE
+                HT_SCOPE("signal job: capture");
+#endif
                 std::lock_guard lk(replay_mu);
                 memory_take_capture(j.queue, completed());
                 st_resume_captures++;
@@ -8821,6 +9171,7 @@ void replay_thread_main() {
             burst_begin(0);
             schedule();
             burst_end();
+            fa_in_signal.store(false, std::memory_order_release);
             break;
         }
         update_blocked();
@@ -8868,6 +9219,9 @@ void replay_thread_main() {
 }
 
 void enqueue(Job&& j) {
+#ifdef TRACY_ENABLE
+    HT_SCOPE("enqueue (game thread)");
+#endif
     j.queued = std::chrono::steady_clock::now();
     std::unique_lock lk(q_mu);
     static bool started;
@@ -8983,6 +9337,9 @@ bool bh_cpu_wait_open() {
 void submit_q(const uint64_t* handles, int n, uint64_t queue) {
     tl_ev("submit+", queue, n);
     struct TlSub { ~TlSub() { tl_ev("submit-"); } } tl_sub;
+#ifdef TRACY_ENABLE
+    HT_SCOPE("rx submit_q (game thread)");
+#endif
     FpsRender fr;   // (the FPS counter's Breakdown: the replay, on this thread)
     if (!async_on()) {
         std::lock_guard order(sync_order_mu);
@@ -9038,6 +9395,9 @@ void submit(const uint64_t* handles, int n) {
 }
 void present(const nvn_tex* t, const int crop[4]) {
     fps_presented();   // (the FPS counter: the game's frame ends here, on its presenting thread)
+#ifdef TRACY_ENABLE
+    HT_SCOPE("rx present (game thread)");
+#endif
     gf_note_present();
     programs_presented();   // (the programs' life: whether the game is in a load)
     FpsRender fr;
@@ -9052,14 +9412,13 @@ void present(const nvn_tex* t, const int crop[4]) {
         }
         return do_present(t, crop, wide_cover_sample());
     }
-    {   // (the render thread's whole frames, gate_on) The present is handed over after the CPU's signal its frame's work waits
-        // for: the main thread makes that signal when it has written the frame's data, and the presenting thread, its poll
-        // answered at once, came before it at most presents. The frame is whole at its present, which is where the render
-        // thread starts it (gate_ready). At most RX_VK_FRAME_GATE_MS. RX_VK_PRESENT_AFTER_SIGNAL=0 / 1 (a test): off / on whatever the gate
-        static const bool after = [] {
-            const char* e = getenv("RX_VK_PRESENT_AFTER_SIGNAL");   // (set: its value, 0 off; unset: the gate)
-            return e ? !env_value_off(e) : gate_on();
-        }();
+    {   // (the render thread) The present is handed over after the CPU's signal its frame's work waits for: the main
+        // thread makes that signal when it has written the frame's data, and the presenting thread, its poll answered
+        // at once, came before it at most presents. With whole frames (gate_on) the frame is then whole at its present,
+        // which is where the render thread starts it (gate_ready); without them it stays as it was with them, which is
+        // what jobs replayed as they come were measured with. At most RX_VK_FRAME_GATE_MS. RX_VK_PRESENT_AFTER_SIGNAL=0
+        // (a test): handed over at once
+        static const bool after = env_on_or("RX_VK_PRESENT_AFTER_SIGNAL", true);
         // (as long as the gate gives a job: a frame the game takes longer over is waited for too, not started half written)
         static const auto after_ms = std::max(gate_ms(), std::chrono::milliseconds(hold_ms()));
         if (after) {
@@ -9147,6 +9506,9 @@ void register_texture_queued(int id, const nvn_tex* t, const nvn_view* v) {
     enqueue(std::move(j));
 }
 void event_signal_queued(uint64_t gpu, uint32_t value) {
+#ifdef TRACY_ENABLE
+    HT_SCOPE("rx event_signal (game thread)");
+#endif
     if (!async_on()) {
         std::lock_guard lk(ev_cpu_mu);
         ev_cpu_pending.emplace_back(gpu, value);
@@ -9209,6 +9571,12 @@ bool init_pools_make(const VkCommandPoolCreateInfo& pi) {
 }
 
 } // namespace
+
+/// (frame overlap, vk_internal.h; vk_draw.cpp push_constants) A draw or a dispatch is recorded now; follows: a dispatch, or a
+/// draw whose program follows pointers into the game's memory: its recording reads that memory at the GPU's time
+void frame_overlap_op(bool follows) {
+    if (fo_tracking()) fo.follows += follows;
+}
 
 /// (RX_VK_LOG_EARLY_CHECK, vk_internal.h) a GPU write the replay records now, in place: counted for the pending checks of reads of its
 /// submission let go at an earlier part (kind: 0 a binding, a copy or clear; 1 over 1 MiB; 2 a bare or wide storage range)
@@ -9403,6 +9771,9 @@ void fill_replay_table(MkwVkRenderer& t) {
         if (id == HOS_OPT_GFX_CONTACT_SHADOWS) return opts.gfx_contact_shadows;
         if (id == HOS_OPT_GFX_BASE_QUALITY) return opts.gfx_base_quality;
         if (id == HOS_OPT_GFX_UNCAPPED) return opts.gfx_uncapped;
+        /* (hookshot) Vibration (host/vibration.h), and what plays the controller used last as the host wrote it back */
+        if (id == HOS_OPT_VIBRATION) return opts.vibration;
+        if (id == HOS_OPT_VIBRATION_STATUS) return menu_vibration_status_option();
         return id == 0 ? opts.realtime : id == 1 ? menu_is_open() : id == 2 ? resolution_auto() && !temporal_full_scale() : id == 3 ? (temporal_full_scale() ? 10000 : resolution_scale()) : id == 4 ? opts.pad_background : id == 5 ? opts.text_speed : id == 6 ? opts.mouse_native :
                id == 7 ? opts.mouse_sens : id == 8 ? opts.mouse_invert : id == 9 ? opts.rumble : id == 16 ? opts.invert_cam_x : id == 17 ? opts.invert_cam_y : id == HOS_OPT_GYRO ? opts.gyro : id == HOS_OPT_GYRO_SENS_X ? opts.gyro_sens_x : id == HOS_OPT_GYRO_SENS_Y ? opts.gyro_sens_y : id == HOS_OPT_GYRO_INV_X ? opts.gyro_inv_x : id == HOS_OPT_GYRO_INV_Y ? opts.gyro_inv_y : id == HOS_OPT_GYRO_DEADZONE ? opts.gyro_deadzone :
                id == HOS_OPT_DLSS_JITTER_W || id == HOS_OPT_DLSS_JITTER_H || id == HOS_OPT_DLSS_JITTER_PHASES ? jitter_option(id) : 0;

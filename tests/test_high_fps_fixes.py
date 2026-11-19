@@ -233,6 +233,7 @@ FLAGS_RUNTIME = r"""
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "oot_high_fps.h"
 typedef struct { uint64_t x[32]; uint64_t vreg[32][2]; } Ctx;
@@ -246,6 +247,8 @@ static uint8_t *guest(uint64_t a) {
 }
 #define GP(a) ((void *)guest(a))
 #define G64(a) (*(uint64_t *)GP(a))
+#define HOS_HEAP_BASE 0x1000000000ULL   /* (hos.h; hos_oot_note_link's walk: no Link here) */
+static int hos_guest_range(uint64_t a, uint64_t n) { (void)a, (void)n; return 0; }
 typedef int SRWLOCK;
 #define SRWLOCK_INIT 0
 static void AcquireSRWLockExclusive(SRWLOCK *l) { (void)l; }
@@ -254,6 +257,8 @@ typedef long long LONG64;
 static LONG64 InterlockedIncrement64(volatile LONG64 *p) { return ++*p; }
 static void hos_log(const char *f, ...) { (void)f; }
 static int env_on(const char *name) { (void)name; return 0; }
+static int env_value_off(const char *v) { (void)v; return 0; }
+volatile uint64_t hos_step_probe = 0;   /* (host/nn_vi.c's: the game clock's object, which the cloth's step reads) */
 volatile uint32_t hos_frame_seconds_bits;
 static uint64_t recomp_load64(Ctx *c, uint64_t a) { (void)c; return G64(a); }
 static uint64_t recomp_load32(Ctx *c, uint64_t a) { uint32_t v; (void)c; memcpy(&v, guest(a), 4); return v; }
