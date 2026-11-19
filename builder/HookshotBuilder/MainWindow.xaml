@@ -322,6 +322,9 @@
             <CheckBox x:Name="DesktopTick" Style="{StaticResource Tick}" Content="Desktop shortcut" IsChecked="True" Click="ShortcutsChanged"/>
             <CheckBox x:Name="StartTick" Style="{StaticResource Tick}" Content="Start menu entry" IsChecked="True" Margin="18,0,0,0" Click="ShortcutsChanged"/>
           </StackPanel>
+          <!-- (opened up to date, with no build: the Game files page, to pick other game files or build again) -->
+          <Button x:Name="ReadyFilesLink" Style="{StaticResource LinkButton}" Foreground="{StaticResource InkSoft}" HorizontalAlignment="Center"
+                  Margin="0,18,0,0" Visibility="Collapsed" Content="Game files and build options" Click="ReadyToFiles"/>
           <!-- what the builder keeps on this PC for quick updates (Storage.cs), and letting it go -->
           <StackPanel x:Name="StorageRow" Visibility="Collapsed" HorizontalAlignment="Center" Margin="0,26,0,0" MaxWidth="560">
             <TextBlock x:Name="StorageNote" Style="{StaticResource Note}" TextAlignment="Center" TextWrapping="Wrap"/>

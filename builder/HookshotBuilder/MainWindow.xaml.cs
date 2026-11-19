@@ -148,6 +148,33 @@ public partial class MainWindow : Window
         CheckAll();
         latestTag = await NewestTag();
         RefreshMode();
+        // (a game folder that is already up to date opened on Game files with Play as its button: the player only wants to play or
+        // manage mods, so it opens on the Play page, as after a build. Game files stays one click away there)
+        if (mode == Mode.UpToDate && FilesPage.Visibility == Visibility.Visible && File.Exists(GameExe(OutPath.Text)))
+            ShowReadyUpToDate();
+    }
+
+    /// The Play page for a game folder that is up to date at the start: no build ran, so it says the folder's version, not a time
+    void ShowReadyUpToDate()
+    {
+        finished = OutPath.Text;
+        SetStep(2);
+        ReadyTitle.Text = "Your game is ready";
+        var game = GameVersion(finished);
+        ReadyNote.Text = (latestTag == null ? $"Hookshot {game} (newer versions could not be checked)" : $"Hookshot {game}, the latest version") + $" · {finished}";
+        DesktopTick.IsChecked = File.Exists(Finder.DesktopLink);
+        StartTick.IsChecked = File.Exists(Finder.StartLink);
+        SaveNote.Visibility = Visibility.Collapsed;
+        ReadyFilesLink.Visibility = Visibility.Visible;
+        ShowPage(ReadyPage);
+        _ = ShowStorageUse();
+    }
+
+    void ReadyToFiles(object sender, RoutedEventArgs e)
+    {
+        ReadyFilesLink.Visibility = Visibility.Collapsed;
+        SetStep(0);
+        ShowPage(FilesPage);
     }
 
     bool filesReady;   // (the first page has its game files and saved choices: a start with --update or --launch goes past that)
