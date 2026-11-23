@@ -95,7 +95,7 @@ enum { HOS_OPT_MOUSE_INVERT_X = 61 };
    DualSense on a cable its voice coils through RenHDrum, a Switch controller its own HD rumble, the others their motors),
    Basic every controller's motors, Off nothing. The strength is option 9, every backend's. 63 and 64: 58 is the render
    thread's, 59 transition autosave, 60 Shadow resolution, 61 mouse invert X, 65-71 the detail sliders, 72-75 the item
-   wheel, cycling, the Travel pictures and the HUD layout; 62 is free */
+   wheel, cycling, the Travel pictures and the HUD layout, 76 native zstd's default; 62 is free */
 enum { HOS_OPT_VIBRATION = 63 };
 /* (hookshot) What plays the controller used last, written back by the host each poll (host/pad_sdl.c): its kind times 16
    plus what it says (host/vibration.h's VIB_PAD_*, VIB_SAY_*); Test vibration's cell and help read it. */
@@ -105,6 +105,8 @@ enum { HOS_OPT_VIBRATION_STATUS = 64 };
    screen fitted to its width, as the menus). HOS_WIDE_UI, when set, stands over it. The existing option callback: no new
    member. 71 is Uncap detail sliders', 72 and 73 the item wheel's, 74 the Travel page's pictures.) */
 enum { HOS_OPT_HUD_LAYOUT = 75 };
+/* (HOS_OPT_NATIVE_ZSTD, 76: an unset HOS_NATIVE_ZSTD on this GPU, host/hos_zstd.c: 1 or 2; 0 until the device is made) */
+enum { HOS_OPT_NATIVE_ZSTD = 76 };
 
 /* (hookshot) the controls' names (host/nn_hid.c, host/pad_sdl.c, the pad_ and key_ lines of hookshot_options.ini):
    the Switch's buttons in nn::hid's bit order, and a gamepad's inputs by position (the bottom face button first:

@@ -25,6 +25,13 @@
 #include "vk_menu.h"
 #include "oot_wheel_state.h"
 #include "video_core/textures/astc.h"
+#ifndef _WIN32
+#include "vk_wheel_text.h"   // (third_party/imgui's stb_truetype: the labels' letters off Windows)
+
+// (nx2/ui_fonts.py: the bundled fonts)
+extern const unsigned hookshot_font_strong_size;
+extern const unsigned char hookshot_font_strong[];
+#endif
 
 namespace mkwvk {
 namespace {
@@ -349,7 +356,7 @@ const char* word(int which) {   // 0 Move, 1 Confirm, 2 Cancel
     return en[which];
 }
 
-// ---- text: GDI's letters, white on black, as coverage ----
+// ---- text: the letters as coverage: GDI's on Windows, white on black; stb_truetype's elsewhere (vk_wheel_text.h) ----
 struct TextMask {
     int w = 0, h = 0;
     std::vector<uint8_t> cov;
@@ -422,12 +429,25 @@ TextMask text_mask(const char* s, int px, int pad) {
     return m;
 }
 #else
-// POSIX stub: text rendering not implemented
+// (Linux: the bundled Libertinus Sans Bold, nx2/ui_fonts.py's, drawn by stb_truetype. GDI and its stand-in are gone there:
+// host/posix/gdi_posix.c went with the old menu in 70391859)
+const wheel_text::Face& text_face() {
+    static const wheel_text::Face f = wheel_text::face(hookshot_font_strong, hookshot_font_strong_size);
+    return f;
+}
+// the size of text at px pixels
 void text_size(const char* s, int px, int* w, int* h) {
-    *w = *h = 0;
+    wheel_text::measure(text_face(), s, px, w, h);
 }
 TextMask text_mask(const char* s, int px, int pad) {
-    return TextMask{};
+    TextMask m;
+    if (!text_face().ok) return m;   // (0 by 0: no letters, as when GDI fails)
+    int tw = 0, th = 0;
+    text_size(s, px, &tw, &th);
+    m.w = tw + 2 * pad + 2, m.h = th + 2 * pad + 2;
+    m.cov.assign((size_t)m.w * m.h, 0);
+    wheel_text::draw(text_face(), s, px, pad + 1, pad + 1, m.cov.data(), m.w, m.h);
+    return m;
 }
 #endif
 // text with a dark outline o pixels wide, centred on (cx, cy)
