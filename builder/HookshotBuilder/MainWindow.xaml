@@ -360,6 +360,9 @@
           </StackPanel>
           <Button x:Name="LaunchFolder" Style="{StaticResource LinkButton}" Foreground="{StaticResource InkFaint}" HorizontalAlignment="Center"
                   Margin="0,22,0,0" Content="Open the game folder" Click="LaunchFolderClick"/>
+          <!-- (only when the builder opened this page for an up-to-date game: back to its game files page, LaunchRebuildClick) -->
+          <Button x:Name="LaunchRebuild" Style="{StaticResource LinkButton}" Foreground="{StaticResource InkFaint}" HorizontalAlignment="Center"
+                  Margin="0,6,0,0" Content="Build again from game files" Visibility="Collapsed" Click="LaunchRebuildClick"/>
           <!-- (Save my pipeline list: the zip for the "Submit your pipelines" issue, LaunchShareClick) -->
           <Button x:Name="LaunchShare" Style="{StaticResource LinkButton}" Foreground="{StaticResource InkFaint}" HorizontalAlignment="Center"
                   Margin="0,6,0,0" Content="Save my pipeline list (helps remove stutter)" Click="LaunchShareClick"/>

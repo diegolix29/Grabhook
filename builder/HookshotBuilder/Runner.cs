@@ -13,6 +13,39 @@ sealed record Tools(string Root, string Python, string[]? PythonArgs = null)
     /// Which release these tools are (tools/version.txt, written when the release is packed); null from the source tree
     public string? Version => File.Exists(Path.Combine(Root, "version.txt")) ? File.ReadAllText(Path.Combine(Root, "version.txt")).Trim() : null;
 
+    /// The source tree's own version (git describe, as nx2/version.py names a checkout's build and make_game.py writes it into the
+    /// game folder's hookshot_version.txt); null in a package, or with no git. A builder run from a checkout updates a game to
+    /// this, built from the checkout, not to a release downloaded from github.com
+    public string? SourceVersion
+    {
+        get
+        {
+            if (Version != null || !(Directory.Exists(Path.Combine(Root, ".git")) || File.Exists(Path.Combine(Root, ".git")))) return null;
+            lock (Described)
+            {
+                if (!Described.TryGetValue(Root, out var v)) Described[Root] = v = Describe(Root);
+                return v;
+            }
+        }
+    }
+
+    static readonly Dictionary<string, string?> Described = new(StringComparer.OrdinalIgnoreCase);
+
+    static string? Describe(string root)
+    {
+        try
+        {
+            var si = new ProcessStartInfo("git") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+            foreach (var arg in new[] { "-C", root, "describe", "--tags", "--always", "--dirty", "--match", "v[0-9]*" }) si.ArgumentList.Add(arg);
+            using var p = Process.Start(si);
+            if (p == null) return null;
+            var output = p.StandardOutput.ReadToEnd().Trim();
+            if (!p.WaitForExit(10000)) { try { p.Kill(); } catch (Exception) { } return null; }
+            return p.ExitCode == 0 && output.Length > 0 ? output : null;
+        }
+        catch (Exception) { return null; }
+    }
+
     /// The package's own Python is gone: an antivirus took it, most often, after a false alarm on the download
     public bool OwnPythonMissing => !File.Exists(Python) && Directory.Exists(Path.Combine(Root, "python"));
 

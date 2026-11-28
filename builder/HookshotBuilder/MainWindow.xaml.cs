@@ -148,6 +148,9 @@ public partial class MainWindow : Window
         CheckAll();
         latestTag = await NewestTag();
         RefreshMode();
+        // (a game already built at the latest version: its launch page, Play and Mods + Editor, as Hookshot Launcher.exe opens;
+        // "Build again from game files" there comes back to this page)
+        if (mode == Mode.UpToDate && File.Exists(GameExe(OutPath.Text))) ShowLauncher(OutPath.Text, fromBuilder: true);
     }
 
     bool filesReady;   // (the first page has its game files and saved choices: a start with --update or --launch goes past that)
@@ -199,14 +202,22 @@ public partial class MainWindow : Window
         return null;
     }
 
+    /// A game at another version than the target. Any other one, also one whose name sorts after it: a fork's nightly after a
+    /// rebase can be named for an older tag (v2.2.0-rc.1-0-g751a0239) and still hold newer code than a v2.3.2 built before it
+    bool WantsUpdate(string game) => updateTarget != null && game != updateTarget;
+
+    /// The version a game is updated to: the one chosen in the Version menu; from a source checkout, the checkout itself (its git
+    /// describe, Tools.SourceVersion: built from these sources, nothing downloaded); else the server's newest, else this builder's own
+    string? Target() => pinned ?? Tools.Find()?.SourceVersion ?? Updater.Target(latestTag, Tools.Find()?.Version, Track);
+
     void RefreshMode()
     {
         if (BuildButton == null || updating || runner != null) return;
         var game = OutPath.Text.Length > 2 ? GameVersion(OutPath.Text) : null;
         var builder = Tools.Find()?.Version;
         // (the newest release known: GitHub's, else this builder's own. v2.0.0 took a GitHub that did not answer for "up to date")
-        updateTarget = pinned ?? Updater.Target(latestTag, builder, Track);
-        if (game != null && updateTarget != null && game != updateTarget && !sourcePicked) mode = Mode.UpdateGame;
+        updateTarget = Target();
+        if (game != null && WantsUpdate(game) && !sourcePicked) mode = Mode.UpdateGame;
         else if (game != null && !sourcePicked) mode = Mode.UpToDate;
         else if (latestTag != null && builder != null && builder != updateTarget) mode = Mode.UpdateBuilder;
         else mode = Mode.Build;
@@ -225,13 +236,17 @@ public partial class MainWindow : Window
                 break;
             case Mode.UpdateGame:
                 FilesTitle.Text = "Update available";
-                FilesSub.Text = (pinned != null ? $"You chose Hookshot {pinned} in the Version menu." : $"Hookshot {updateTarget} is available.") +
+                FilesSub.Text = (pinned != null ? $"You chose Hookshot {pinned} in the Version menu."
+                                 : Tools.Find()?.SourceVersion != null ? $"Your source checkout is {updateTarget}."
+                                 : $"Hookshot {updateTarget} is available.") +
                                 $" Your game is {game}: Update builds it again from the game files kept in its folder, compiling only what changed.";
                 BuildButton.Content = "Update";
                 break;
             case Mode.UpToDate:
                 FilesTitle.Text = "Your game is up to date";
-                FilesSub.Text = latestTag == null
+                FilesSub.Text = pinned == null && Tools.Find()?.SourceVersion != null
+                    ? $"Your game is {game}, built from this source checkout. Pick game files below only to build it again from scratch."
+                    : latestTag == null
                     ? $"Your game is {game}, as this builder. github.com did not answer, so newer versions could not be checked."
                     : pinned != null ? $"{game} is the version chosen in the Version menu. Pick game files below only to build it again from scratch."
                     : $"{game} is the latest version. Pick game files below only to build it again from scratch.";
@@ -264,26 +279,31 @@ public partial class MainWindow : Window
         return i >= 0 && i + 1 < a.Length ? a[i + 1].TrimEnd('\\', '/') : null;
     }
 
-    async void ShowLauncher(string folder)
+    bool launchedFromBuilder;   // (the launch page opened by the builder for an up-to-date game, not by Hookshot Launcher.exe)
+
+    /// fromBuilder: the builder's own start found the game up to date, with the newest release already asked for
+    async void ShowLauncher(string folder, bool fromBuilder = false)
     {
         launchFolder = folder;
+        launchedFromBuilder = fromBuilder;
         OutPath.Text = folder;
         StepPill.Visibility = Visibility.Collapsed;
+        LaunchRebuild.Visibility = fromBuilder ? Visibility.Visible : Visibility.Collapsed;
         var game = GameVersion(folder) ?? ReadVersion(folder);
         LaunchVersion.Text = (game != null ? $"Hookshot {game}" : "Hookshot") + " · " + folder;
         LaunchPlay.IsEnabled = File.Exists(GameExe(folder));
         ShowPage(LaunchPage);
-        latestTag = await NewestTag();
-        updateTarget = pinned ?? Updater.Target(latestTag, Tools.Find()?.Version, Track);   // (the chosen version, the server's newest, else this builder's own)
+        if (!fromBuilder) latestTag = await NewestTag();
+        updateTarget = Target();
         if (updateTarget == null) LaunchStatus.Text = "Could not check for updates (github.com did not answer)";
-        else if (game != null && game != updateTarget && GameVersion(folder) != null)
+        else if (game != null && WantsUpdate(game) && GameVersion(folder) != null)
         {
             LaunchStatus.Text = $"Update available: {updateTarget}";
             LaunchStatus.Foreground = new SolidColorBrush(Color.FromRgb(0xB9, 0xC8, 0xFF));
             LaunchStatus.FontWeight = FontWeights.SemiBold;
             LaunchUpdate.Visibility = Visibility.Visible;
         }
-        else if (game != null && game != updateTarget)
+        else if (game != null && WantsUpdate(game))
             LaunchStatus.Text = $"{updateTarget} is out: build this folder again with the Hookshot Builder to get it";
         else LaunchStatus.Text = latestTag == null ? "Up to date with this builder (github.com did not answer)" : "Up to date";
     }
@@ -331,7 +351,7 @@ public partial class MainWindow : Window
     }
     /// (a track other than these tools' own: its newest is installed, even an older version; or a version chosen in the Version
     /// menu: that one, older or newer)
-    bool Switching => pinned != null || Track != Updater.TrackOf(Tools.Find()?.Version);
+    bool Switching => pinned != null || (Tools.Find()?.SourceVersion == null && Track != Updater.TrackOf(Tools.Find()?.Version));   // (a checkout's own build is no switch)
 
     /// The version to update to as far as the server says: the one chosen in the Version menu, else the track's newest (null: the
     /// server did not answer)
@@ -406,8 +426,18 @@ public partial class MainWindow : Window
     void LaunchPlayClick(object sender, RoutedEventArgs e)
     {
         StartGame(launchFolder);
-        Application.Current.Shutdown();
+        LeaveForGame();
     }
+
+    /// (after Play: Hookshot Launcher.exe's start closes, as a launcher does; the builder's minimizes, as its own Play does)
+    void LeaveForGame()
+    {
+        if (launchedFromBuilder) WindowState = WindowState.Minimized;
+        else Application.Current.Shutdown();
+    }
+
+    /// (the launch page the builder opened: back to the game files page, to build again from scratch)
+    void LaunchRebuildClick(object sender, RoutedEventArgs e) => ToFiles();
 
     // ---- Mods + Editor (ToolsPage): the game folder's mods and its saves; Back comes back to the page it was opened from, and
     // Save and play starts the game as Play does there ----
@@ -423,7 +453,7 @@ public partial class MainWindow : Window
     }
 
     void LaunchToolsClick(object sender, RoutedEventArgs e) =>
-        OpenTools(launchFolder, LaunchPage, folder => { StartGame(folder); Application.Current.Shutdown(); });
+        OpenTools(launchFolder, LaunchPage, folder => { ShowPage(LaunchPage); StartGame(folder); LeaveForGame(); });
 
     void ReadyToolsClick(object sender, RoutedEventArgs e) =>
         OpenTools(finished, ReadyPage, folder => { ShowPage(ReadyPage); StartGame(folder); WindowState = WindowState.Minimized; });
