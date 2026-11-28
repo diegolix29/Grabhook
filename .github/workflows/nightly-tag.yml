@@ -2,7 +2,7 @@ name: Nightly Tag
 
 on:
   push:
-    branches: [nightly]
+    branches: [nightly-actions]
 
 permissions:
   contents: write
