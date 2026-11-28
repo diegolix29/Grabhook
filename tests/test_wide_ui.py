@@ -1,5 +1,5 @@
 """The HUD's pane planner (ozwaldorf's Extended ultrawide menus,
-https://github.com/NotRexed/Hookshot/pull/2843) moves a HUD layout's side panes out
+https://github.com/ZuanCrisp/Zelda-OOT-Port/pull/2843) moves a HUD layout's side panes out
 to a wider screen's edges, and only while the picture is not 16:9.
 
 nx2/oot_wide.py calls host/hos_wide_ui.c from f_8154cab0, where the game makes a pane's final transform: the parent it is
@@ -20,6 +20,8 @@ from pathlib import Path
 RUN_ALL_ARGS = ["--cc", "gcc"]
 
 ROOT = Path(__file__).resolve().parents[1]
+# (env_on, the switches' rule, before the code cut out of the sources: gpu/vk/compat/hookshot_env.h)
+ENV_ON_H = str(ROOT / "gpu" / "vk" / "compat" / "hookshot_env.h")
 sys.path.insert(0, str(ROOT / "nx2"))
 import oot_wide  # noqa: E402
 
@@ -42,6 +44,9 @@ typedef void (*A64Fn)(Ctx *);
 A64Fn a64_lookup(uint64_t addr);
 static void hos_log(const char *f, ...) { (void)f; }
 static int64_t hos_now_ns(void) { return 0; }
+/* (the Insert menu's rows, host/rx_backend.c rx_option: the Graphics tab's HUD layout, 75, as fixture_hud_layout says) */
+int fixture_hud_layout;
+int rx_option(int id, int otherwise) { return id == 75 ? fixture_hud_layout : otherwise; }
 '''
 
 FIXTURE_MAIN = r'''
@@ -259,7 +264,7 @@ def main():
         c = Path(tmp) / "fixture.c"
         exe = Path(tmp) / "fixture"
         c.write_text(src, encoding="utf-8")
-        cc = subprocess.run([a.cc, "-std=c11", "-O1", "-Wall", "-Wno-unused-function", "-o", str(exe), str(c), "-lm"],
+        cc = subprocess.run([a.cc, "-std=c11", "-O1", "-include", ENV_ON_H, "-Wall", "-Wno-unused-function", "-o", str(exe), str(c), "-lm"],
                             capture_output=True, text=True)
         check(cc.returncode == 0, "fixture did not compile:\n" + cc.stdout + cc.stderr)
         run = subprocess.run([str(exe)], capture_output=True, text=True)

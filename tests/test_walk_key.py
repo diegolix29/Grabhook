@@ -131,7 +131,7 @@ static int64_t hos_now_ns(void) { return 0; }
 static int npresses;
 static int64_t script_end_ms;
 static int64_t script_elapsed_ms(int64_t now) { (void)now; return 0; }
-static void scripted_input(uint64_t *b, int32_t s[4]) { (void)b; (void)s; }
+static void scripted_input(uint64_t *b, uint64_t *t, int32_t s[4]) { (void)b; (void)t; (void)s; }
 void hos_oot_autoload_input(void) {}   /* (host/oot_autoload.c: Skip title screen off) */
 int hos_control_input(uint64_t *buttons, int32_t stick[4]) { (void)buttons; (void)stick; return 0; }   /* (host/control.c: off) */
 static int game_in_front(void) { return front; }
@@ -147,6 +147,7 @@ static int32_t pad_stick[4], mouse_right[2];
 static int mouse_captured;
 static void pads_read(uint64_t *b, int32_t s[4]) { (void)b; stick_max(s, pad_stick); }
 int hos_mouse_native(void) { return -1; }
+int hos_mouse_in_game_menu(void) { return 0; }   /* (display.c: none of the game's menus has the mouse) */
 void hos_mouse_native_free(int free) { (void)free; }
 void hos_mouse_native_stick(int held) { (void)held; }
 static void mouse_setup(void) {}
@@ -167,7 +168,8 @@ static int fails;
 static uint64_t buttons;
 static int32_t st[4];
 static void poll(void) {
-    read_input(&buttons, st);
+    uint64_t taps;   /* (the presses read_input reports apart, nn_hid.c: none asked of here) */
+    read_input(&buttons, &taps, st);
     CHECK(oc_consumed_pads == 0);   /* the inactive note layer must not consume the controller while walking */
 }
 static void release(void) { memset(held, 0, sizeof held); }

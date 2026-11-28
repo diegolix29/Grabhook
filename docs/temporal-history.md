@@ -56,20 +56,20 @@ The existing packed output header is unchanged. `tests/test_psychov35_dlss.py` c
 
 ### Hookshot review and NVIDIA frame generation
 
-This path adapts [Hookshot #2707](https://github.com/NotRexed/Hookshot/pull/2707),
+This path adapts [Hookshot #2707](https://github.com/ZuanCrisp/Zelda-OOT-Port/pull/2707),
 head `f1d654ce6f841fd4ce5bcbbe8900629a5394e484`, by nooblikejagger. It is an open draft at the time of review.
 Its author reports a successful RTX 4070 SUPER HDR-display test for DLSS, but no controlled performance comparison
 or NVIDIA frame-generation measurement. Those results do not validate this Hookshot port.
 
-[Hookshot #2481](https://github.com/NotRexed/Hookshot/pull/2481) introduced PsychoV35 and deliberately narrowed
+[Hookshot #2481](https://github.com/ZuanCrisp/Zelda-OOT-Port/pull/2481) introduced PsychoV35 and deliberately narrowed
 RGBA16F to Native HDR plus PsychoV35. Its discussion confirms that selecting DLSS and frame generation in the menu
-did not prove they ran: the log revealed the format rejection and fallback. [Hookshot #2243](https://github.com/NotRexed/Hookshot/pull/2243)
+did not prove they ran: the log revealed the format rejection and fallback. [Hookshot #2243](https://github.com/ZuanCrisp/Zelda-OOT-Port/pull/2243)
 established the native-HDR DLSS encoding; its author confirmed that it landed through
-[Hookshot #2342](https://github.com/NotRexed/Hookshot/pull/2342). Removing the format
+[Hookshot #2342](https://github.com/ZuanCrisp/Zelda-OOT-Port/pull/2342). Removing the format
 check alone would leave a packed-format storage shader bound to an RGBA16F image. Skipping the prep decode because
 storage is floating point would instead change brightness.
 
-[Hookshot #2118](https://github.com/NotRexed/Hookshot/pull/2118), merged, supplies the NGX frame-generation path
+[Hookshot #2118](https://github.com/ZuanCrisp/Zelda-OOT-Port/pull/2118), merged, supplies the NGX frame-generation path
 already in Hookshot. It takes the temporal chain's inputs and logs successful and fallback sets every 600 presents.
 In Hookshot, `temporal_upscale` calls `dlss_fg_inputs` after a successful evaluation and output dispatch. That function
 copies the frame's depth and motion and carries its camera and history reset; it does not inspect the scene colour format.
@@ -89,18 +89,21 @@ frame after a hot switch is insufficient evidence; a menu selection alone is ins
 
 ## Native HDR and FSR 3.1 frame generation
 
-FSR 3.1 interpolation prepares its own scene depth and camera motion, independently of the shared upscaler chain.
-`RX_VK_FSR_FG=1` asks for its midpoint at Frame generation 2x. Native HDR PsychoV35 also needs the existing
+FSR 3.1 interpolation prepares its own scene depth and camera motion, and takes the shared chain's motion over it, the
+skinned draws' own in it, whenever the chain makes one: with an engine drawing, or for the interpolation alone with none
+(`temporal_fg_inputs`). It makes the frames at any Frame generation setting with Frame generation by at FSR 3.1 FG, or at DLSS FG where DLSS FG
+does not (`RX_VK_FSR_FG=0` never, `=1` over the row). Native HDR PsychoV35 also needs the existing
 compatibility policy (enabled unless `RX_VK_PSYCHOV35_DLSS=0`) to accept matching RGBA16F network buffers. Known and shape-detected networks use
 matching sampled/storage views; mixed formats and unrelated dispatches are rejected. This does not enable the legacy
-FSR 3.1 upscaler. Frame generation remains a separate opt-in; its PsychoV35 input compatibility now defaults on.
+FSR 3.1 upscaler. Its PsychoV35 input compatibility defaults on. With PsychoV35 and no engine drawing, the chain does not
+take the RGBA16F scene, so the interpolation keeps its own camera motion there.
 
 The present copied into frame generation can contain PQ codes despite its UNORM capture storage. Pass the captured
 present's native-PQ flag from both presentation paths; give the same transfer function and peak luminance to the AMD
 frame-interpolation and optical-flow constant blocks. SDR retains transfer 0 and its unused 0..1 range; native PQ uses
 transfer 1 and 0..the selected HDR peak in nits. This corrects Native HDR metadata for Vanilla too. The SDK fields are
 documented in [AMD's frame-interpolation guide](https://gpuopen.com/manuals/fidelityfx_sdk/techniques/frame-interpolation/).
-No vendored shader or constant-block layout changes are needed.
+The constant-block layout is the SDK's; its one padding word carries the made frame's place (below).
 
 Scene input format or tone-map changes reset depth/motion history. Encoding or PQ peak changes, frame gaps, cuts and
 resizes reset interpolation history, so frames in different colour spaces are never blended. A reset frame keeps the
@@ -111,6 +114,26 @@ On NVIDIA hardware, disable NVIDIA FG to isolate FSR. Inspect `fsr3fi` generated
 PQ/peak diagnostic and actual generated captures; a selected menu row proves none of these. Record GPU/driver/OS,
 scene and exact commits. These are functional checks, not an uncapped performance measurement or calibrated HDR proof.
 
-Existing limitations remain: a single midpoint at 2x only, camera-derived motion without the shared chain's actor
-vectors, and no HUD-less colour. HUD smearing/ghosting can remain, so FSR generation stays opt-in; 3x and higher use
-the renderer's existing generation path. This change does not solve the separate general scene-transition flicker.
+AMD's passes make the midpoint only and move the HUD with the scene. `scripts/fsr3_shaders.py` (`FI_PATCHES`) compiles
+them from a patched copy of the SDK's headers, `third_party/` unchanged: the made frame's place `t` (0 the frame before, 1
+this one) comes from cbFI's padding word, so a set makes each of its frames at its own place (k/m at a fixed multiplier;
+at Auto, each refresh's), and a pixel the same in both frames while the scene there moves (the HUD drawn over it) is kept
+where it is (dispatchFlags bit 16; `RX_VK_FSR_FG_HUD=0` turns it off). The optical flow and the dilated inputs run once
+a game frame, the rest once a made frame, and the interpolation is given every present it is asked for, with no frame to
+make too, so its history is the frame before whatever the next set asks for. That guess missed the HUD's see-through
+parts (the minimap, the button prompts' backing), its soft edges and anything of it that animates, which still moved with
+the scene: a HUD that smeared and shook at every turn of the camera (#1310, #1420). So the HUD is now known where it can be: the picture is copied right after the gameplay upscale writes it, whoever
+draws that upscale (`vk_framegen.cpp` `framegen_hud_before`, from `vk_draw.cpp`'s dispatch), and at the present what the
+game drew over it since is the HUD, marked 0 in the interpolation source's alpha (`hud_source`, `shaders/fg_hud.comp`;
+dispatchFlags bit 17). Those pixels are this frame's, and a sample landing on the HUD in either frame takes the other's. A
+frame with no gameplay upscale (menus, movies) or a picture not the presented one's size keeps the guess. Since #1487,
+FSR 3.1 interpolates that copy (AMD's HUD-less colour) and the frame's HUD is laid over each made frame. Laid over whole,
+the presented pixel brought the real frame's scene through the HUD's see-through parts (the hearts' glow, the item box's
+shadow, faint icons, the minimap): a halo of the real frame's background around every HUD element against the made frame's
+moved scene (#1565). So how see-through each HUD pixel is, T, is learned from frame to frame: the HUD stays where it is
+while the scene behind it moves, so the picture before and after the HUD give D1 - D0 = T (S1 - S0), fitted over the
+colour's channels and kept from frame to frame (`shaders/fg_hud_layer.comp`), and started again where T no longer
+explains a frame (the HUD changed). FSR 3.1 is given the HUD-less colour as its present too, so it lays nothing over, and
+each made frame gets B + T times its own scene, B the HUD's own colour (`shaders/fg_hud_composite.comp`); where T is not
+known (the HUD just appeared or changed, nothing moved behind it yet) the presented pixel, as before
+(`RX_VK_FSR_FG_HUD_LAYER=0`: everywhere, for an A/B). This does not solve the separate general scene-transition flicker.

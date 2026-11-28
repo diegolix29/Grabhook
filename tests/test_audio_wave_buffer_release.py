@@ -52,6 +52,7 @@ static int sink_mix = -1;
 static void source_frame(Voice *v, const WB *w, int64_t s, float *out) { (void)v; (void)w; (void)s; out[0] = 0; }
 static void adpcm_seek(Voice *v, const WB *w) { (void)v; (void)w; }
 static int16_t adpcm_sample(Voice *v, const WB *w, int64_t s) { (void)v; (void)w; (void)s; return 0; }
+static int wheel_hushes(const Voice *v) { (void)v; return 0; }   /* (the item wheel's hush: the wheel closed here) */
 """]
     # The merged renderer's command application also owns Aux state. Include its
     # production declarations/reset helpers without replacing the wave-buffer code.
@@ -60,7 +61,7 @@ static int16_t adpcm_sample(Voice *v, const WB *w, int64_t s) { (void)v; (void)w
     actual.append(helper.block(source, "static void aux_reset("))
     actual.extend(helper.block(source, marker) for marker in (
         "static void put_handle(", "static int get_handle(", "static int voice_index(", "static Voice *voice_of(",
-        "static WB read_wb(", "static void release_wb(", "static int next_source_frame("))
+        "static WB read_wb(", "static int wb_in_guest(", "static void release_wb(", "static int next_source_frame("))
     actual.extend([queue, helper.block(source, "static void apply("), helper.block(source, "static void submit("),
                    helper.block(source, "static void commit(")])
     actual.extend(helper.block(source, "HLE(" + name + ")") for name in (APPEND, RELEASED, COUNT, STATE))

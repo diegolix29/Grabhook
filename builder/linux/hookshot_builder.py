@@ -980,7 +980,7 @@ class Builder(tk.Tk):
                              cursor="hand2")
         track.grid(row=1, column=0, sticky="we")
         track.bind("<<ComboboxSelected>>", self.on_track_changed)
-        # (the Version menu: Newest, the track's newest as before, or any release on git.notrexed.dev, older ones too)
+        # (the Version menu: Newest, the track's newest as before, or any release on github.com, older ones too)
         self.section(tracks, "Version", 2, top=12)
         self.version_box = ttk.Combobox(tracks, textvariable=self.version, values=[NEWEST] + ([self.pinned] if self.pinned else []),
                                         state="readonly", font="HsNote", cursor="hand2", postcommand=self.load_versions)
@@ -1084,9 +1084,9 @@ class Builder(tk.Tk):
             doc = self.saves_tool("list")
             found = []
             for source in doc.get("sources", []):
-                programs = [n for n in source["display"].split(" / ") if n != "NX2navi"]
-                # (emulators that share one save folder, Eden's forks: one row, its programs said under it; one port unnamed)
-                shown = ("another PC port" if source["name"] == "nx2navi" else "your emulator's save" if len(programs) > 1
+                programs = [n for n in source["display"].split(" / ") if n != "another PC port"]
+                # (emulators that share one save folder, Eden's forks: one row, its programs said under it; the other port by what it is)
+                shown = ("another PC port" if source["name"] == "pcport" else "your emulator's save" if len(programs) > 1
                          else programs[0])
                 who = "%s and %s keep their saves here · " % (", ".join(programs[:-1]), programs[-1]) if len(programs) > 1 else ""
                 for save in source["saves"]:
@@ -1370,7 +1370,7 @@ class Builder(tk.Tk):
         if self.versions_asked:
             return
         self.versions_asked = True
-        self.version_box.configure(values=[NEWEST, "Reading the releases from git.notrexed.dev…"])
+        self.version_box.configure(values=[NEWEST, "Reading the releases from github.com…"])
 
         def run():
             self.lines.put(("versions", linux_update.all_releases()))
@@ -1379,7 +1379,7 @@ class Builder(tk.Tk):
     def fill_versions(self, releases):
         if releases is None:
             self.versions_asked = False
-            values = [NEWEST, "git.notrexed.dev did not answer: open the menu again to retry"]
+            values = [NEWEST, "github.com did not answer: open the menu again to retry"]
             self.version_tags = {}
         else:
             self.version_tags = {linux_update.release_label(r): r for r in releases}

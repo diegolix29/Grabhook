@@ -24,6 +24,7 @@
 #include "hookshot_env.h"
 #endif
 #include "vram_compact.h"
+#include "memory_priority.h"
 #include "vk_work.h"   // (last: RX_VK_RECORDER=defer drains before the destructions and the invalidate below)
 
 namespace mkwvk {
@@ -134,19 +135,69 @@ void tag_mapped(const VmaAllocationInfo& info, MemKind kind) {
 std::atomic<int> vram_alloc_failures{0};   // (images VRAM refused, read by the texture budget)
 
 
+/// Largest DEVICE_LOCAL heap size in bytes reported by Vulkan physical device memory properties.
+static uint64_t device_local_heap_bytes() {
+    uint64_t heap = 0;
+    for (uint32_t h = 0; h < dev.memory.memoryHeapCount; h++)
+        if (dev.memory.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) heap = std::max<uint64_t>(heap, test_vram_bytes(dev.memory.memoryHeaps[h].size));   // (RX_VK_TEST_VRAM_MB)
+    return heap;
+}
+
+// (hookshot) RX_VK_MEMORY_PRIORITY's priorities (memory_priority.h), read once. With the extension on, VMA gives each pool of
+// ours and each allocation with a memory object of its own the priority in its create info, and a zero left there is the
+// lowest there is: every pool and every allocation below sets one. Off, VMA ignores them all
+static const memory_priority::Tiers& memory_tiers() {
+    static const memory_priority::Tiers t = memory_priority::parse(getenv("RX_VK_MEMORY_PRIORITY"));
+    return t;
+}
+
+// (hookshot, issue 136) VMA gives an emptied block back to the driver with vkFreeMemory on the thread that emptied it, and
+// the image pool's defragmentation empties them on the render thread, one a pass: 5 to 7 ms a block on the bench's RTX
+// 3060 Ti, about 250 ms on a player's RTX 4080 SUPER (83 passes in a row: 5 frames a second at the Market for half a
+// minute). VMA is done with the handle when it calls, so the call goes to the reaper below, which already makes the
+// images' driver calls, in the order given: the images destroyed before it are gone before the block is.
+// RX_VK_FREE_LATER=0: on the caller's thread, as before
+void reap(std::function<void()> fn);
+thread_local bool on_reaper = false;
+VKAPI_ATTR void VKAPI_CALL free_memory_later(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* cb) {
+    static const bool later = !getenv("RX_VK_FREE_LATER") || atoi(getenv("RX_VK_FREE_LATER")) != 0;
+    const bool queued = later && !on_reaper;
+    const auto free_now = [device, memory, cb, queued] {
+        const auto t0 = std::chrono::steady_clock::now();
+        vkFreeMemory(device, memory, cb);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        static std::atomic<int> logged{0};
+        if ((ms > 20.0 || logged.load() < 4) && logged++ < 24)
+            logf("vk: a memory block given back to the driver in %.2f ms%s", ms, queued ? ", off the thread that emptied it" : "");
+    };
+    if (!queued) return free_now();
+    reap(free_now);
+}
+
 bool vma_init(PFN_vkGetInstanceProcAddr gipa) {
     VmaVulkanFunctions f{};
     f.vkGetInstanceProcAddr = gipa;
     f.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
+    f.vkFreeMemory = free_memory_later;   // (the others are fetched: VMA keeps the pointers it is given)
     VmaAllocatorCreateInfo ci{};
     ci.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT |
                (dev.memory_budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0);
+    if (dev.memory_priority) ci.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_PRIORITY_BIT;
+    if (memory_tiers().unread)
+        logf("vk: memory priority (RX_VK_MEMORY_PRIORITY): the value is not <targets>,<textures> with two numbers from 0 to 1 "
+             "(a decimal point, not a comma): the usual %.2f and %.2f instead", memory_tiers().targets, memory_tiers().textures);
+    if (memory_tiers().on && dev.memory_priority)
+        logf("vk: memory priority (RX_VK_MEMORY_PRIORITY, VK_EXT_memory_priority): render targets %.2f, textures %.2f, the rest %.2f",
+             memory_tiers().targets, memory_tiers().textures, memory_tiers().rest);
+    else if (memory_tiers().on)
+        logf("vk: memory priority (RX_VK_MEMORY_PRIORITY): the device has no VK_EXT_memory_priority with its feature, nothing changes");
     ci.physicalDevice = dev.physical;
     ci.device = dev.device;
     ci.instance = dev.instance;
     ci.vulkanApiVersion = VK_API_VERSION_1_3;
     ci.pVulkanFunctions = &f;
-    ci.preferredLargeHeapBlockSize = 64ull << 20;   // (64 MB blocks: Eglantine found 256 MB ones wasted VRAM)
+    // (64 MB blocks on > 8 GB cards; 32 MB on <= 8 GB cards to halve fragmentation in default heap 0 blocks)
+    ci.preferredLargeHeapBlockSize = device_local_heap_bytes() <= vram_compact::GLOBAL_MIN_GRAPHICS_REQ ? (32ull << 20) : (64ull << 20);
     return vmaCreateAllocator(&ci, &vma) == VK_SUCCESS;
 }
 
@@ -166,15 +217,14 @@ const uint64_t kImageBlock = (getenv("RX_VK_IMAGE_BLOCK_MB") ? (uint64_t)std::ma
 // (hookshot) and the render targets' images in blocks of their own (texture_get's for a target: OoT's transient ones, made and let go
 // all the time). In the same blocks as the textures that stay, each one gone left a hole beside a texture that kept its block: the
 // pool's 47-54 blocks (6-6.9 GB) held 1.9-3.6 GB of images in Kokiri Forest, VRAM sat at 93-98% of what the driver allows, and an
-// image made there then took 30-70 ms (RTX 5070). RX_VK_TARGET_BLOCKS=0: in the textures' blocks, as before
+// image made there then took 30-70 ms (RTX 5070)
 VmaPool target_image_pool = VK_NULL_HANDLE;
 bool target_pool_tried = false;
 VmaPool images_pool();
 VmaPool target_images_pool() {
     if (target_pool_tried) return target_image_pool;
     target_pool_tried = true;
-    static const bool off = getenv("RX_VK_TARGET_BLOCKS") && !atoi(getenv("RX_VK_TARGET_BLOCKS"));
-    if (off || !images_pool()) return VK_NULL_HANDLE;
+    if (!images_pool()) return VK_NULL_HANDLE;
     VkImageCreateInfo rep{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};   // (the image pool's representative image: the same memory type)
     rep.imageType = VK_IMAGE_TYPE_2D;
     rep.format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -187,11 +237,14 @@ VmaPool target_images_pool() {
     ai.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     uint32_t type = 0;
     if (vmaFindMemoryTypeIndexForImageInfo(vma, &rep, &ai, &type) != VK_SUCCESS) return VK_NULL_HANDLE;
+    const uint64_t block_size =
+        device_local_heap_bytes() <= vram_compact::GLOBAL_MIN_GRAPHICS_REQ ? std::min<uint64_t>(kImageBlock, 16ull << 20) : kImageBlock;
     VmaPoolCreateInfo pi{};
     pi.memoryTypeIndex = type;
-    pi.blockSize = kImageBlock;
+    pi.blockSize = block_size;
+    pi.priority = memory_tiers().targets;
     if (vmaCreatePool(vma, &pi, &target_image_pool) != VK_SUCCESS) target_image_pool = VK_NULL_HANDLE;
-    logf("vk: render targets' images from blocks of their own (%llu MB, memory type %u)%s", (unsigned long long)(kImageBlock >> 20),
+    logf("vk: render targets' images from blocks of their own (%llu MB, memory type %u)%s", (unsigned long long)(block_size >> 20),
          type, target_image_pool ? "" : ": not made");
     return target_image_pool;
 }
@@ -202,11 +255,8 @@ VmaPool target_images_pool() {
 // none on an integrated GPU: vram_compact::blocks_at_start. RX_VK_IMAGE_PREALLOC=<blocks>: that many, 0: none)
 static size_t blocks_at_start(bool holds_textures) {
     if (!holds_textures) return 0;
-    uint64_t heap = 0;
-    for (uint32_t h = 0; h < dev.memory.memoryHeapCount; h++)
-        if (dev.memory.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) heap = std::max<uint64_t>(heap, test_vram_bytes(dev.memory.memoryHeaps[h].size));
     if (const char* e = getenv("RX_VK_IMAGE_PREALLOC")) return (size_t)std::max(0, atoi(e));
-    return (size_t)vram_compact::blocks_at_start(heap, kImageBlock, holds_textures,
+    return (size_t)vram_compact::blocks_at_start(device_local_heap_bytes(), kImageBlock, holds_textures,
                                                  dev.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
 }
 /// The pool with n blocks made now, or empty when there is no room for them (its blocks made as needed); the blocks made
@@ -236,6 +286,7 @@ VmaPool images_pool() {
     VmaPoolCreateInfo pi{};
     pi.memoryTypeIndex = type;
     pi.blockSize = kImageBlock;
+    pi.priority = memory_tiers().rest;   // (the textures' too when they are made here: RX_VK_COMPACT=0)
     const size_t n = make_pool(pi, blocks_at_start(!vram_compact::enabled(getenv("RX_VK_COMPACT"))), image_pool);
     logf("vk: images from a pool of %llu MB blocks (memory type %u), %zu made at the start%s", (unsigned long long)(kImageBlock >> 20), type,
          n, image_pool ? "" : ": not made");
@@ -267,6 +318,7 @@ VmaPool textures_pool() {
     VmaPoolCreateInfo pi{};
     pi.memoryTypeIndex = type;
     pi.blockSize = kImageBlock;
+    pi.priority = memory_tiers().textures;
     texture_pool_kept = make_pool(pi, blocks_at_start(true), texture_pool) * kImageBlock;
     logf("vk: textures from a pool of their own, %llu MB blocks (RX_VK_COMPACT), %llu made at the start%s",
          (unsigned long long)(kImageBlock >> 20), (unsigned long long)(texture_pool_kept / kImageBlock), texture_pool ? "" : ": not made");
@@ -342,15 +394,14 @@ bool create_image(const VkImageCreateInfo& ci, VkImage& image, VmaAllocation& al
     // (in VRAM or not at all: an image VMA puts in system memory when VRAM is full is read over PCIe every frame,
     // and takes the RAM the game and everything else on the machine need)
     ai.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    ai.priority = memory_priority::image(memory_tiers(), target, textures);   // (a memory object of its own; a pool's block has its pool's)
     if (dev.memory_budget) ai.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
     if (dedicated) {   // (a memory object of its own, which freeing gives back whole: a pool's block is kept by VMA when it empties)
         VmaAllocationCreateInfo dai = ai;
         dai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
         if (vmaCreateImage(vma, &ci, &dai, &image, &allocation, nullptr) == VK_SUCCESS) return note_alloc(allocation, image_kind(ci)), true;
     }
-    static const bool no_pool = env_on("RX_VK_NO_IMAGE_POOL");
-    if (VmaPool pool = no_pool ? VK_NULL_HANDLE
-                       : textures && textures_pool() ? textures_pool()
+    if (VmaPool pool = textures && textures_pool() ? textures_pool()
                        : target && target_images_pool() ? target_images_pool() : images_pool()) {
         VmaAllocationCreateInfo pai = ai;
         pai.pool = pool;
@@ -367,9 +418,9 @@ bool create_image(const VkImageCreateInfo& ci, VkImage& image, VmaAllocation& al
     }
     // (hookshot) VRAM is full (a 4 GB card at a high resolution, #96): an image left unmade is a black screen, so it goes
     // to system memory instead, slow but drawn
-    if (env_on("RX_VK_IMAGES_VRAM_ONLY")) return false;
     VmaAllocationCreateInfo sai{};
     sai.usage = VMA_MEMORY_USAGE_AUTO;
+    sai.priority = ai.priority;
     if (vmaCreateImage(vma, &ci, &sai, &image, &allocation, nullptr) != VK_SUCCESS) return vram_alloc_failures++, false;
     note_alloc(allocation, image_kind(ci));
     static std::atomic<int> told{0};
@@ -394,6 +445,7 @@ bool reap_on() {
         const char* e = getenv("RX_VK_REAP");
         if (e && env_value_off(e)) return false;
         std::thread([] {
+            on_reaper = true;
             std::vector<std::function<void()>> batch;
             for (;;) {
                 {
@@ -483,6 +535,15 @@ uint64_t allocation_size(VmaAllocation allocation) {
     if (allocation) vmaGetAllocationInfo(vma, allocation, &info);
     return info.size;
 }
+// (hookshot) RX_VK_BUFFER_BUDGET=0: a host-visible buffer made where VMA prefers it whatever its heap's budget, as before
+static bool buffer_budget_on() {
+    static const bool on = [] {
+        const bool v = env_on_or("RX_VK_BUFFER_BUDGET", 1);   // (hookshot_env.h: unset is on)
+        if (!v) logf("vk: host-visible buffers made where VMA prefers them whatever their heap's budget, as before (RX_VK_BUFFER_BUDGET=0)");
+        return v;
+    }();
+    return on;
+}
 bool create_buffer(uint64_t size, VkBufferUsageFlags usage, bool host_visible, VkBuffer& buffer,
                    VmaAllocation& allocation, void** mapped, bool dedicated) {
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -490,13 +551,26 @@ bool create_buffer(uint64_t size, VkBufferUsageFlags usage, bool host_visible, V
     bi.usage = usage;
     VmaAllocationCreateInfo ai{};
     ai.usage = VMA_MEMORY_USAGE_AUTO;
+    ai.priority = memory_tiers().rest;
     if (host_visible) ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
     // (a buffer with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT gets VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT from VMA:
     // vma_init sets VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT)
-    static const bool blocks = env_on("RX_VK_BLOCK_BUFFERS");
-    if (dedicated && !blocks) ai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+    if (dedicated) ai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
     VmaAllocationInfo info{};
-    if (vmaCreateBuffer(vma, &bi, &ai, &buffer, &allocation, &info) != VK_SUCCESS) return false;
+    // (hookshot) a host-visible buffer first where its heap's budget has room: asked to stay within the budgets, VMA takes
+    // the next memory type the buffer can use when the heap of the one it prefers is full. Not asked, it put a host-visible buffer
+    // the GPU reads (the staging arenas: STORAGE, for the ASTC decoder) in DEVICE_LOCAL | HOST_VISIBLE whatever that heap held. On
+    // a Legion Go (Radeon 780M, 8 GB UMA, no resizable BAR) that heap is the carve-out's 256 MB window, of which AMD's Windows
+    // driver allows 243 MB; a save load's or an area's staging took it to 252-277 MB while VRAM as a whole stood at 1.9 of 7.8 GB,
+    // and the driver refused every submit after (VK_ERROR_OUT_OF_DEVICE_MEMORY): a black screen, the sound going on. Now such an
+    // arena goes to system memory, which the GPU reads as well (the same RAM on an APU). Where no heap has room, made as before
+    VkResult made = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (host_visible && dev.memory_budget && buffer_budget_on()) {
+        VmaAllocationCreateInfo within = ai;
+        within.flags |= VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+        made = vmaCreateBuffer(vma, &bi, &within, &buffer, &allocation, &info);
+    }
+    if (made != VK_SUCCESS && vmaCreateBuffer(vma, &bi, &ai, &buffer, &allocation, &info) != VK_SUCCESS) return false;
     tag_mapped(info, mem_kind_tag);
     note_alloc(allocation, mem_kind_tag);
     if (mapped) *mapped = info.pMappedData;
@@ -511,12 +585,20 @@ bool create_buffer_cached(uint64_t size, VkBufferUsageFlags usage, VkBuffer& buf
     bi.usage = usage;
     VmaAllocationCreateInfo ai{};
     ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+    ai.priority = memory_tiers().rest;
     ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
     if (dedicated) ai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;   // (its own memory object: no part of a 64 MB block left unused)
     VmaAllocationInfo info{};
     if (vmaCreateBuffer(vma, &bi, &ai, &buffer, &allocation, &info) != VK_SUCCESS) return false;
     tag_mapped(info, mem_kind_tag);
     note_alloc(allocation, mem_kind_tag);
+    if (mapped && !info.pMappedData) {
+        vmaDestroyBuffer(vma, buffer, allocation);
+        buffer = VK_NULL_HANDLE;
+        allocation = nullptr;
+        *mapped = nullptr;
+        return false;
+    }
     if (mapped) *mapped = info.pMappedData;
     return true;
 }
@@ -556,6 +638,7 @@ bool create_device_buffer(uint64_t size, VkBufferUsageFlags usage, VkBuffer& buf
     VmaAllocationCreateInfo ai{};
     ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     ai.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    ai.priority = memory_tiers().rest;
     if (dev.memory_budget) ai.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
     if (dedicated) ai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
     if (vmaCreateBuffer(vma, &bi, &ai, &buffer, &allocation, nullptr) != VK_SUCCESS) return false;
@@ -584,6 +667,7 @@ bool alloc_sparse_block(const VkMemoryRequirements& req, VmaAllocation& allocati
     r.size = req.alignment;
     VmaAllocationCreateInfo ai{};
     ai.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    ai.priority = memory_tiers().rest;
     if (dev.memory_budget) ai.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
     VmaAllocationInfo info{};
     if (vmaAllocateMemory(vma, &r, &ai, &allocation, &info) != VK_SUCCESS) {
@@ -674,16 +758,14 @@ bool vram_usage(uint64_t* used, uint64_t* budget, uint64_t* block_free) {
     // 5940 MB; another went from 5.3 of 6.5 GB to 6.6 of 6.6, the allowance rising with the count. Taken as it is, the count is
     // within it: room in the blocks kept the 97% squeeze waiting and the hold's line rose with the count, while the driver paged:
     // frames of 1.2-15.7 s. vram_compact::past_allowance makes it a tenth under the count, so every rule sees the
-    // count past it and gives back until the driver reports an allowance over the count again. RX_VK_ALLOWED_AT_COUNT=0: as before
-    static const bool at_count_rule = !getenv("RX_VK_ALLOWED_AT_COUNT") || atoi(getenv("RX_VK_ALLOWED_AT_COUNT")) != 0;
-    if (at_count_rule) {
+    // count past it and gives back until the driver reports an allowance over the count again
+    {
         const uint64_t was = t;
         t = vram_compact::past_allowance(u, t);
         static std::atomic<int> told{0};
         if (t != was && told.fetch_add(1, std::memory_order_relaxed) < 8)
-            logf("vk: the driver's allowance is the count itself (%llu MB used of %llu): past it, taken as %llu MB "
-                 "(RX_VK_ALLOWED_AT_COUNT=0: as the driver says)", (unsigned long long)(u >> 20), (unsigned long long)(was >> 20),
-                 (unsigned long long)(t >> 20));
+            logf("vk: the driver's allowance is the count itself (%llu MB used of %llu): past it, taken as %llu MB",
+                 (unsigned long long)(u >> 20), (unsigned long long)(was >> 20), (unsigned long long)(t >> 20));
     }
     *used = u, *budget = t;
     if (block_free) *block_free = f;
@@ -698,6 +780,14 @@ std::atomic<uint32_t> budget_frame{0};   // (VMA's frame index: a new one makes 
 bool vram_usage_now(uint64_t* used, uint64_t* budget) {
     vmaSetCurrentFrameIndex(vma, ++budget_frame);
     return vram_usage(used, budget) && dev.memory_budget;
+}
+// (hookshot) whether an allocation sits in a device-local heap (vk_memory.cpp radv_import_headroom leaves those alone)
+bool allocation_in_vram(VmaAllocation allocation) {
+    if (!allocation) return false;
+    VmaAllocationInfo info{};
+    vmaGetAllocationInfo(vma, allocation, &info);
+    return info.memoryType < dev.memory.memoryTypeCount &&
+           (dev.memory.memoryHeaps[dev.memory.memoryTypes[info.memoryType].heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT);
 }
 bool system_heap_usage(uint64_t* used, uint64_t* budget) {
     vmaSetCurrentFrameIndex(vma, ++budget_frame);

@@ -21,7 +21,7 @@ Hookshot's shader hashes; their notes say how. They hold the same records as any
   `hookshot_pipeline_states_shipped.bin`. The first start's shader preparation then builds these pipelines before the
   title screen, so the first field load doesn't wash out white while they compile. Every start also keeps the listed
   compute programs' pipelines ready, together with the ones the player's own play has run, so a program is not set up
-  the first time the game runs it. `nx2/pipeline_states.py check` stops when the merged list names more than 2560
+  the first time the game runs it. `nx2/pipeline_states.py check` stops when the merged list names more than 3584
   compute programs (`COMPUTE_MOST`): the game keeps memory for each one listed and never drops one itself, so raise
   the number with a measurement or prune the list.
 
@@ -47,7 +47,7 @@ a pipeline again, the merge keeps it once.
 
 ## Contributing a list
 
-Players without a clone send their list to the [Submit your pipelines](https://git.notrexed.dev/Hookshot/Hookshot/issues/2034)
+Players without a clone send their list to the [Submit your pipelines](https://github.com/ZuanCrisp/Zelda-OOT-Port/issues/2034)
 issue: **Save my pipeline list** (the game's menu, Debug tab, or the builders' launcher page; readme, *Send your
 pipeline list*) zips the game folder's `hookshot_pipeline_states.bin` with a filled-in report
 (`hookshot_pipeline_report.txt`: the version, OS, GPU and driver, settings and mods), and nothing else. A maintainer then

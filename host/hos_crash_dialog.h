@@ -16,13 +16,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "../gpu/vk/compat/hookshot_redact.h"   /* (the home folder and the user's name out: one implementation) */
+#define HOOKSHOT_NO_GPU_KEYS_ONLY
+#include "../gpu/vk/compat/hookshot_no_gpu.h"   /* (why Vulkan listed no GPU: the renderer's line's names) */
 
 #define HOS_CRASH_WATCH_ARG "--crash-watch"
 #define HOS_CRASH_SHOW_ARG "--crash-show"
 /* (the game-problem form, as the Insert menu's Bug report links it: gpu/vk/vk_bug_report.cpp kForm. Forgejo fills a form's field
    from the query's field:<its id>, and the title from title=) */
-#define HOS_CRASH_ISSUE_FORM "https://git.notrexed.dev/Hookshot/Hookshot/issues/new?template=.github/ISSUE_TEMPLATE/1-game-problem.yml"
-#define HOS_CRASH_ISSUES "https://git.notrexed.dev/Hookshot/Hookshot/issues/new/choose"
+#define HOS_CRASH_ISSUE_FORM "https://github.com/ZuanCrisp/Zelda-OOT-Port/issues/new?template=.github/ISSUE_TEMPLATE/1-game-problem.yml"
+#define HOS_CRASH_ISSUES "https://github.com/ZuanCrisp/Zelda-OOT-Port/issues/new/choose"
 enum { HOS_CRASH_LINK_MAX = 2000, HOS_CRASH_LOG_LINES = 200 };
 
 /* ---- the helper's command line ---- */
@@ -158,6 +161,7 @@ static inline size_t hos_crash_quote_arg(char *out, size_t cap, const char *arg)
 typedef struct HosCrashLog {
     int map, preparing, prepared;   /* the stage: a map line (host/hos_main.c, a save loaded), the shaders' preparation */
     int files, vulkan, window, reserve, memory, low_memory, device_lost;
+    int no_gpu;   /* (Vulkan listed no GPU at all: 1 + its cause, HOOKSHOT_NO_GPU_*, from the renderer's line; 0 no such line) */
     char version[128], gpu[160], driver[160], devices[240], dlss[240], fsr4[240];
 } HosCrashLog;
 static inline void hos_crash_take(char *dst, size_t cap, const char *from) {
@@ -186,6 +190,12 @@ static inline void hos_crash_log_line(HosCrashLog *f, const char *line) {
         strstr(line, "] vk: create_device failed") || strstr(line, "] rx: the Vulkan back end could not start") ||
         strstr(line, "] display: the renderer did not start"))
         f->vulkan = 1;
+#define HOS_CRASH_NO_GPU_LINE "] vk: no Vulkan device (cause "   /* (gpu/vk/compat/hookshot_no_gpu.h's line: why, where the PC said) */
+    if ((at = strstr(line, HOS_CRASH_NO_GPU_LINE))) {
+        const char *key = at + sizeof HOS_CRASH_NO_GPU_LINE - 1, *end = strchr(key, ')');
+        const int cause = end ? hookshot_no_gpu_cause_of(key, (size_t)(end - key)) : -1;
+        f->vulkan = 1, f->no_gpu = 1 + (cause < 0 ? HOOKSHOT_NO_GPU_UNKNOWN : cause);
+    }
     if (strstr(line, "] display: no SDL") || strstr(line, "] display: SDL_Init: ") || strstr(line, "] display: SDL_CreateWindow: ") ||
         ((at = strstr(line, "] display: ")) && strstr(at, " failed (error ")))
         f->window = 1;
@@ -293,13 +303,17 @@ static inline int hos_crash_verdict(const HosCrashRecord *r, const HosCrashLog *
     return HOS_CRASH_QUIET;
 }
 enum { HOS_CAUSE_UNKNOWN, HOS_CAUSE_FILES, HOS_CAUSE_VULKAN, HOS_CAUSE_WINDOW, HOS_CAUSE_MEMORY, HOS_CAUSE_GPU_DRIVER,
-       HOS_CAUSE_ENDED };
-/* Why, where the record or the log says: the first that holds of the game's files, Vulkan, the window (before play), memory,
-   the graphics driver; an unclean end with nothing else known was ended from outside (or out of memory, when the start
-   warned of low memory); else not known */
+       HOS_CAUSE_ENDED, HOS_CAUSE_NO_GPU, HOS_CAUSE_NVIDIA_RT, HOS_CAUSE_NVIDIA_UNLOADED, HOS_CAUSE_NVIDIA_VULKAN };
+/* Why, where the record or the log says: the first that holds of the game's files, Vulkan (no GPU listed at all, and why
+   where the PC said: f->no_gpu), the window (before play), memory, the graphics driver; an unclean end with nothing else
+   known was ended from outside (or out of memory, when the start warned of low memory); else not known */
 static inline int hos_crash_cause(int verdict, const HosCrashRecord *r, const HosCrashLog *f, int have_exit, unsigned long exit_code) {
     if (f->files && !f->map) return HOS_CAUSE_FILES;
-    if (f->vulkan && !f->map) return HOS_CAUSE_VULKAN;
+    if (f->vulkan && !f->map)
+        return f->no_gpu == 1 + HOOKSHOT_NO_GPU_NVIDIA_RT ? HOS_CAUSE_NVIDIA_RT
+             : f->no_gpu == 1 + HOOKSHOT_NO_GPU_NVIDIA_UNLOADED ? HOS_CAUSE_NVIDIA_UNLOADED
+             : f->no_gpu == 1 + HOOKSHOT_NO_GPU_NVIDIA_VULKAN ? HOS_CAUSE_NVIDIA_VULKAN
+             : f->no_gpu ? HOS_CAUSE_NO_GPU : HOS_CAUSE_VULKAN;
     if (f->window && !f->map) return HOS_CAUSE_WINDOW;
     if (f->reserve || f->memory || r->code == 0xC0000017u || (have_exit && exit_code == 0xC0000017ul)) return HOS_CAUSE_MEMORY;
     if (!strcmp(r->reason, "device lost") || !strcmp(r->reason, "Vulkan fatal") || f->device_lost ||
@@ -327,6 +341,20 @@ static inline const char *hos_crash_cause_text(int cause) {
     case HOS_CAUSE_VULKAN:
         return "Vulkan didn't start on your graphics card. Update your graphics driver: Hookshot needs a graphics card and "
                "driver with Vulkan 1.3.";
+    case HOS_CAUSE_NO_GPU:
+        return "Vulkan found no graphics card. Check that a Vulkan driver is installed and loaded, and that Vulkan loader "
+               "filters are not hiding your card. Install or update your graphics driver and restart your PC: Hookshot needs "
+               "a graphics card and driver with Vulkan 1.3.";
+    case HOS_CAUSE_NVIDIA_RT:
+        return "NVIDIA's kernel module isn't loaded and this is a real-time kernel (PREEMPT_RT). A driver compatibility or "
+               "loading issue is possible. Check your NVIDIA driver and kernel module logs, and try a supported driver or a "
+               "standard kernel. Also check that a Vulkan driver is installed and loaded.";
+    case HOS_CAUSE_NVIDIA_UNLOADED:
+        return "NVIDIA's kernel module isn't loaded. This may be a driver loading issue. Restart your PC or reinstall the NVIDIA "
+               "driver, and check that a Vulkan driver is installed and loaded.";
+    case HOS_CAUSE_NVIDIA_VULKAN:
+        return "NVIDIA's kernel module is loaded, but Vulkan found no graphics card. Check that a Vulkan driver is installed "
+               "and loaded. NVIDIA's Vulkan files may be missing or mismatched; try restarting or reinstalling its driver.";
     case HOS_CAUSE_WINDOW: return "Hookshot couldn't open its window. Restart your PC, and update your graphics driver.";
     case HOS_CAUSE_MEMORY:
         return "Your PC ran out of memory. Close other programs and try again; Hookshot needs 16 GB of RAM, and on Windows a "
@@ -354,56 +382,13 @@ static inline size_t hos_crash_message(char *out, size_t cap, int verdict, int s
 }
 
 /* ---- privacy: the same rules as the Insert menu's Bug report (gpu/vk/vk_bug_report.cpp redact, value_shown) ---- */
-static inline int hos_crash_sep(char c) { return c == '/' || c == '\\'; }
-static inline int hos_crash_name_char(char c) {
-    const unsigned char u = (unsigned char)c;
-    return (u >= '0' && u <= '9') || (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || c == '.' || c == '_' || c == '-' || u >= 0x80;
-}
-static inline int hos_crash_matches_at(const char *s, size_t n, size_t at, const char *what, size_t wn, int windows) {
-    if (!wn || at + wn > n) return 0;
-    for (size_t i = 0; i < wn; i++) {
-        char a = s[at + i], b = what[i];
-        if (hos_crash_sep(a) && hos_crash_sep(b)) {
-            if (!windows && a != b) return 0;
-            continue;
-        }
-        if (windows) {
-            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
-            if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
-        }
-        if (a != b) return 0;
-    }
-    return 1;
-}
+static inline int hos_crash_sep(char c) { return hookshot_redact_sep(c); }
 /* A log line with the home folder written ~ (%USERPROFILE% on Windows) and the user's name as a folder <user>: the menu's
-   redact(), the same output for the same line. The length written (cut to cap) */
+   redact(), and the game's log as it writes it (host/log_redact.c), one implementation (gpu/vk/compat/hookshot_redact.h).
+   The length written (cut to cap) */
 static inline size_t hos_crash_redact_line(char *out, size_t cap, const char *line, size_t n, const char *home, const char *user,
                                            int windows) {
-    size_t hn = home ? strlen(home) : 0, un = user ? strlen(user) : 0, o = 0;
-    while (hn > 1 && hos_crash_sep(home[hn - 1])) hn--;
-    const int with_home = hn > 1;
-    if (!cap) return 0;
-#define HOS_CRASH_OUT(s, k) do { for (size_t j_ = 0; j_ < (k) && o + 1 < cap; j_++) out[o++] = (s)[j_]; } while (0)
-    for (size_t i = 0; i < n;) {
-        if (with_home && (i == 0 || (!hos_crash_name_char(line[i - 1]) && !hos_crash_sep(line[i - 1]))) &&
-            hos_crash_matches_at(line, n, i, home, hn, windows) && (i + hn >= n || !hos_crash_name_char(line[i + hn]))) {
-            const char *w = windows ? "%USERPROFILE%" : "~";
-            HOS_CRASH_OUT(w, strlen(w));
-            i += hn;
-            continue;
-        }
-        if (un && i > 0 && hos_crash_sep(line[i - 1]) && hos_crash_matches_at(line, n, i, user, un, windows) &&
-            (i + un >= n || !hos_crash_name_char(line[i + un]))) {
-            HOS_CRASH_OUT("<user>", 6);
-            i += un;
-            continue;
-        }
-        HOS_CRASH_OUT(line + i, 1);
-        i++;
-    }
-#undef HOS_CRASH_OUT
-    out[o] = 0;
-    return o;
+    return hookshot_redact_line(out, cap, line, n, home, user, windows);
 }
 /* Whether a setting's value goes into the report: a number of at most 12 characters (60, -1, 1.5), a size (1920x1080), or
    on/off, true/false, yes/no, or empty; and, for a switch (name not NULL), never for a name that may hold a secret, a place or

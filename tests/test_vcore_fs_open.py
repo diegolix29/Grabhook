@@ -58,8 +58,6 @@ typedef struct { uint64_t x[32]; } Ctx;
 #define HOS_FS_PATH 1024
 #define R_PATH_NOT_FOUND 0x202
 static int hos_trace;
-static volatile long writes_open;   /* (files open for writing: host/nn_fs.c, hos_fs_writing) */
-static long InterlockedIncrement(volatile long *p) { return ++*p; }
 static int fs_trace(void) { return 0; }
 static void hos_log(const char *f, ...) { (void)f; }
 static const char *gstr(uint64_t a) { return (const char *)(uintptr_t)a; }
@@ -78,6 +76,8 @@ static int host_path(const char *g, char *out, size_t cap, int *writable) {
     return path_ok;
 }
 int hos_ultrawide_redirect(const char *guest, char *out, size_t cap) { (void)guest, (void)out, (void)cap; return 0; }
+int hos_stand_in_damaged(const char *guest, char *path, size_t cap) { (void)guest, (void)path, (void)cap; return 0; }
+static void fs_overlay_path(const char *guest, char *path, size_t cap) { (void)guest, (void)path, (void)cap; }
 static int hos_blank_cached_icon(const char *guest, const char *host) { (void)guest, (void)host; return blank; }
 static DWORD GetFileAttributesA(const char *p) { (void)p; return INVALID_FILE_ATTRIBUTES; }
 static HANDLE CreateFileA(const char *p, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t) {
@@ -87,6 +87,7 @@ static HANDLE CreateFileA(const char *p, DWORD a, DWORD s, void *sa, DWORD d, DW
 }
 typedef struct { HANDLE h; int writable; char path[HOS_FS_PATH]; } Handle;
 static uint64_t new_handle(Handle *h) { free(h); return 7; }
+static int writes_open;
 
 @OPEN@
 

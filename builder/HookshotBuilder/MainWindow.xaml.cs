@@ -178,7 +178,7 @@ public partial class MainWindow : Window
     }
 
     // ================= what the button does: build, update the game, play it, or get the newer builder =================
-    // (as NX2navi's launcher: whatever version the player opens, it checks the latest release and says what is there)
+    // (as a game launcher does: whatever version the player opens, it checks the latest release and says what is there)
 
     enum Mode { Build, UpdateGame, UpToDate, UpdateBuilder }
     Mode mode = Mode.Build;
@@ -232,7 +232,7 @@ public partial class MainWindow : Window
             case Mode.UpToDate:
                 FilesTitle.Text = "Your game is up to date";
                 FilesSub.Text = latestTag == null
-                    ? $"Your game is {game}, as this builder. git.notrexed.dev did not answer, so newer versions could not be checked."
+                    ? $"Your game is {game}, as this builder. github.com did not answer, so newer versions could not be checked."
                     : pinned != null ? $"{game} is the version chosen in the Version menu. Pick game files below only to build it again from scratch."
                     : $"{game} is the latest version. Pick game files below only to build it again from scratch.";
                 BuildButton.Content = "Play";
@@ -275,7 +275,7 @@ public partial class MainWindow : Window
         ShowPage(LaunchPage);
         latestTag = await NewestTag();
         updateTarget = pinned ?? Updater.Target(latestTag, Tools.Find()?.Version, Track);   // (the chosen version, the server's newest, else this builder's own)
-        if (updateTarget == null) LaunchStatus.Text = "Could not check for updates (git.notrexed.dev did not answer)";
+        if (updateTarget == null) LaunchStatus.Text = "Could not check for updates (github.com did not answer)";
         else if (game != null && game != updateTarget && GameVersion(folder) != null)
         {
             LaunchStatus.Text = $"Update available: {updateTarget}";
@@ -285,7 +285,7 @@ public partial class MainWindow : Window
         }
         else if (game != null && game != updateTarget)
             LaunchStatus.Text = $"{updateTarget} is out: build this folder again with the Hookshot Builder to get it";
-        else LaunchStatus.Text = latestTag == null ? "Up to date with this builder (git.notrexed.dev did not answer)" : "Up to date";
+        else LaunchStatus.Text = latestTag == null ? "Up to date with this builder (github.com did not answer)" : "Up to date";
     }
 
     /// (a folder built before it kept its game files has a version too: only shown)
@@ -339,7 +339,7 @@ public partial class MainWindow : Window
         pinned ?? (Environment.GetEnvironmentVariable("HOOKSHOT_LATEST_TAG") is { Length: > 0 } fake ? (fake == "none" ? null : fake)
                    : await Updater.LatestTag(Track));
 
-    // ---- the Version menu (ReleaseList.cs): "Newest" (the track's newest, as before) or any release on git.notrexed.dev, older ones
+    // ---- the Version menu (ReleaseList.cs): "Newest" (the track's newest, as before) or any release on github.com, older ones
     // too, read from the server page by page when the menu is first opened. The choice is saved (builder-settings.json Version):
     // the builder installs that release and builds the game with it, and offers no other until Newest or another is chosen ----
     string? pinned;
@@ -365,10 +365,10 @@ public partial class MainWindow : Window
     {
         if (versionsAsked) return;
         versionsAsked = true;
-        FillVersions("Reading the releases from git.notrexed.dev…");
+        FillVersions("Reading the releases from github.com…");
         releases = await ReleaseList.Fetch();
         if (releases == null) versionsAsked = false;   // (asked again at the next opening)
-        FillVersions(releases == null ? "git.notrexed.dev did not answer: open the menu again to retry" : null);
+        FillVersions(releases == null ? "github.com did not answer: open the menu again to retry" : null);
     }
 
     async void VersionChanged(object sender, SelectionChangedEventArgs e)
@@ -434,7 +434,7 @@ public partial class MainWindow : Window
     // ---- Save my pipeline list: the game folder's pipeline list and the "Submit your pipelines" issue's template, filled in,
     // zipped into the Downloads folder by nx2/pipeline_share.py (as the Linux builder and the game's menu do), then the template
     // on the clipboard, the zip shown in its folder and the issue opened. Nothing is uploaded: the player attaches the zip ----
-    const string ShareIssue = "https://github.com/NotRexed/Hookshot/issues/2034";
+    const string ShareIssue = "https://github.com/ZuanCrisp/Zelda-OOT-Port/issues/2034";
 
     async void LaunchShareClick(object sender, RoutedEventArgs e)
     {
@@ -961,7 +961,7 @@ public partial class MainWindow : Window
             case Mode.UpdateGame:   // (the kept game files; the newer builder first when this one is older)
                 if (!OlderOk(GameVersion(OutPath.Text))) return;
                 SaveSettings();
-                // (an up-to-date game built again for an upscaler it lacks: its own version, also when git.notrexed.dev did not answer)
+                // (an up-to-date game built again for an upscaler it lacks: its own version, also when github.com did not answer)
                 Updater.UpdateFolder(this, OutPath.Text, updateTarget ?? GameVersion(OutPath.Text), fetched: false, named: Switching);
                 return;
             case Mode.UpToDate:
@@ -1557,7 +1557,7 @@ public partial class MainWindow : Window
             Application.Current.Shutdown();
             return;
         }
-        Process.Start(new ProcessStartInfo("https://git.notrexed.dev/Hookshot/Hookshot/releases/latest") { UseShellExecute = true });
+        Process.Start(new ProcessStartInfo("https://github.com/ZuanCrisp/Zelda-OOT-Port/releases/latest") { UseShellExecute = true });
     }
 
     // ================= the update (Updater.cs): the game started this app with --update <folder> =================

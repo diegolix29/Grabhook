@@ -39,7 +39,7 @@ def main():
     order = ['"Output resolution", &opts.output_res', '"Upscaler", &opts.dlss', '"DLSS model", &opts.dlss_model',
              '"Render resolution", &opts.resolution', '"Sharpness", &opts.sharpness',
              '"Frame generation", &opts.framegen', '"Frame generation by", &opts.framegen_by',
-             '"Frame pacing", &opts.pace', '"NVIDIA Reflex", &opts.reflex',
+             '"NVIDIA Reflex", &opts.reflex',
              '"Window scaling filter", &opts.upscale']
     at = [menu.find(row) for row in order]
     if -1 in at:
@@ -157,7 +157,7 @@ def main():
     if "fsr3_engine()" not in function(temporal, "Engine& engine_of("):
         raise SystemExit("engine_of has no slot for FSR 3.1's engine")
     # The chain's depth is reversed for FSR 3.1 (the prep's bit 3, from fsr_flip): the frame says so, for whatever else reads it
-    upscale = function(temporal, "bool temporal_upscale(")
+    upscale = function(temporal, "bool draw_engine(")   # (temporal_upscale's engine pass, before the bloom or after it)
     if "(fsr_flip ? 8 : 0)" not in upscale or "f.depth_reversed = fsr_flip;" not in upscale:
         raise SystemExit("temporal_upscale reverses the depth without saying so in the frame (TemporalFrame::depth_reversed)")
     # DLSS Frame Generation (NGX) copies the chain's depth: it must hand NGX the depth convention the frame says
@@ -183,7 +183,8 @@ def main():
     upscale = function(temporal, "bool temporal_upscale(")
     if "temporal_off() && stretch(" not in upscale:
         raise SystemExit("temporal_upscale: the Upscaler's Off does not stretch in place of the game's network")
-    stretch = function(temporal, "bool stretch(")
+    # (the stretch's recording is its own function, which DLAA before the bloom shares: both read as one)
+    stretch = function(temporal, "bool stretch(") + function(temporal, "bool stretch_record(")
     for need in ("s.linear, in_view", "s.out_layout", "c.valid", "in->width != c.width",
                  "!temporal_colour_pair(in->format, out->format)", "rgba ? s.stretch_rgba : s.out"):
         if need not in stretch:
@@ -191,7 +192,7 @@ def main():
     if "!temporal_wanted() && !temporal_off()" not in function(temporal, "void temporal_note_scene_draw("):
         raise SystemExit("temporal_note_scene_draw: no scene camera with Off, so the fixed shares' networks are never stretched")
     draw = (ROOT / "gpu" / "vk" / "vk_draw.cpp").read_text(encoding="utf-8")
-    if "(!temporal_wanted() && !temporal_off())" not in function(draw, "bool temporal_stand_in("):
+    if "(!temporal_wanted() && !temporal_off()" not in function(draw, "bool temporal_stand_in("):   # (and frame generation's inputs)
         raise SystemExit("temporal_stand_in: the game's network runs with Off")
     if "(temporal_wanted() || temporal_off() || fsr3_inputs::wanted()) && temporal_rejected_network(" not in function(draw, "bool upscale_stub("):
         raise SystemExit("upscale_stub: a network that did not translate is not stretched with Off, or not offered to FSR 3.1")

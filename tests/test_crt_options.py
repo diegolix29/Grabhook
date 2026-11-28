@@ -49,6 +49,8 @@ FIXTURE = r'''
 #include "menu_restart.h"
 #include "gpu_choice.h"
 namespace gpu_choice = mkwvk::gpu_choice;
+#include "monitor_choice.h"
+namespace monitor_choice = mkwvk::monitor_choice;
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -93,6 +95,11 @@ int custom_index() { return (int)outputs().size(); }
 int parse_output(const char*) { CHECK(false); return 0; }
 int step_output_choice(int, int) { CHECK(false); return 0; }
 int output_for_aspect(int) { CHECK(false); return 0; }
+// (the Frame generation rows in set_row: DLSS FG offered (framegen_by_dlss_offered); no DLSS FG top here (vk_dlss.cpp
+// dlss_fg_most, vk_framegen.cpp framegen_capped))
+bool framegen_by_dlss_offered() { return true; }
+int dlss_fg_most() { return 0; }
+int framegen_capped(int framegen, int) { return framegen; }
 bool aspect_follows_host(int) { return false; }
 int aspect_started = 0, ultrawide_read = 1;
 void logf(const char*, ...) {}
@@ -103,6 +110,7 @@ unsigned upscalers_available() { return ur::bit(ur::GAME) | ur::dlss_bits(true);
 bool filter_needed() { return true; }
 const char* dlss_preset_env() { return nullptr; }
 bool framegen_by_fixed() { return false; }   // (vk_menu.cpp: Frame generation by with nothing to choose)
+bool pre_bloom_env() { return false; }   // (RX_VK_DLSS_PRE_BLOOM unset: the DLAA before the bloom row decides)
 /* ROW_FIXED */
 /* STOPS */
 /* AUTO_STATE */
@@ -132,6 +140,12 @@ std::string output_name_key(const char* text) { return text; }
 void refresh_outputs() {}
 bool can_outputs() { return false; }
 bool output_forced() { return false; }
+// (the Fullscreen monitor row: covered by test_fullscreen_monitor_menu.py)
+int monitor_pick;
+std::string monitor_want, monitor_saved_name;
+bool can_monitors() { return false; }
+void refresh_monitors() {}
+void monitor_chosen() {}
 void output_chosen() {}
 bool can_mods() { return false; }
 namespace i18n { int game_lang_index() { return 0; } }   // no external language.txt in this fixture
@@ -139,7 +153,8 @@ namespace i18n { int game_lang_index() { return 0; } }   // no external language
 constexpr int HOS_KEY_N = 1, HOS_SW_N = 1, HOS_SW_PLUS = 10, HOS_SW_MINUS = 11, HOS_BIND_PAD = 0, HOS_BIND_KEY = 1;
 constexpr int HOS_KEY_OC_NOTE_L = 1, HOS_KEY_OC_NOTE_X = 1;
 const char* const bind_names[HOS_KEY_N] = {"a"};
-struct Host { int (*binding)(int, int, int); float (*aspect_ratio)(); uint64_t (*mods_changed)(); void (*audio_output_select)(const char*); };
+struct Host { int (*binding)(int, int, int); float (*aspect_ratio)(); uint64_t (*mods_changed)(); void (*audio_output_select)(const char*);
+              void (*monitor_select)(const char*); };   // (the Fullscreen monitor row's choice: not called here)
 Host host_value{}, *host = &host_value;
 bool can_bind() { return false; }
 /* INI_KEY */
