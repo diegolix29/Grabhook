@@ -221,8 +221,8 @@ static class Updater
             w.DownloadFailed($"The update installed {tools.Version}, not {tag}: download links can lag right after a release. Try Update again in a few minutes.");
             return;
         }
-        // (already the new release, or just downloaded: no second download)
-        if (fetched || (tag != null && tools.Version == tag))
+        // (already the new release, or just downloaded: no second download. A source checkout's own version: built from it, as is)
+        if (fetched || (tag != null && (tools.Version ?? tools.SourceVersion) == tag))
         {
             w.UpdateBuild(tools, folder);
             return;

@@ -9830,7 +9830,6 @@ void fill_replay_table(MkwVkRenderer& t) {
         if (id == HOS_OPT_CHEAT_FLIGHT) return menu_player_flight();
         if (id == HOS_OPT_CHEAT_ACTION) return menu_take_cheat_action();
         if (id == HOS_OPT_CHEAT_CAMERA) return menu_free_camera();
-        if (id == HOS_OPT_CHEAT_WALL_CLIMB) return menu_wall_climb();
         if (id == HOS_OPT_ITEM_WHEEL) return opts.item_wheel != 0;   // (hookshot: host/oot_wheel.c)
         if (id == HOS_OPT_CYCLE_ITEMS) return opts.cycle_items;
         if (id == OOT_CHEAT_AGE_ID) return menu_link_age();

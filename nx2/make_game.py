@@ -3407,6 +3407,11 @@ def main(a=None):
                 tag = f.readline().strip()
             if tag:
                 break
+    # (hookshot) a source checkout, built by the builder run from it: its git describe (nx2/version.py), the version that builder
+    # compares the folder with (builder Tools.SourceVersion), so Update there rebuilds from the checkout, not a downloaded release
+    if not tag and os.path.exists(os.path.join(ROOT, ".git")):
+        import version as _version
+        tag = "" if (described := _version.release(ROOT)) == "unknown" else described
     if tag:
         write_game_home(out, portable_home)
         with open(os.path.join(out, "hookshot_version.txt"), "w", encoding="utf-8", newline="\n") as f:

@@ -178,8 +178,11 @@ int menu_setting_set(const char* key, int value, MkwVkSetting* out);
 int menu_heart_protection();
 int menu_player_flight();
 int menu_free_camera();
-int menu_wall_climb();   // (Wall climb on, 0 while the tools are off)
 int menu_link_speed();   // (Movement speed in percent, 100 while the tools are off)
+/// The picture the game shows (the Output resolution row's, Handheld's own), and the 3D's size at a share of it in its twelfths:
+/// vk_menu.cpp shown_output and game_size, for menu/output.h (vk_fsr4.cpp)
+void menu_shown_output(uint32_t* w, uint32_t* h);
+void menu_game_size(float scale, uint32_t* w, uint32_t* h);
 int menu_transition_autosave();
 /// The memory tier the settings go by (1 Minimum ... 5 Ultra): the preset Custom came from (memory_budget), else the preset's,
 /// else, for Custom with none (Custom chosen on the preset row, or an options file from before memory_budget), Auto (this PC)'s
