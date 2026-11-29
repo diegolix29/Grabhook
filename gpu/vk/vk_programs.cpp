@@ -362,10 +362,8 @@ std::atomic<bool> struck_last_session{false};   // (load_default.h: the session 
 void programs_load_decide(bool native_mesh) {
     struck_last_session = load_default::strike_take(load_fallback_path());
     const load_default::Choice c = load_default::choose(getenv("RX_VK_LOAD"), native_mesh, load_default::marker_there(load_fallback_path()),
-                                                        env_on("RX_VK_PROGRAM_CACHE_ZSTD"), precompile_wanted());
-    const bool host_v14 = (!getenv("RX_VK_LOAD") && host && host->version <= 14);
-    const bool load_create = host_v14 ? false : c.create;
-    load_mode.store(load_create ? 1 : 0, std::memory_order_release);
+                                                        env_on("RX_VK_PROGRAM_CACHE_ZSTD"), precompile_wanted());   // (as vk_progcache.cpp disk_init reads it)
+    load_mode.store(c.create ? 1 : 0, std::memory_order_release);
     logf("vk: programs are loaded %s: %s (RX_VK_LOAD=create or start says which)",
          c.create ? "when the game makes them (create)" : "before the title (start)", c.why);
 }

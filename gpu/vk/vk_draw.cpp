@@ -742,7 +742,7 @@ std::string pcache_dir;
 
 // (hookshot) Intel's Windows driver faults in vkGetPipelineCacheData (igvk64.dll+0x79ddf3, an access violation) when it fetches
 // a cache's data while other threads build pipelines with that cache: the game closes with no message
-// (https://github.com/NotRexed/Hookshot/issues/999: the Arc 140V, and 4 runs of 6 on a Core Ultra 7 155H, driver 101.9175).
+// (https://github.com/ZuanCrisp/Zelda-OOT-Port/issues/999: the Arc 140V, and 4 runs of 6 on a Core Ultra 7 155H, driver 101.9175).
 // Vulkan allows it; on Intel the fetches and the builds take turns: a build holds this shared, a fetch alone.
 // The fetch holds it around the vkGetPipelineCacheData calls only, never across a file's write nor across a wait for the
 // builds (play_cache_save's wait for a generation's users: a builder counted in there may be between two of its builds, waiting
@@ -5213,7 +5213,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
             // are read once
             static thread_local std::vector<uint32_t> table;
             const bool is_table = d.handle_program != ~0U && d.count > 1;
-            if (is_table) table.resize(d.count), stage_handles(s, st, d.handle_program, d.count, table.data());
+            if (is_table) table.resize(d.count), stage_handles(s, st, d.handle_program, d.count, table.data(), p.key);
             uint32_t prev_handle = 0;
             VkImageView prev_view = VK_NULL_HANDLE;
             Texture* prev_tex = nullptr;
@@ -13856,7 +13856,7 @@ void program_fingerprinted(uint64_t fp) {
 }
 
 void pipeline_cache_play() {
-    pcache_init();
+    pcache_init();   // (the play cache's generations need the pipeline cache's dir, also where no preparation or index ran)
     play_cache_begin();
     // (hookshot) When precompile_run() did not run (RX_VK_PRECOMPILE=0 or dev build), still index kept programs and notes
     // for RX_VK_LOAD=create (zero compilation) so create calls load kept programs and noted pipelines from caches ahead of
