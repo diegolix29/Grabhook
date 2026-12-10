@@ -39,8 +39,12 @@
     <LocalDebuggerWorkingDirectory>$(RepoRoot)</LocalDebuggerWorkingDirectory>
     <!-- RUSTUP_TOOLCHAIN: the game's Rust library built with tools.lock's Rust (1.99.1), not the PC's default (a newer
          standard library names WaitOnAddress, whose Synchronization.lib the game's link does not take) -->
+    <!-- LONGSHOT_PROFILE_DIR, LONGSHOT_BUILDS_DIR: one profile and one builds folder for every build of this checkout,
+         on the game's drive, so the romfs is hard-linked into the game folder instead of copied (26 GB) -->
     <LocalDebuggerEnvironment>LONGSHOT_ROOT=$(RepoRoot)
-RUSTUP_TOOLCHAIN=1.99.1</LocalDebuggerEnvironment>
+RUSTUP_TOOLCHAIN=1.99.1
+LONGSHOT_PROFILE_DIR=D:\PC Ports\Longshot
+LONGSHOT_BUILDS_DIR=D:\PC Ports\Longshot\builds</LocalDebuggerEnvironment>
   </PropertyGroup>
   <ItemGroup>
     <None Include="vs\build.ps1" />
