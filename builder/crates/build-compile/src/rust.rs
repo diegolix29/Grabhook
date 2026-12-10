@@ -89,7 +89,10 @@ impl Target {
     pub fn system_libs(self) -> &'static [&'static str] {
         match self {
             Target::Linux => &[],
-            Target::WindowsGnu | Target::WindowsMsvc => &["-lntdll", "-luserenv", "-lws2_32", "-lbcrypt"],
+            // (-lsynchronization: newer std's thread parking calls WaitOnAddress and WakeByAddress* directly)
+            Target::WindowsGnu | Target::WindowsMsvc => {
+                &["-lntdll", "-luserenv", "-lws2_32", "-lbcrypt", "-lsynchronization"]
+            }
         }
     }
 }

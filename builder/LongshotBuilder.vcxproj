@@ -37,7 +37,10 @@
     <LocalDebuggerCommand>$(BuilderExe)</LocalDebuggerCommand>
     <LocalDebuggerCommandArguments></LocalDebuggerCommandArguments>
     <LocalDebuggerWorkingDirectory>$(RepoRoot)</LocalDebuggerWorkingDirectory>
-    <LocalDebuggerEnvironment>LONGSHOT_ROOT=$(RepoRoot)</LocalDebuggerEnvironment>
+    <!-- RUSTUP_TOOLCHAIN: the game's Rust library built with tools.lock's Rust (1.99.1), not the PC's default (a newer
+         standard library names WaitOnAddress, whose Synchronization.lib the game's link does not take) -->
+    <LocalDebuggerEnvironment>LONGSHOT_ROOT=$(RepoRoot)
+RUSTUP_TOOLCHAIN=1.99.1</LocalDebuggerEnvironment>
   </PropertyGroup>
   <ItemGroup>
     <None Include="vs\build.ps1" />
