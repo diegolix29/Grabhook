@@ -77,3 +77,13 @@ CppProperties.json
 game/mods/**/*.glsl.spv
 gpu/vk/shaders/*_spv.h
 gpu/vk/host_shaders/*_spv.h
+
+# ---- Hookshot's own (kept from before the Longshot merge) ----
+# scripts/hookshot_bench.py's run folders: game screenshots and the full log
+bench-runs/
+test-results/
+# Visual Studio: per-user project settings and build output (builder/LongshotBuilder.sln, the old HookshotBuilder)
+*.user
+*.suo
+builder/**/bin/
+builder/**/obj/
