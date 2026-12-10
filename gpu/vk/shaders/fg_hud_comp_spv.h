@@ -1,4 +1,4 @@
-// fg_hud.comp sha256 eadbae121c71ea295962ff6c29aac597e95077524758d2a0c18d6729bcb1bb80 (tests/test_fsr3fi_hudless_colour.py --write: glslangValidator -V --target-env vulkan1.3 --vn FG_HUD_COMP_SPV)
+// fg_hud.comp sha256 3868d6fbedaa7b8f4d26e2030516be2db9249f6fd9bb9dd944f4532f61cc9dd8 (gen-shaders builtin: glslangValidator -V --target-env vulkan1.3 --vn FG_HUD_COMP_SPV)
 	// 1116.6.0
 	 #pragma once
 const uint32_t FG_HUD_COMP_SPV[] = {

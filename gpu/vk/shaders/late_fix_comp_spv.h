@@ -1,4 +1,5 @@
-	// 1116.2.0
+// late_fix.comp sha256 b0021547c96ccf14c59e6704e222bfe1665a077a3e20c8488a4a9da9f3f7ea33 (gen-shaders builtin: glslangValidator -V --target-env vulkan1.3 --vn LATE_FIX_COMP_SPV)
+	// 1116.6.0
 	 #pragma once
 const uint32_t LATE_FIX_COMP_SPV[] = {
 	0x07230203,0x00010600,0x0008000b,0x00000078,0x00000000,0x00020011,0x00000001,0x00020011,

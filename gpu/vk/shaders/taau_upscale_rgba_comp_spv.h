@@ -1,4 +1,4 @@
-// Generated from taau_upscale.comp; SHA-256: 44dd1fc6bb772f5808dd42ca234dcffd3a0a082d54ff6d9a6319c9c947af8ab2
+// taau_upscale.comp sha256 acdc912ab188434c76955a44a3fb62327c3411d71ce901c706de61a6315f5fba (gen-shaders builtin: glslangValidator -V --target-env vulkan1.3 -DTAAU_RGBA16F --vn TAAU_UPSCALE_RGBA_COMP_SPV)
 	// 1116.6.0
 	 #pragma once
 const uint32_t TAAU_UPSCALE_RGBA_COMP_SPV[] = {
