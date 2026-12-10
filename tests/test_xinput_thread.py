@@ -21,11 +21,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: python -I leaves this folder off the path)
 from srccut import block   # noqa: E402
+from area_settings import HOS_SETTING_C   # noqa: E402
 
 RUN_ALL_ARGS = ["--cc", "gcc"]
 
 ROOT = Path(__file__).resolve().parents[1]
-ENV_ON_H = str(ROOT / "gpu" / "vk" / "compat" / "hookshot_env.h")
+ENV_ON_H = str(ROOT / "gpu" / "vk" / "compat" / "longshot_env.h")
 
 PRELUDE = r"""#include <pthread.h>
 #include <stdint.h>
@@ -54,6 +55,7 @@ typedef DWORD(WINAPI *XInputGetStateFn)(DWORD, XINPUT_STATE *);
 /* the game's thread, and what the fake XInput saw */
 static pthread_t game_thread;
 static volatile int asked_on_game, asked_elsewhere, empty_asked_elsewhere;
+static int fake_connected = 1, fake_buttons = 1;   /* (an idle pad has no buttons) */
 static DWORD WINAPI fake_xinput(DWORD user, XINPUT_STATE *s) {
     if (pthread_equal(pthread_self(), game_thread)) __atomic_add_fetch(&asked_on_game, 1, __ATOMIC_RELAXED);
     else {
@@ -61,8 +63,9 @@ static DWORD WINAPI fake_xinput(DWORD user, XINPUT_STATE *s) {
         if (user) __atomic_add_fetch(&empty_asked_elsewhere, 1, __ATOMIC_RELAXED);
     }
     if (user) return ERROR_DEVICE_NOT_CONNECTED;   /* (slots 1 to 3: empty) */
+    if (!fake_connected) return ERROR_DEVICE_NOT_CONNECTED;
     memset(s, 0, sizeof *s);
-    s->Gamepad.wButtons = XINPUT_GAMEPAD_A;
+    if (fake_buttons) s->Gamepad.wButtons = XINPUT_GAMEPAD_A;
     return ERROR_SUCCESS;
 }
 static XInputGetStateFn xinput_get = fake_xinput;
@@ -99,15 +102,19 @@ static int64_t hos_now_ns(void) {
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec;
 }
-int rx_option(int id, int otherwise) { return id == 11 || id == 16 || id == 17 ? 0 : otherwise; }
-int hos_sdl_pads(uint64_t *buttons, int32_t stick[4]) {   /* (SDL has no pads) */
-    (void)buttons; (void)stick;
+int setting_value(const char *field, int otherwise) {
+    return !strcmp(field, "stick_dead_zone") || !strcmp(field, "invert_camera_x") || !strcmp(field, "invert_camera_y") ? 0
+         : otherwise;
+}
+int hos_sdl_pads(uint64_t *buttons, int32_t stick[4], int *deck_builtin_input) {   /* (SDL has no pads) */
+    (void)buttons; (void)stick; (void)deck_builtin_input;
     return 0;
 }
 static void binds_load(void) {}
-static SRWLOCK pad_bind_lock = SRWLOCK_INIT;
-static int pad_bind[HOS_KEY_N][2];
+static void binds_fresh(void) {}
+static int pad_bind[HOS_KEY_N][2] = {[HOS_KEY_TOGGLE_HUD] = {-1, -1}};
 static int sampled_pad(int i, int k) { return pad_bind[i][k]; }
+static LONG hud_bind_generation;
 static uint64_t oc_consumed_pads;
 """
 
@@ -120,7 +127,7 @@ int main(void) {
     while (hos_now_ns() - start < 1500000000LL) {   /* (past the empty slots' one-second retry) */
         uint64_t buttons = 0;
         int32_t stick[4] = {0};
-        pads_read(&buttons, stick);
+        pads_read(&buttons, stick, NULL);
         a_seen |= (__atomic_load_n(&pad_raw_now, __ATOMIC_RELAXED) >> HOS_PAD_SOUTH) & 1;
         Sleep(3);   /* (past pads_read's 2 ms cache) */
     }
@@ -130,7 +137,17 @@ int main(void) {
     CHECK(asked_elsewhere > 0);
     CHECK(empty_asked_elsewhere >= 6);   /* (the three empty slots, asked again after a second, by the thread) */
     CHECK(a_seen);
-    puts("PASS: XInput is read on a thread of its own, never the game's, and its pad still reaches pads_read");
+    /* (the keyboard policy's count: an idle XInput-only controller is a controller, and an unplugged one is not) */
+    fake_buttons = 0;
+    Sleep(120);
+    { uint64_t b = 0; int32_t st[4] = {0}; pads_read(&b, st, NULL); }
+    CHECK(__atomic_load_n(&pad_count_now, __ATOMIC_RELAXED) == 1);
+    fake_connected = 0;
+    Sleep(1200);   /* (the disconnected slot is asked again after one second) */
+    { uint64_t b = 0; int32_t st[4] = {0}; pads_read(&b, st, NULL); }
+    CHECK(__atomic_load_n(&pad_count_now, __ATOMIC_RELAXED) == 0);
+    puts("PASS: XInput is read on a thread of its own, never the game's, and its pad still reaches pads_read; an idle "
+         "XInput-only controller counts as one, and its unplug counts as none");
     return 0;
 }
 """
@@ -143,25 +160,33 @@ def main():
     hid = (ROOT / "host" / "nn_hid.c").read_text(encoding="utf-8")
     api = (ROOT / "gpu" / "vk" / "vk_api.h").read_text(encoding="utf-8")
     state = hid[hid.index("static volatile LONG pad_raw_now;"):hid.index("uint32_t hos_pad_raw(")]
+    # (the shared keyboard policy declares pad_count_now earlier in nn_hid.c, outside this slice)
+    state += "\nstatic volatile LONG pad_count_now;   /* (the keyboard policy's; declared earlier in nn_hid.c) */\n" \
+        if "pad_count_now" not in state else ""
     # (the XInput code before pads_read: on main only xinput_pads_now and hos_xinput_pads)
-    xinput = hid[hid.index("static volatile int xinput_pads_now;"):hid.index("static void pads_read(")]
+    xinput = hid[hid.index("static volatile LONG xinput_pads_now;"):hid.index("static void pads_read(")]
     code = "\n".join((
         block(api, "enum { HOS_SW_A") + ";", block(api, "enum { HOS_PAD_SOUTH") + ";",
         block(api, "enum { HOS_KEY_MOVE_UP") + ";",
+        re.search(r"^enum \{ HOS_PAD_TOUCHPAD = \d+ \};", api, re.M).group(0),
         PRELUDE,
-        block(hid, "static const signed char pad_default[HOS_SW_N] =") + ";",
-        block(hid, "static void stick_max("),
+        HOS_SETTING_C,
+        "static const signed char pad_default[HOS_SW_N] = {1, 0, 3, 2, 7, 8, 9, 10, 15, 16, 6, 4, 13, 11, 14, 12};",
+        block(hid, "static void stick_max("), block(hid, "static uint64_t hud_pad_mask("),
         block(hid, "static uint64_t bound_pad_buttons("), state,
-        block(hid, "void hos_filter_stick("),
+        block(hid, "void hos_filter_stick("), "void hos_stick_range(int percent, int32_t v[4]);",
+        block(hid, "static volatile LONG pad_left_raw["),
         xinput,
         block(hid, "static void pads_read("),
         MAIN))
-    with tempfile.TemporaryDirectory(prefix="hookshot-xinput-thread-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="longshot-xinput-thread-") as tmp:
         src = Path(tmp) / "t.c"
         src.write_text(code, encoding="utf-8")
         exe = Path(tmp) / "t.exe"
-        subprocess.run([a.cc, "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-include", ENV_ON_H, "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-variable",
-                        "-pthread", "-o", str(exe), str(src)], check=True)
+        # (_POSIX_C_SOURCE before longshot_env.h's own includes, for pthread_rwlock_t; the state cut out of nn_hid.c has
+        # variables and functions only the rest of the file uses)
+        subprocess.run([a.cc, "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-include", ENV_ON_H, "-Wall", "-Wextra", "-Werror",
+                        "-Wno-unused-function", "-Wno-unused-variable", "-pthread", "-o", str(exe), str(src)], check=True)
         r = subprocess.run([str(exe)], capture_output=True, text=True)
         sys.stdout.write(r.stdout)
         sys.stderr.write(r.stderr)

@@ -1,6 +1,6 @@
 """While one of the game's menus has the mouse, host/display.c says so to the game's thread (hos_mouse_in_game_menu),
 where the mouse's side buttons then stay their controls' (host/nn_hid.c mouse_buttons_arm): Mouse 4 on A confirmed
-nothing in the text box's choices, as the capture a mouse button needed had gone to the menu.
+nothing in the text box's choices, as the capture a mouse button needed had gone to the menu (Longshot #1306).
 
 display.c's menus_mouse, the one place the two menus' states change, is compiled with stand-ins for the window's calls
 and run: a game menu opening, the Insert menu over it and gone again, the game menu closing, and the Insert menu alone.
@@ -32,16 +32,16 @@ typedef struct { int unused; } HosPointer;
 static LONG InterlockedExchange(volatile LONG *t, LONG v) { const LONG was = *t; *t = v; return was; }
 static int64_t now_ns = 5000000000LL;
 static int64_t hos_now_ns(void) { return now_ns += 1000000; }
-static int toggles_cleared, captures, releases;
-void hos_input_clear_toggles(void) { toggles_cleared++; }
+void hos_input_clear_toggles(void) {}
 static void GetCursorPos(POINT *at) { at->x = 300, at->y = 200; }
 static HWND GetForegroundWindow(void) { return (HWND)(uintptr_t)1; }
 static volatile LONG mouse_captured, gm_shown;
 static LONG gm_mx, gm_my;
 static HosPointer pointer, game_pointer;
 static int menu_open, captured_before_menu, esc_had_capture, game_menu_open;
-static void mouse_capture(HWND w, int on) { (void)w; mouse_captured = on; if (on) captures++; else releases++; }
+static void mouse_capture(HWND w, int on) { (void)w; mouse_captured = on; }
 static void gm_cursor_off(HWND w) { (void)w; }
+static void cursor_shape_now(HWND w) { (void)w; }
 static void hos_pointer_reset(HosPointer *p) { (void)p; }
 static void pointer_update(HWND w, uint32_t pressed, int wheel) { (void)w, (void)pressed, (void)wheel; }
 @STATE@
@@ -77,7 +77,7 @@ def main():
     at = find(display, "static volatile LONG game_menu_mouse;")
     state = display[at:display.index("\n", find(display, "int hos_mouse_in_game_menu(void)")) + 1]
     source = FIXTURE.replace("@STATE@", state).replace("@MENUS@", block(display, "static void menus_mouse(HWND w,"))
-    with tempfile.TemporaryDirectory(prefix="hookshot-game-menu-mouse-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="longshot-game-menu-mouse-") as tmp:
         c, exe = Path(tmp) / "fixture.c", Path(tmp) / "fixture.exe"
         c.write_text(source, encoding="utf-8")
         subprocess.run([a.cc, "-std=c11", "-O0", "-Wall", "-Wextra", "-Werror", str(c), "-o", str(exe)], check=True)

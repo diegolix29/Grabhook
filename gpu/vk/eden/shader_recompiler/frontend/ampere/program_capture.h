@@ -8,7 +8,7 @@ namespace Shader::Ampere {
 class ProgramCaptureState {
 public:
     enum class Result { Continue, Complete, InvalidTarget };
-    // (hookshot: a target past the largest program, program_address_map.h, was 65,536 instructions, 1 MiB)
+    // (longshot: a target past the largest program, program_address_map.h, was 65,536 instructions, 1 MiB)
     static constexpr u32 MaximumInstructions = MaximumNativeInstructions;
 
     Result Observe(const Instruction& instruction, u32 index) {

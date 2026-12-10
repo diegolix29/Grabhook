@@ -6,14 +6,14 @@ import shutil
 import subprocess
 import tempfile
 
-# (env_on, the switches' rule, before the code cut out of the sources: gpu/vk/compat/hookshot_env.h)
-ENV_ON_H = str(Path(__file__).resolve().parents[1] / "gpu" / "vk" / "compat" / "hookshot_env.h")
+# (env_on, the switches' rule, before the code cut out of the sources: gpu/vk/compat/longshot_env.h)
+ENV_ON_H = str(Path(__file__).resolve().parents[1] / "gpu" / "vk" / "compat" / "longshot_env.h")
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ("headless", "headless_zero", "load_failure", "init_failure", "window_failure",
-         "visible_success", "thread_failure", "prepare_success", "prepare_no_vulkan",
+         "visible_success", "launcher_startup", "thread_failure", "prepare_success", "prepare_no_vulkan",
          "flag_as_romfs", "flag_as_user")
 
 
@@ -49,17 +49,23 @@ def main():
     loop = loop[:loop.index("    vk_window.window = window;")] + "    ++visible_window_started;\n}\n"
     app_main = function(host, "int main(int argc, char **argv)").replace("int main(", "int app_main(", 1)
     # Include the real title helper used by both initialization and window creation.
-    actual = "\n\n".join([function(display, "static const char *window_title("),
-                             function(display, "int hos_display_init(void)"),
-                             function(display, "void hos_display_start(void)"), loop, app_main])
+    # (and the headless start's own thread, where the source has it: host/posix/display_sdl.c headless_renderer_start)
+    start = [function(display, s) for s in ("static DWORD WINAPI headless_renderer_main(", "static void headless_renderer_start(")
+             if s in display]
+    actual = "\n\n".join([function(display, "static int hos_env_set("),
+                             function(display, "static const char *window_title("),
+                             function(display, "int hos_display_init(void)")] + start +
+                            [function(display, "void hos_display_start(void)"),
+                             function(display, "void hos_display_wait_windowless(HANDLE game)"), loop, app_main])
     flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
     env = dict(os.environ)
     env["PATH"] = str(Path(cxx).parent) + os.pathsep + env.get("PATH", "")
-    with tempfile.TemporaryDirectory(prefix="hookshot-display-start-") as folder:
+    with tempfile.TemporaryDirectory(prefix="longshot-display-start-") as folder:
         tmp = Path(folder)
         (tmp / "display_startup_actual.inc").write_text(actual + "\n", encoding="utf-8")
         exe = tmp / ("display_start.exe" if os.name == "nt" else "display_start")
-        command = [cxx, "-std=c++20", "-include", ENV_ON_H, "-O0", "-Wall", "-Wextra", "-Werror", "-D_CRT_SECURE_NO_WARNINGS",
+        command = [cxx, "-std=c++20", "-include", ENV_ON_H, "-include", str(ROOT / "host/hos_video_order.h"),
+                   "-O0", "-Wall", "-Wextra", "-Werror", "-D_CRT_SECURE_NO_WARNINGS",
                    "-I" + str(tmp), str(ROOT / "tests/display_startup_failure_test.cpp"), "-o", str(exe)]
         result = subprocess.run(command, cwd=tmp, env=env, capture_output=True, text=True, timeout=60,
                                 creationflags=flags)

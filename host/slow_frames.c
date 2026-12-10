@@ -1,9 +1,9 @@
-/* (hookshot) HOS_SLOW_FRAMES=<path>: the slow-frame recorder. The all-thread sampler (host/posix/prof.c, host/mkw_glue.c
+/* (longshot) HOS_SLOW_FRAMES=<path>: the slow-frame recorder. The all-thread sampler (host/posix/prof.c, host/mkw_glue.c
    sample_all_thread) samples every guest thread and the renderer's every HOS_SLOW_FRAMES_EVERY_MS (4 ms) for the whole run, into
    a ring in memory (the last several seconds), and nothing is written while the frames are on time. When a present comes
    HOS_SLOW_FRAME_MS (50 ms) or more after the one before it, the samples of that frame and of the 250 ms before it are written
-   to <path>-<n>.txt in HOS_SAMPLE_ALL's format ("<ms> <thread>|<frames>", after "# t0_ns"), which scripts/hotlist.py,
-   scripts/crit.py and scripts/cpu_report.py read: a stutter is caught as it happens, without sampling the whole run to a file
+   to <path>-<n>.txt in HOS_SAMPLE_ALL's format ("<ms> <thread>|<frames>", after "# t0_ns"), which scripts/perf.py's
+   threads, hotlist and cpu read: a stutter is caught as it happens, without sampling the whole run to a file
    and finding it afterwards. At most HOS_SLOW_FRAMES_MAX (40) files a run, at least a second apart. The sampling costs frame
    rate (a signal or a suspension per thread per sweep): a diagnostic, off by default, and not with HOS_SAMPLE_ALL (one
    sampler at a time). The log says each file written, with the frame's time. */
@@ -42,9 +42,13 @@ const char *hos_slow_frames_path(void) {
     }
     return path;
 }
-int hos_slow_frames_every_ms(void) {
-    const int v = env_int("HOS_SLOW_FRAMES_EVERY_MS", 4);
-    return v < 1 ? 1 : v;
+int hos_slow_frames_every_ms(void) {   /* (read once: the sampler asks every sweep) */
+    static int v;
+    if (!v) {
+        const int e = env_int("HOS_SLOW_FRAMES_EVERY_MS", 4);
+        v = e < 1 ? 1 : e;
+    }
+    return v;
 }
 
 /* (rx_nvn_present, on the thread that presents) a frame that came late: noted for the sampler to write */
@@ -61,7 +65,7 @@ void hos_slow_frame_present(void) {
 }
 
 /* (the sampler) one thread's sample, "<thread>|<frames>", of the sweep that began at sweep_ns: all of a sweep's samples share its
-   time, as HOS_SAMPLE_ALL's lines share their millisecond (scripts/crit.py takes a time as one instant of every thread). A sample
+   time, as HOS_SAMPLE_ALL's lines share their millisecond (scripts/perf.py threads takes a time as one instant of every thread). A sample
    too long for the ring ends at its last whole frame */
 void hos_slow_sample(int64_t sweep_ns, const char *text) {
     if (!slow_ring) return;

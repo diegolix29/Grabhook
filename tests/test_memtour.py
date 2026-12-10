@@ -1,6 +1,7 @@
-"""scripts/memtour.py without a game: the memory sampler against a made-up /proc, the tour against a fake control bridge
-(what it presses, in which order, how it copes with a refused teleport and with a save that never loads), and the summary
-(peaks, and each area's numbers cut out by the tour's marks).
+"""scripts/memtour.py (and the /proc reading it shares with the pipeline tour, scripts/tours/memory.py) without a game:
+the memory sampler against a made-up /proc, the tour against a fake control bridge (what it presses, in which order, how
+it copes with a refused teleport and with a save that never loads), and the summary (peaks, and each area's numbers cut
+out by the tour's marks).
 
 python -I -B tests/test_memtour.py
 """
@@ -20,7 +21,7 @@ def load(name):
     return m
 
 
-ctl = load("hookshot_ctl")
+ctl = load("longshot_bridge")
 mt = load("memtour")
 
 
@@ -28,7 +29,7 @@ def fake_proc(root, pid=42, anon=3000, shmem=5000, swap=700, vmswap=200, avail=9
     kb = 1024
     (root / str(pid)).mkdir(parents=True, exist_ok=True)
     (root / str(pid) / "status").write_text(
-        f"Name:\thookshot\nVmRSS:\t{(anon + shmem + 50) * kb} kB\nRssAnon:\t{anon * kb} kB\nRssFile:\t{50 * kb} kB\n"
+        f"Name:\tlongshot\nVmRSS:\t{(anon + shmem + 50) * kb} kB\nRssAnon:\t{anon * kb} kB\nRssFile:\t{50 * kb} kB\n"
         f"RssShmem:\t{shmem * kb} kB\nVmSwap:\t{vmswap * kb} kB\n")
     (root / str(pid) / "smaps_rollup").write_text(f"Rss:\t1 kB\nSwap:\t{swap * kb} kB\nSwapPss:\t1 kB\n")
     (root / "meminfo").write_text(
@@ -45,6 +46,20 @@ class Sampling(unittest.TestCase):
         self.assertEqual(r["shmem_swapped"], 500)                # smaps Swap counts shared pages VmSwap leaves out
         self.assertEqual(r["game_total"], 3000 + 5000 + 700)     # file pages are not in it
         self.assertEqual((r["memavail"], r["swapused"]), (900, 1500))
+
+    def test_the_game_behind_the_builder_is_the_one_sampled(self):
+        # (the session's pid is longshot-builder's, a few MB; the game is its child, or a grandchild behind a wrapper)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for pid, ppid, name in ((42, 1, "longshot-builder"), (50, 42, "bwrap"), (51, 50, "longshot-game"),
+                                    (60, 1, "longshot-game")):   # (60: another game, not this session's)
+                (root / str(pid)).mkdir()
+                (root / str(pid) / "comm").write_text(name + "\n")
+                (root / str(pid) / "stat").write_text(f"{pid} ({name}) S {ppid} 1 1 0\n")
+            self.assertEqual(mt.game_pid(42, d), 51)
+            self.assertEqual(mt.game_pid(51, d), 51)
+            (root / "51" / "comm").write_text("bwrap\n")   # (no game started yet: the session's own pid)
+            self.assertEqual(mt.game_pid(42, d), 42)
 
     def test_a_process_that_is_gone_gives_no_row(self):
         with tempfile.TemporaryDirectory() as d:

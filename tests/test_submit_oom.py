@@ -1,5 +1,5 @@
 """A heap past its own budget no longer gets host-visible buffers, and a submit the driver refuses for want of memory is made
-again instead of dropped (a Legion Go, Radeon 780M with 8 GB UMA on AMD's Windows driver; the ROG Ally too).
+again instead of dropped (#1879: a Legion Go, Radeon 780M with 8 GB UMA on AMD's Windows driver; #947, the ROG Ally in #668).
 
 On that device the driver has a second device-local heap of 256 MB the CPU can write, of which it allows 243 MB. VMA put the
 staging arenas there (host-visible, read by the GPU's ASTC decoder) whatever that heap held: a save load's staging took it to
@@ -15,7 +15,10 @@ sound going on. No game or GPU required:
   want of memory waits for the GPU and tells the next present to free memory, then submits again, up to three tries; other
   errors are not tried again; RX_VK_SUBMIT_RETRY=0 drops it as before; RX_VK_TEST_SUBMIT_REFUSE refuses the first try.
 - Every vkQueueSubmit2 of vk_replay.cpp goes through it, nothing is destroyed under the queue's lock, and texture_frame frees
-  the idle staging arenas after a refusal.
+  the idle staging arenas and the reaper's queue after a refusal.
+- A submit refused with VK_ERROR_INITIALIZATION_FAILED (-3) is a lost device: Qualcomm's Adreno driver on Windows answers every
+  submit so after Windows has reset a hung GPU, never with VK_ERROR_DEVICE_LOST. Returned, the game froze for good with no
+  report (nothing sent ran, and the hang watch saw nothing owed). Now device_lost() is called, once, with no retry.
 
 python -I -B tests/test_submit_oom.py [--cxx g++]
 """
@@ -48,15 +51,20 @@ typedef uint32_t VkBufferUsageFlags;
 #define VK_BUFFER_USAGE_TRANSFER_SRC_BIT 0x1u
 #define VK_BUFFER_USAGE_TRANSFER_DST_BIT 0x2u
 #define VK_BUFFER_USAGE_STORAGE_BUFFER_BIT 0x20u
+#define VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT 0x20000u
+#define VK_MEMORY_PROPERTY_HOST_COHERENT_BIT 2u
+#define VK_MEMORY_PROPERTY_HOST_CACHED_BIT 4u
+#define VK_NULL_HANDLE nullptr
 struct Obj { int heap = -1; uint64_t size = 0; };
 typedef Obj* VkBuffer;
 typedef Obj* VmaAllocation;
 struct VkBufferCreateInfo { int sType; const void* pNext; uint32_t flags; uint64_t size; VkBufferUsageFlags usage; };
-enum VmaMemoryUsage { VMA_MEMORY_USAGE_UNKNOWN = 0, VMA_MEMORY_USAGE_AUTO = 7 };
+enum VmaMemoryUsage { VMA_MEMORY_USAGE_UNKNOWN = 0, VMA_MEMORY_USAGE_AUTO = 7, VMA_MEMORY_USAGE_AUTO_PREFER_HOST = 9 };
 #define VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT 0x1u
 #define VMA_ALLOCATION_CREATE_MAPPED_BIT 0x4u
 #define VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT 0x100u
 #define VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT 0x400u
+#define VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT 0x800u
 struct VmaAllocationCreateInfo { uint32_t flags; VmaMemoryUsage usage; uint32_t requiredFlags, preferredFlags, memoryTypeBits;
                                  void* pool; void* pUserData; float priority; };
 struct VmaAllocationInfo { uint32_t memoryType; void* deviceMemory; uint64_t offset, size; void* pMappedData; void* pUserData; };
@@ -68,16 +76,19 @@ static uint64_t used[3], budget[3];
 static const bool host_visible_type[3] = {false, true, true};
 static char mapped_bytes[64];
 static void* vma = nullptr;
-static struct { bool memory_budget = true; } dev;
+static struct { bool memory_budget = true; struct { bool cached_page_table = false; } policy; } dev;
+static uint32_t system_properties = VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+static bool unmap_cached = false;
 struct Tiers { float rest = 0.5f; };
 static Tiers memory_tiers() { return {}; }
 static void buffer_count(VmaAllocation, bool) {}
-static int mem_kind_tag = 0;   // (hookshot's create_buffer tags what it makes: vk_vma.cpp)
-static void tag_mapped(const VmaAllocationInfo&, int) {}
-static void note_alloc(VmaAllocation, int) {}
 static bool budget_switch = true;
 static bool buffer_budget_on() { return budget_switch; }
 static int calls = 0;
+static int destroyed = 0;
+static bool checking_table = false;
+static void expect(bool ok, const char* what);
+static void vmaDestroyBuffer(void*, VkBuffer b, VmaAllocation) { used[b->heap] -= b->size; delete b; destroyed++; }
 
 // VMA's choice for VMA_MEMORY_USAGE_AUTO: a host-visible buffer the GPU reads (any usage but transfers) prefers DEVICE_LOCAL |
 // HOST_VISIBLE, one only copied from prefers system memory, a device-only one DEVICE_LOCAL. Asked to stay within the budgets
@@ -86,6 +97,14 @@ static int calls = 0;
 static VkResult vmaCreateBuffer(void*, const VkBufferCreateInfo* bi, const VmaAllocationCreateInfo* ai, VkBuffer* buffer,
                                 VmaAllocation* allocation, VmaAllocationInfo* info) {
     calls++;
+    if (checking_table) {
+        const auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        const bool preferred = dev.policy.cached_page_table && calls == 1;
+        const auto access = preferred ? VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT : VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
+        const auto required = access | VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        expect(bi->usage == usage, "every table attempt supports shader addresses, storage and transfer writes");
+        expect((ai->flags & required) == required, "every table attempt requests mapped dedicated memory and its host access");
+    }
     *buffer = nullptr, *allocation = nullptr;
     int order[3] = {0, 2, 1};
     if (ai->flags & VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT) {
@@ -94,17 +113,30 @@ static VkResult vmaCreateBuffer(void*, const VkBufferCreateInfo* bi, const VmaAl
     }
     for (int t : order) {
         if (t < 0) break;
+        const uint32_t properties = t == 1 ? system_properties : t == 2 ? VK_MEMORY_PROPERTY_HOST_COHERENT_BIT : 0;
+        if ((properties & ai->requiredFlags) != ai->requiredFlags) continue;
         if ((ai->flags & VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT) && used[t] + bi->size > budget[t]) continue;
         used[t] += bi->size;
         Obj* o = new Obj{t, bi->size};
         *buffer = o, *allocation = o;
         info->memoryType = (uint32_t)t;
         info->pMappedData = (ai->flags & VMA_ALLOCATION_CREATE_MAPPED_BIT) && host_visible_type[t] ? mapped_bytes : nullptr;
+        if (unmap_cached && ai->usage == VMA_MEMORY_USAGE_AUTO_PREFER_HOST) info->pMappedData = nullptr;
         return VK_SUCCESS;
     }
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
+// (#1477 CS-1) the records' 16-byte alignment request goes through VMA's per-buffer entry point. This model tracks heaps and
+// budgets, not where a buffer sits inside a block, and a 16-byte request changes only that, so it places the buffer as
+// vmaCreateBuffer does
+static VkResult vmaCreateBufferWithAlignment(void* allocator, const VkBufferCreateInfo* bi, const VmaAllocationCreateInfo* ai,
+                                             uint64_t, VkBuffer* buffer, VmaAllocation* allocation, VmaAllocationInfo* info) {
+    return vmaCreateBuffer(allocator, bi, ai, buffer, allocation, info);
+}
 
+// (vk_internal.h's declaration: not dedicated unless asked, and no alignment request from a caller that does not make records)
+bool create_buffer(uint64_t size, VkBufferUsageFlags usage, bool host_visible, VkBuffer& buffer, VmaAllocation& allocation,
+                   void** mapped, bool dedicated = false, uint64_t min_align = 0);
 /* CREATE_BUFFER */
 
 static int failures = 0;
@@ -119,7 +151,7 @@ static int arena(bool host_visible = true) {   // (a staging arena: vk_texture.c
     VkBuffer b = nullptr;
     VmaAllocation a = nullptr;
     void* m = nullptr;
-    if (!create_buffer(16 * kMB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_visible, b, a, &m, false))
+    if (!create_buffer(16 * kMB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_visible, b, a, &m))
         return -2;
     if (host_visible && !m) return -3;   // (made, but not mapped: of no use to staging())
     return a->heap;
@@ -132,7 +164,7 @@ int main() {
     expect(heap >= 0, "the staging arena is made");
     if (heap == 2)
         std::printf("FAIL: the staging arena went in the 256 MB DEVICE_LOCAL | HOST_VISIBLE heap past its budget: %llu of %llu MB "
-                    "(the driver then refuses every submit:)\n", (unsigned long long)(used[2] / kMB),
+                    "(the driver then refuses every submit: #1879)\n", (unsigned long long)(used[2] / kMB),
                     (unsigned long long)(budget[2] / kMB)), failures++;
     expect(used[2] <= budget[2], "the 256 MB heap stays within its budget");
     expect(heap == 1, "the arena goes to system memory, the next type it can use");
@@ -161,6 +193,32 @@ int main() {
     calls = 0;
     expect(arena(false) == 0 && calls == 1, "a device-only buffer: as before, one call");
 
+    checking_table = true;
+    auto table = [] {
+        VkBuffer b = nullptr;
+        VmaAllocation a = nullptr;
+        void* mapped = nullptr;
+        calls = 0;
+        return create_page_table_buffer(56 * kMB, b, a, &mapped) && mapped ? a->heap : -1;
+    };
+    heaps(0, 0, 0);
+    expect(table() == 2 && calls == 1, "unlisted device keeps original page table");
+    dev.policy.cached_page_table = true;
+    expect(table() == 1 && calls == 1, "cached coherent page table");
+    heaps(0, 3740, 0);
+    budget_switch = false;
+    expect(table() == 1 && calls == 1, "switch off: the preferred table may exceed its heap budget");
+    budget_switch = true;
+    dev.memory_budget = false;
+    expect(table() == 1 && calls == 1, "without the budget extension: the preferred table may exceed its heap budget");
+    dev.memory_budget = true;
+    expect(table() == 2 && calls == 2, "over-budget cached heap falls back");
+    heaps(0, 0, 0);
+    system_properties = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    expect(table() == 2 && calls == 2, "non-coherent heap cannot supply the preferred table");
+    system_properties |= VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    unmap_cached = true;
+    expect(table() == 2 && calls == 2 && destroyed == 1 && used[1] == 0, "unmapped attempt released before fallback");
     if (failures) return 1;
     std::printf("placement: ok\n");
     return 0;
@@ -179,10 +237,19 @@ SUBMIT = r"""
 #include <string>
 #include "submit_retry.h"
 
-enum VkResult { VK_SUCCESS = 0, VK_ERROR_OUT_OF_HOST_MEMORY = -1, VK_ERROR_OUT_OF_DEVICE_MEMORY = -2, VK_ERROR_DEVICE_LOST = -4 };
-struct VkSubmitInfo2 { int sType; };
+enum VkResult { VK_SUCCESS = 0, VK_ERROR_OUT_OF_HOST_MEMORY = -1, VK_ERROR_OUT_OF_DEVICE_MEMORY = -2, VK_ERROR_INITIALIZATION_FAILED = -3,
+                VK_ERROR_DEVICE_LOST = -4 };
+typedef void* VkSemaphore;
+enum { VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO = 1000314005, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT = 0x10000 };
+struct VkSemaphoreSubmitInfo { int sType; VkSemaphore semaphore; uint64_t value; int stageMask; };
+struct VkSubmitInfo2 { int sType; uint32_t waitSemaphoreInfoCount; const VkSemaphoreSubmitInfo* pWaitSemaphoreInfos; };
 typedef void* VkFence;
 typedef void* VkQueue;
+// (the present gate, #3298, cut out: never armed here, so submit_or_retry adds no wait)
+static VkSemaphore present_gate = nullptr;
+static std::atomic<uint64_t> present_gate_pending{0};
+// (#1539's count of refused submits, which a screenshot's annotation reads: counted here, read by no case)
+static std::atomic<uint64_t> failed_submit_epoch{0};
 static struct { VkQueue queue = nullptr; } dev;
 static std::string log_text;
 #define logf fixture_logf   // (not <cmath>'s logf)
@@ -205,6 +272,13 @@ static VkResult vkQueueSubmit2(VkQueue, int, const VkSubmitInfo2*, VkFence) {
     driver_calls++;
     return script[std::min(script_at++, 7)];
 }
+// (vk_replay.cpp's device_lost never returns: it writes the report and ends the process. Here it throws, so the test sees it)
+struct DeviceLost { std::string why; };
+static int lost_calls = 0;
+[[noreturn]] static void device_lost(const char* why = nullptr) {
+    lost_calls++;
+    throw DeviceLost{why ? why : ""};
+}
 
 /* SUBMIT_OR_RETRY */
 
@@ -216,7 +290,7 @@ static VkResult run(std::initializer_list<VkResult> answers) {
     int i = 0;
     for (VkResult r : answers) script[i++] = r;
     for (; i < 8; i++) script[i] = VK_SUCCESS;
-    script_at = 0, waits = 0, told = 0, driver_calls = 0;
+    script_at = 0, waits = 0, told = 0, driver_calls = 0, lost_calls = 0;
     VkSubmitInfo2 si{};
     return submit_or_retry(si, nullptr);
 }
@@ -228,7 +302,7 @@ int main(int argc, char** argv) {
         // (the Legion Go's: refused for want of device memory, taken once the GPU is idle and memory given back)
         VkResult r = run({VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_SUCCESS});
         if (driver_calls == 1)
-            std::printf("FAIL: a submit refused for want of memory (-2) is dropped, not made again\n"), failures++;
+            std::printf("FAIL: a submit refused for want of memory (-2) is dropped, not made again (#1879)\n"), failures++;
         expect(r == VK_SUCCESS, "refused twice, then taken: the submit's result is VK_SUCCESS");
         expect(driver_calls == 3 && waits == 2 && told == 2, "each try after a refusal waits for the GPU and tells the next present");
         r = run({VK_ERROR_OUT_OF_HOST_MEMORY, VK_SUCCESS});
@@ -243,6 +317,21 @@ int main(int argc, char** argv) {
         retry_switch = false;
         const VkResult r = run({VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_SUCCESS});
         expect(r == VK_ERROR_OUT_OF_DEVICE_MEMORY && driver_calls == 1 && waits == 0, "RX_VK_SUBMIT_RETRY=0: dropped, as before");
+    } else if (mode == "reset") {   // (Qualcomm's driver after Windows reset a hung GPU: -3 from every submit)
+        bool lost = false;
+        std::string why;
+        try {
+            run({VK_ERROR_INITIALIZATION_FAILED, VK_SUCCESS});
+        } catch (const DeviceLost& e) {
+            lost = true, why = e.why;
+        }
+        if (!lost)
+            std::printf("FAIL: a submit refused with VK_ERROR_INITIALIZATION_FAILED (-3) after a GPU reset is not taken as a lost "
+                        "device: the game froze for good with no report (Adreno X1-85, Qualcomm's Windows driver)\n"), failures++;
+        expect(!lost || lost_calls == 1, "device_lost is called once");
+        expect(driver_calls == 1 && waits == 0, "a submit refused with -3 is not tried again");
+        expect(!lost || why.find("reset") != std::string::npos, "the report says the GPU was reset");
+        expect(log_text.find("taken as a lost device") != std::string::npos, "the log says why the game ends");
     } else if (mode == "refuse") {   // (RX_VK_TEST_SUBMIT_REFUSE=1: the first try of every submit refused without the driver)
         for (int i = 0; i < 3; i++) {
             const VkResult r = run({VK_SUCCESS});
@@ -256,7 +345,8 @@ int main(int argc, char** argv) {
 """
 
 START_SUBMIT = "bool submit_retry_on() {"
-END_SUBMIT = "// ---- (hookshot) recordings by number"
+END_SUBMIT = "// (longshot) The present gate ("   # (the present gate's code, #3298: its stand-ins in SUBMIT)
+SUBMIT_OR_RETRY = "VkResult submit_or_retry(const VkSubmitInfo2& "
 
 
 def compile_and_run(cxx, source, temp, name, runs, includes=()):
@@ -295,7 +385,7 @@ def check_source():
         problems.append("texture_frame takes the refusal before its look at the staging arenas")
     else:
         taken = frame[took:arenas]
-        for part in ("linux_entered_pressure = true;",):   # (hookshot: its reaper has no queue to empty at once)
+        for part in ("linux_entered_pressure = true;", "reap_now(UINT64_MAX, true)", "reap_now(UINT64_MAX, false)"):
             if part not in taken:
                 problems.append("texture_frame after a refusal: %s" % part)
     vma = (VK / "vk_vma.cpp").read_text(encoding="utf-8")
@@ -313,13 +403,17 @@ def main():
     failed = 0
     vma = (VK / "vk_vma.cpp").read_text(encoding="utf-8")
     replay = (VK / "vk_replay.cpp").read_text(encoding="utf-8")
-    with tempfile.TemporaryDirectory(prefix="hookshot-submit-oom-") as temp:
-        placement = PLACEMENT.replace("/* CREATE_BUFFER */", block(vma, "bool create_buffer(uint64_t size, VkBufferUsageFlags usage"))
+    with tempfile.TemporaryDirectory(prefix="longshot-submit-oom-") as temp:
+        memory = (VK / "vk_memory.cpp").read_text(encoding="utf-8")
+        placement = PLACEMENT.replace("/* CREATE_BUFFER */", "\n".join([
+            block(vma, "bool create_buffer(uint64_t size, VkBufferUsageFlags usage"),
+            block(vma, "bool create_buffer_cached("), block(memory, "static bool create_page_table_buffer(")]))
         failed |= compile_and_run(a.cxx, placement, temp, "placement", [([], {})])
-        submit = SUBMIT.replace("/* SUBMIT_OR_RETRY */", between(replay, START_SUBMIT, END_SUBMIT))
+        submit = SUBMIT.replace("/* SUBMIT_OR_RETRY */", between(replay, START_SUBMIT, END_SUBMIT) + block(replay, SUBMIT_OR_RETRY))
         env_clear = {"RX_VK_TEST_SUBMIT_REFUSE": ""}
         failed |= compile_and_run(a.cxx, submit, temp, "submit",
-                                  [(["on"], env_clear), (["off"], env_clear), (["refuse"], {"RX_VK_TEST_SUBMIT_REFUSE": "1"})],
+                                  [(["on"], env_clear), (["off"], env_clear), (["reset"], env_clear),
+                                   (["refuse"], {"RX_VK_TEST_SUBMIT_REFUSE": "1"})],
                                   includes=[VK])
     for problem in check_source():
         print("FAIL:", problem)

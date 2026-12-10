@@ -1,4 +1,4 @@
-// (hookshot, smoothness) Textures prepared ahead of their first draw: the rules (vk_texture.cpp uses them; no Vulkan here;
+// (longshot, smoothness) Textures prepared ahead of their first draw: the rules (vk_texture.cpp uses them; no Vulkan here;
 // tests/test_texture_ahead.py).
 //
 // A texture is made and uploaded at the first draw that samples it, so after a save is loaded its area's textures all come

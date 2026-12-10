@@ -2,7 +2,6 @@
 // Game-free tests for gpu/vk/linux_pressure.h and the post-precompile shader-module release / reload in
 // gpu/vk/vk_progcache.cpp (compiled and run by tests/test_linux_pressure.py).
 #include "../gpu/vk/linux_pressure.h"
-#include "../gpu/vk/fallback_lanes.h"   // (program_cache_save and _read: a stage's free lanes)
 
 #include <atomic>
 #include <chrono>
@@ -19,6 +18,9 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include "../gpu/vk/compat/longshot_env.h"
+#define SPIRV_PACK_NO_ZSTD   // (the store keeps its blobs as they are here: tests/spirv_pack_test.cpp has zstd's)
+#include "../gpu/vk/spirv_pack.h"
 
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); std::exit(1); } } while (0)
 
@@ -69,6 +71,9 @@ namespace fallback_size {
 inline uint32_t spirv_phis(const uint32_t* words, size_t n) { return n ? words[0] : 0; }
 inline uint32_t spirv_calls(const uint32_t*, size_t) { return 0; }
 }
+namespace fallback_lanes {
+inline bool spirv_lane_free(const uint32_t*, size_t) { return false; }
+}
 
 namespace mkwvk {
 
@@ -110,10 +115,16 @@ std::string disk_path;
 std::unordered_map<uint64_t, std::vector<DiskRecord>> disk_records;
 std::unordered_map<uint64_t, std::vector<DiskRecord>> disk_taken;
 FILE* disk_out = nullptr;
+bool disk_write_failed = false;   // (a record that could not be written stops the saves: no write fails here)
 FILE* disk_idx = nullptr;
 bool disk_listing = true;
 bool disk_on = true;
 bool disk_zstd = false;
+// (the shader store, as vk_progcache.cpp has it: off here, the stages' code read from the file)
+spirv_pack::Store* store = new spirv_pack::Store;   // (as vk_progcache.cpp holds it)
+bool store_on = false;
+constexpr uint64_t kStoreWords = 1ull << 63;
+constexpr int64_t kInStore = 1ll << 62;
 std::atomic<int64_t> st_cache_hits{0};
 constexpr uint32_t kCompressedKind = 16;
 constexpr size_t kZstdHead = 20;
@@ -128,6 +139,14 @@ void module_id_learned(uint64_t, uint64_t, VkShaderModule) {}
 void descriptor_arrays_note(const Program&) {}   // (the census of indexed descriptor arrays, vk_programs.cpp: none here)
 bool env_on(const char*) { return false; }
 #define PROF_EXACT() ((void)0)
+namespace rt {   // (the ray tracing hooks the cache functions call: off here)
+enum : int { kAO = 1, kShadow = 2, kGI = 4, kRefl = 8 };
+inline int mode() { return 0; }
+inline bool on() { return false; }
+template <class P, class S> inline void scene_program_translated(const P&, const S&) {}
+inline bool gi_patch_fragment(std::vector<uint32_t>&) { return false; }
+inline uint32_t refl_patch_fragment(std::vector<uint32_t>&, bool) { return 0; }
+}
 
 size_t ZSTD_compressBound(size_t src_size) { return src_size + 32; }
 size_t ZSTD_compress(void* dst, size_t dst_cap, const void* src, size_t src_size, int) {
@@ -243,9 +262,15 @@ void test_meminfo_and_shortfall(const std::string& dir) {
     CHECK(read_meminfo(&avail, &swap_free, path.c_str(), &total_ram, &has_swap));
     CHECK(has_swap && avail == 400 * kMB && swap_free == 2000 * kMB && total_ram == (15120384ull << 10));
 
-    // 3. should_drop_modules: on by default for <= 20 GB RAM or active pressure, off on 32-64 GB desktops
+    // 3. should_drop_modules: on by default where the RAM has no room for the modules (ram_budget.h) or under active pressure,
+    // off from 20-24 GB up; start takes its room first
     CHECK(should_drop_modules(15120 * kMB, 0, nullptr, nullptr));
-    CHECK(should_drop_modules(20480 * kMB, 0, nullptr, nullptr));
+    CHECK(should_drop_modules(16384 * kMB, 0, nullptr, nullptr));
+    CHECK(!should_drop_modules(20480 * kMB, 0, nullptr, nullptr));
+    CHECK(should_drop_modules(20480 * kMB, 0, nullptr, nullptr, true));   // (start takes 20 GB's room, and 24 GB's)
+    CHECK(should_drop_modules(24576 * kMB, 0, nullptr, nullptr, true));
+    CHECK(!should_drop_modules(32768 * kMB, 0, nullptr, nullptr, true));
+    CHECK(!should_drop_modules(0, 0, nullptr, nullptr, true));   // (the RAM not known: kept, as before)
     CHECK(!should_drop_modules(32768 * kMB, 0, nullptr, nullptr));
     CHECK(!should_drop_modules(65536 * kMB, 0, nullptr, nullptr));
     CHECK(should_drop_modules(32768 * kMB, 128 * kMB, nullptr, nullptr));   // active pressure at start
@@ -281,7 +306,7 @@ void test_meminfo_and_shortfall(const std::string& dir) {
 
 void test_module_drop_and_reload(const std::string& dir) {
     using namespace mkwvk;
-    const std::string path = dir + "/hookshot_programs.bin";
+    const std::string path = dir + "/longshot_programs.bin";
     disk_out = std::fopen(path.c_str(), "wb");
     CHECK(disk_out != nullptr);
     const uint64_t header[2] = {0x31505348u, 0x123456789abcdef0ull};

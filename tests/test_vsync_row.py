@@ -1,8 +1,7 @@
-"""The V-Sync row chooses the swapchain's present mode, at once; RX_VK_FIFO and RX_VK_IMMEDIATE go over it for a run.
+"""The V-Sync row chooses the swapchain's present mode, at once (a run sets it with LONGSHOT_SET=system/graphics:vsync=...).
 
 Auto is what the renderer chose before the row (mailbox where the driver has it; on Windows immediate when it has no
-mailbox), On is FIFO and Off immediate. The row is saved as vsync= and no Quality preset sets it. The environment's
-switches apply where the mode is chosen (menu_vsync), so they never reach hookshot_options.ini. Compile menu_vsync with
+mailbox), On is FIFO and Off immediate. The row is saved as vsync= and no Quality preset sets it. Compile vsync_row with
 the menu's Options, run create_swapchain's own choice of mode over the lists drivers give (as on Windows and on Linux),
 and check the swapchain and present code by their text. No game or GPU is needed.
 
@@ -13,6 +12,16 @@ the renderer's own made them, which held the game at the refresh over the multip
 the multiplier as it runs stops at the runtime's most + 1 while DLSS-G makes the frames (vk_framegen.cpp framegen_now and
 vk_dlss.cpp dlss_fg_most, the real ones too): 4x there runs as 2x, made by DLSS-G, and Auto is FIFO for it; dlss_fg_runs
 still says no to a set of more frames than the runtime makes.
+
+Frame generation's Auto with Frame generation by DLSS FG, where DLSS FG's 2x fits the display at the game's frame rate cap,
+runs DLSS-G at the fixed multiplier the rule settled on (vk_framegen.cpp auto_dlss_settled): framegen_now gives it, so
+the swapchain is made for DLSS-G and V-Sync Auto is FIFO, as at that fixed multiplier. Settled at 1 (2x does not fit), 0
+(not DLSS FG's) or not yet, and once NGX gave up, Auto is the renderer's own, as before.
+
+With NVIDIA's driver on Linux V-Sync Auto is FIFO too, mailbox or not, with or without frame generation (device_policy.h
+vsync_auto_fifo, RX_VK_VSYNC_AUTO_FIFO=0 turns it off): there mailbox made the render thread stall now and then, 40-70 ms
+frames every 1-3 s while moving, gone with V-Sync On (issue 3372: RTX 3060, 620.73, KDE Wayland, a 60 Hz TV; the
+player's two profiles, 112 frames of 40 ms or more in 120 s with Auto, none in 70 s with On). On and Off are as before.
 """
 import argparse
 import os
@@ -20,6 +29,11 @@ import re
 import subprocess
 import tempfile
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # (python -I leaves the check's own folder off the path)
+from menu_model_fixture import menu_sources  # noqa: E402
+from area_settings import setting  # noqa: E402
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
@@ -41,26 +55,22 @@ def block(text, marker):
 FIXTURE = r"""
 #include <cstdio>
 #include <cstdlib>
-#include "hookshot_env.h"
-#ifdef _WIN32
-static int unsetenv(const char* name) { return _putenv_s(name, ""); }
-#endif
+#include "longshot_env.h"
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL %d: %s\n", __LINE__, #x); return 1; } } while (0)
 /* OPTIONS */
 Options opts;
+namespace headset { bool is = false; bool on() { return is; } }   // (vk_headset.h)
 /* VSYNC */
-int main(int argc, char** argv) {
-    const int run = argc > 1 ? std::atoi(argv[1]) : -1;   // (the environment's choice for the run, -1: none: the row's)
+int main() {
     CHECK(opts.vsync == 0);   // (Auto: the renderer's choice before the row)
     for (int v = 0; v <= 2; v++) {
         opts.vsync = v;
-        CHECK(menu_vsync() == (run >= 0 ? run : v) && opts.vsync == v);   // (for the run; the row keeps the player's)
+        CHECK(vsync_row() == v && opts.vsync == v);
+        headset::is = true;   // (the window must not pace the headset's frames: Auto is Off, the player's On stays)
+        CHECK(vsync_row() == (v ? v : 2) && opts.vsync == v);
+        headset::is = false;
     }
-    unsetenv("RX_VK_FIFO");   // (read once, at the first present: a run's switches are its own from the start)
-    unsetenv("RX_VK_IMMEDIATE");
-    opts.vsync = 1;
-    CHECK(menu_vsync() == (run >= 0 ? run : 1));
-    std::puts("PASS: V-Sync: the row's choice, the environment's over it for a run");
+    std::puts("PASS: V-Sync: the row's choice");
 }
 """
 
@@ -81,13 +91,26 @@ DlssWhy why = DLSS_OK;      // (whether DLSS runs on this device)
 // NGX has answered, 0 before)
 struct Fg { std::atomic<bool> start_failed{false}; std::atomic<unsigned> most_known{0}; };
 Fg& fgs() { static Fg f; return f; }
-int menu_vsync() { return row; }
-bool fg_asked() { return asked; }
+int vsync_row() { return row; }
+// (NVIDIA Streamline making DLSS FG's frames, vk_dlssg.cpp: NGX's DLSS-G is not asked then, and no set is the renderer's)
+bool streamline = false;
+bool dlssg_active() { return streamline; }
+int dlssg_frames_most() { return streamline ? 1 : 0; }
+bool fg_chosen() { return asked; }
+bool fg_asked() { return fg_chosen() && !dlssg_active(); }
+int framegen_running() { return opts.framegen; }   // (vk_framegen.cpp: the row's value, no change waiting for a restart)
+// (vk_framegen.cpp: Auto's multiplier by DLSS FG as the rule settled it, framegen_auto_dlss_update; -1 none, 0 not DLSS
+// FG's, 1 its 2x does not fit the display at the game's frame rate cap)
+std::atomic<int> auto_dlss_settled{-1};
 bool dlss_fg_wanted() { return asked; }
 bool temporal = true;       // (a temporal Upscaler chosen: DLSS-G's inputs, vk_temporal.cpp)
 bool temporal_wanted() { return temporal; }
 DlssWhy dlss_why() { return why; }
 void logf(const char*, ...) {}
+namespace headset { bool is = false; bool on() { return is; } }   // (vk_headset.h)
+// (the device's policy, device_policy.h: vsync_auto_fifo, on with NVIDIA's driver on Linux)
+enum class Sw { vsync_auto_fifo };
+struct { struct { bool vsync_auto_fifo = false; bool set(Sw) const { return false; } } policy; } dev;
 /* RUNS */
 /* MOST */
 /* CAPPED */
@@ -101,7 +124,7 @@ VkPresentModeKHR choose(const std::vector<VkPresentModeKHR>& modes) {
 int main() {
     const VkPresentModeKHR I = VK_PRESENT_MODE_IMMEDIATE_KHR, M = VK_PRESENT_MODE_MAILBOX_KHR, F = VK_PRESENT_MODE_FIFO_KHR;
     const std::vector<VkPresentModeKHR> all{F, M, I}, no_mailbox{F, I}, fifo_only{F};
-    const bool windows = HOOKSHOT_TEST_WINDOWS;
+    const bool windows = LONGSHOT_TEST_WINDOWS;
     struct Case { int row; const std::vector<VkPresentModeKHR>* modes; VkPresentModeKHR want; } cases[] = {
         {0, &all, M}, {0, &no_mailbox, windows ? I : F}, {0, &fifo_only, F},   // (Auto: as before the row)
         {1, &all, F}, {1, &no_mailbox, F}, {1, &fifo_only, F},                 // (On: FIFO)
@@ -185,7 +208,73 @@ int main() {
     if (framegen_now() != 4 || swapchain_framegen() != 4 || swapchain_dlssg())
         return std::fprintf(stderr, "FAIL: 4x without a temporal Upscaler runs at %dx, DLSS-G's swapchain %d\n", framegen_now(),
                             (int)swapchain_dlssg()), 1;
+    // (the headset on: no frame is made, whatever the row says)
+    headset::is = true;
+    if (framegen_now() || swapchain_framegen() || swapchain_dlssg())
+        return std::fprintf(stderr, "FAIL: frame generation runs at %dx with the headset on\n", framegen_now()), 1;
+    headset::is = false;
     temporal = true;
+    // (Frame generation's Auto with Frame generation by DLSS FG, where DLSS FG's 2x fits the display at the game's frame rate
+    // cap: the multiplier the rule settled on (vk_framegen.cpp auto_dlss_settled), DLSS-G's, so V-Sync Auto is FIFO for it.
+    // Settled at 1 (2x does not fit), 0 (not DLSS FG's) or none yet (-1): the renderer's own Auto, as before, mailbox. A
+    // settled multiplier with DLSS-G's most gone to 0 (given up) is not run: the renderer's Auto)
+    asked = true, why = DLSS_OK, fgs().start_failed = false, fgs().most_known = 1, opts.framegen = 1, row = 0;
+    struct AutoCase { unsigned most; bool given_up; int settled; int now; bool dlssg; } autos[] = {
+        {1, false, 2, 2, true},    // (an RTX 40: 2x)
+        {5, false, 4, 4, true},    // (an RTX 50 at 240 Hz and a cap of 60: 4x)
+        {1, false, 1, 1, false},   // (2x does not fit: the renderer's Auto)
+        {1, false, 0, 1, false},
+        {1, false, -1, 1, false},
+        {1, true, 2, 1, false},    // (NGX gave up since: the renderer's Auto, before the rule settles at 0)
+    };
+    for (const AutoCase& c : autos) {
+        fgs().most_known = c.most, fgs().start_failed = c.given_up, auto_dlss_settled = c.settled;
+        if (framegen_now() != c.now || swapchain_framegen() != (c.now >= 2 ? c.now : 0) || swapchain_dlssg() != c.dlssg ||
+            choose(all) != (c.dlssg ? F : M))
+            return std::fprintf(stderr, "FAIL: Auto with DLSS FG's multiplier settled at %d (its most %u, given up %d): runs at "
+                                "%dx (wanted %dx), the swapchain for DLSS-G %d (wanted %d), V-Sync Auto chose mode %d\n",
+                                c.settled, c.most, (int)c.given_up, framegen_now(), c.now, (int)swapchain_dlssg(),
+                                (int)c.dlssg, (int)choose(all)), 1;
+    }
+    fgs().start_failed = false, fgs().most_known = 1, auto_dlss_settled = 2;
+    opts.framegen = 3;   // (a fixed multiplier: the row's, whatever Auto's settled at)
+    if (framegen_now() != 2) return std::fprintf(stderr, "FAIL: 3x of a runtime that makes 1 runs at %dx\n", framegen_now()), 1;
+    opts.framegen = 1, streamline = true;   // (NVIDIA Streamline makes the frames: none are the renderer's, Auto too)
+    if (framegen_now() != 0 || swapchain_dlssg())
+        return std::fprintf(stderr, "FAIL: Auto through Streamline runs the renderer's at %dx\n", framegen_now()), 1;
+    streamline = false, auto_dlss_settled = -1;
+    // (through NVIDIA Streamline: its loader makes the frames and shows them, so the swapchain is made as without frame
+    // generation, at any multiplier, and V-Sync Auto chooses as without it; the multiplier's row still stops at its most)
+    streamline = true, asked = true, row = 0;
+    for (int f : {2, 4, 8}) {
+        opts.framegen = f;
+        if (framegen_now() != 0 || swapchain_framegen() != 0 || swapchain_dlssg() || dlss_fg_most() != 1 ||
+            choose(all) != M || choose(no_mailbox) != (windows ? I : F))
+            return std::fprintf(stderr, "FAIL: %dx through Streamline: the renderer's own runs at %dx, DLSS-G's swapchain "
+                                "%d, V-Sync Auto chose mode %d\n", f, framegen_now(), (int)swapchain_dlssg(), (int)choose(all)), 1;
+    }
+    streamline = false;
+    // (NVIDIA's driver on Linux, device_policy.h vsync_auto_fifo: Auto is FIFO, mailbox or not, frame generation's or not;
+    // On FIFO and Off immediate as everywhere. Issue 3372: mailbox there stalled the render thread, 40-70 ms frames)
+    dev.policy.vsync_auto_fifo = true, asked = false, why = DLSS_OK, fgs().start_failed = false, fgs().most_known = 1;
+    for (int f : {0, 1, 3}) {   // (off, Auto, the renderer's own 3x)
+        opts.framegen = f;
+        const Case nv[] = {
+            {0, &all, F}, {0, &no_mailbox, F}, {0, &fifo_only, F},
+            {1, &all, F}, {1, &no_mailbox, F},
+            {2, &all, I}, {2, &no_mailbox, I}, {2, &fifo_only, F},
+        };
+        for (const Case& c : nv) {
+            row = c.row;
+            if (choose(*c.modes) != c.want)
+                return std::fprintf(stderr, "FAIL: NVIDIA's driver on Linux, frame generation %d: V-Sync %d chose mode %d, "
+                                    "wanted %d\n", f, c.row, (int)choose(*c.modes), (int)c.want), 1;
+        }
+    }
+    asked = true, opts.framegen = 2, row = 0;   // (DLSS-G making the frames: FIFO as before)
+    if (choose(all) != F) return std::fprintf(stderr, "FAIL: NVIDIA on Linux with DLSS-G: V-Sync Auto not FIFO\n"), 1;
+    dev.policy.vsync_auto_fifo = false, asked = false, opts.framegen = 0;   // (switched off: Auto's mailbox again)
+    if (choose(all) != M) return std::fprintf(stderr, "FAIL: vsync_auto_fifo off: V-Sync Auto not mailbox\n"), 1;
     std::puts(windows ? "PASS: the present mode for each V-Sync choice (Windows)" : "PASS: the present mode for each V-Sync choice (Linux)");
 }
 """
@@ -200,21 +289,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cxx", default="g++")
     args = parser.parse_args()
-    menu = (ROOT / "gpu" / "vk" / "vk_menu.cpp").read_text(encoding="utf-8")
-    header = (ROOT / "gpu" / "vk" / "vk_menu.h").read_text(encoding="utf-8")
+    menu = menu_sources()   # (vk_menu.cpp and its modules' rows, #1633)
+    header = (ROOT / "gpu" / "vk" / "settings/options.h").read_text(encoding="utf-8")
     main_cpp = (ROOT / "gpu" / "vk" / "vk_main.cpp").read_text(encoding="utf-8")
     replay = (ROOT / "gpu" / "vk" / "vk_replay.cpp").read_text(encoding="utf-8")
 
-    need(menu, r'\{TAB_GRAPHICS, "V-Sync", &opts\.vsync, 0, 2, 1, tx_vsync,[^}]*hn_vsync, false, true\}',
-         "no V-Sync row on the Graphics tab (Auto, On, Off; applied at once; leaves the Quality preset alone)")
-    need(menu, r'if \(r\.value == &opts\.vsync\) return "vsync";', "the V-Sync row is not saved as vsync=")
+    # (#2434 f: the row is the graphics area mod's declaration, saved under its id; the renderer applies opts.vsync)
+    row = setting("vsync")
+    if not row or row.get("options") != ["Auto", "On", "Off"] or row.get("restart") or not row.get("presetExempt") \
+            or row.get("store") != "options" or (row.get("place") or {}).get("tab") != "display":
+        # (the Display tab's Screen section since 2026-12-07)
+        raise SystemExit("FAIL: no V-Sync row on the Display tab (Auto, On, Off; applied at once; saved as vsync=; leaves "
+                         "the Quality preset alone)")
     swap = block(main_cpp, "bool create_swapchain(")
-    need(swap, r"menu_vsync\(\)", "create_swapchain does not ask the V-Sync row")
-    if "RX_VK_FIFO" in swap.replace("RX_VK_FIFO=1 On", "") or 'getenv("RX_VK_IMMEDIATE")' in swap:
-        raise SystemExit("FAIL: create_swapchain reads RX_VK_FIFO / RX_VK_IMMEDIATE itself: menu_vsync does")
+    need(swap, r"vsync_row\(\)", "create_swapchain does not ask the V-Sync row")
     need(swap, r"if \(vsync != 1\)", "V-Sync On does not keep FIFO")
     need(swap, r"want_immediate = vsync == 2", "V-Sync Off does not ask for immediate")
-    present = block(replay, "void present_image(")
+    present = block(replay, "void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int crop[4], VkImageView view,\n                              bool source_srgb, bool allow_scale, OutputTrialSource trial, VkFormat framegen_format) {")
     need(present, r"vsync_changed", "a V-Sync change does not make the swapchain again")
     need(present, r"vsync_now = [^;]*swapchain_dlssg\(\)", "DLSS-G starting or stopping to make the frames does not make the "
          "swapchain again (V-Sync Auto's mode follows it)")
@@ -239,7 +330,7 @@ def main():
          "dlss_fg_frames does not leave a set of more frames than the runtime makes to the renderer's own")
 
     choice = swap[swap.index("    VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;"):swap.index("    VkSwapchainCreateInfoKHR ci{")]
-    choice = choice.replace("#ifdef _WIN32", "#if HOOKSHOT_TEST_WINDOWS")
+    choice = choice.replace("#ifdef _WIN32", "#if LONGSHOT_TEST_WINDOWS")
     with tempfile.TemporaryDirectory(prefix="vsync-choice-") as tmp:
         for windows in (0, 1):
             src = Path(tmp) / "choice.cpp"
@@ -249,18 +340,18 @@ def main():
                            .replace("/* FRAMEGEN */", framegen.group(0)).replace("/* DLSSG */", dlssg.group(0)),
                            encoding="utf-8")
             if Path(args.cxx).name.lower() in ("cl", "cl.exe", "clang-cl", "clang-cl.exe"):
-                command = [args.cxx, "/nologo", "/std:c++20", "/EHsc", "/DHOOKSHOT_TEST_WINDOWS=%d" % windows, str(src),
+                command = [args.cxx, "/nologo", "/std:c++20", "/EHsc", "/DLONGSHOT_TEST_WINDOWS=%d" % windows, str(src),
                            "/Fo" + str(Path(tmp) / "choice.obj"), "/Fe" + str(exe)]
             else:
-                command = [args.cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-D_CRT_SECURE_NO_WARNINGS", "-DHOOKSHOT_TEST_WINDOWS=%d" % windows,
+                command = [args.cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-D_CRT_SECURE_NO_WARNINGS", "-DLONGSHOT_TEST_WINDOWS=%d" % windows,
                            str(src), "-o", str(exe)]
             subprocess.run(command, cwd=tmp, check=True)
             subprocess.run([str(exe)], check=True)
 
     options = re.search(r"struct Options \{.*?\n\};", header, re.S)
-    vsync = re.search(r"int menu_vsync\(\) \{[^\n]*\}", menu)
+    vsync = re.search(r"int vsync_row\(\) \{[^\n]*\}", menu)
     if not options or not vsync:
-        raise SystemExit("FAIL: the menu's Options or menu_vsync is missing")
+        raise SystemExit("FAIL: the menu's Options or vsync_row is missing")
     with tempfile.TemporaryDirectory(prefix="vsync-row-") as tmp:
         src = Path(tmp) / "vsync.cpp"
         exe = Path(tmp) / ("vsync.exe" if os.name == "nt" else "vsync")
@@ -273,14 +364,7 @@ def main():
             command = [args.cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-D_CRT_SECURE_NO_WARNINGS",
                        "-I", str(ROOT / "gpu" / "vk" / "compat"), str(src), "-o", str(exe)]
         subprocess.run(command, cwd=tmp, check=True)
-        env = {k: v for k, v in os.environ.items() if k not in ("RX_VK_FIFO", "RX_VK_IMMEDIATE")}
-        # (the switches are read once, so a process each: none, =0 off by env_on's rule, FIFO, immediate, both)
-        for switches, run in (({}, -1), ({"RX_VK_FIFO": "0"}, -1), ({"RX_VK_FIFO": "1"}, 1), ({"RX_VK_IMMEDIATE": "1"}, 2),
-                              ({"RX_VK_FIFO": "1", "RX_VK_IMMEDIATE": "1"}, 1), ({"RX_VK_IMMEDIATE": "off"}, -1)):
-            subprocess.run([str(exe), str(run)], check=True, env=dict(env, **switches))
-        r = subprocess.run([str(exe), "-1"], env=dict(env, RX_VK_FIFO="1"), capture_output=True, text=True)
-        if r.returncode == 0:
-            raise SystemExit("FAIL: RX_VK_FIFO=1 passes as the row's choice: the fixture proves nothing")
+        subprocess.run([str(exe)], check=True)
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@
 python -I -B tests/test_audio_output_recovery.py [--cc gcc] [--source host/nn_audio.c] [--case upmix]
 The unchanged output section is compiled with authored device spies shared with audio_output_errors_test.c.
 Historical main aa95d35f fails upmix/downmix/retry; current main includes PR 448 and should pass these guards too.
-No game, device, microphone or dump is opened. PR 448: https://github.com/ZuanCrisp/Zelda-OOT-Port/pulls/448
+No game, device, microphone or dump is opened. PR 448: https://git.magicbean.dev/MagicBeanDev/Longshot/pulls/448
 """
 import argparse
 import hashlib
@@ -98,7 +98,7 @@ def build(source_path, cc, folder):
     fixture.write_text(driver, encoding="utf-8")
     executable = folder/("recovery.exe" if os.name == "nt" else "recovery")
     command = [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(folder), "-I", str(ROOT/"host"),
-               "-include", str(ROOT/"gpu/vk/compat/hookshot_env.h")]
+               "-include", str(ROOT/"gpu/vk/compat/longshot_env.h")]
     if "static void output_route_update(void)" in section:
         command.append("-DHAVE_ROUTE_UPDATE")
     command += [str(fixture), "-o", str(executable)]

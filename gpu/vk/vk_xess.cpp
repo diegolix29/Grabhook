@@ -1,4 +1,4 @@
-// (hookshot) Intel XeSS Super Resolution, one of the temporal upscaler's engines (vk_xess.h). The frame chain it draws with is
+// (longshot) Intel XeSS Super Resolution, one of the temporal upscaler's engines (vk_xess.h). The frame chain it draws with is
 // vk_temporal.cpp's, the same as NVIDIA DLSS's and AMD FSR 4's: the colour as the game's network samples it, the depth, the
 // motion (the camera's and the skinned draws' own) and the camera jitter. Here are Intel's library, the XeSS context and its
 // execution. The host side follows Intel's XeSS-SR developer guide (doc/xess_sr_developer_guide_english.md of
@@ -36,7 +36,7 @@
 #include "vk_temporal.h"
 #include "xess_rules.h"
 
-#if defined(_WIN32) && defined(HOOKSHOT_XESS)
+#if defined(_WIN32) && defined(LONGSHOT_XESS)
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -46,6 +46,7 @@
 #include <string>
 #include <vector>
 
+#include "pipeline_cache_file.h"
 #include "vk_gprof.h"
 #include "vk_paths.h"
 #include "vk_texture.h"
@@ -59,6 +60,11 @@
 namespace mkwvk {
 
 extern std::atomic<bool> present_native_pq;   // (vk_replay.cpp do_present: the game presents its own HDR10 picture, Native)
+// (vk_draw.cpp: a pipeline cache of XeSS's own in cache/, as FSR 4's, apart from the translator's files)
+VkPipelineCache own_pipeline_cache(const char* name, size_t* read, bool* refused);
+bool own_pipeline_cache_save(VkPipelineCache cache, const char* name, size_t* saved, int wait_ms, const char** fetch_timeout);
+bool own_pipeline_cache_disk_enabled();
+int pipeline_cache_close_wait_ms();
 
 namespace {
 // (what is known of XeSS on this device: -1 not yet, else an XessWhy. Set when Intel's library has been asked)
@@ -73,7 +79,7 @@ XessWhy xess_why() {
     return w < 0 ? XESS_OK : (XessWhy)w;
 }
 
-#if defined(_WIN32) && defined(HOOKSHOT_XESS)
+#if defined(_WIN32) && defined(LONGSHOT_XESS)
 
 namespace {
 
@@ -105,7 +111,7 @@ struct Library {
     bool probed = false;
     xess_context_handle_t query = nullptr;   // (a context never initialised: the presets' input ranges are asked of it)
 };
-// (lib() and st() are never destroyed: Hookshot leaves through ExitProcess / exit() with the device alive, and a destructor
+// (lib() and st() are never destroyed: Longshot leaves through ExitProcess / exit() with the device alive, and a destructor
 // then would call into Intel's library after its DLL_PROCESS_DETACH)
 Library& lib() {
     static Library& l = *new Library;
@@ -175,11 +181,8 @@ bool load_locked() {
     if (l.tried) return l.ok;
     l.tried = true;
     std::string exe_dir, game_dir;
-    char exe[MAX_PATH];
-    DWORD n = GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    if (n && n < MAX_PATH) exe_dir = std::string(exe, n).substr(0, std::string(exe, n).find_last_of("\\/"));
-    n = game_module_path(exe, MAX_PATH);
-    if (n && n < MAX_PATH) game_dir = std::string(exe, n).substr(0, std::string(exe, n).find_last_of("\\/"));
+    if (const std::string s = exe_module_string(); !s.empty()) exe_dir = s.substr(0, s.find_last_of("\\/"));
+    if (const std::string s = game_module_string(); !s.empty()) game_dir = s.substr(0, s.find_last_of("\\/"));
     std::string where;
     for (const std::string& dir : xess_rules::library_dirs(getenv("RX_VK_XESS_DIR"), exe_dir, game_dir)) {
         where += (where.empty() ? "" : ", ") + dir;
@@ -264,6 +267,34 @@ void ranges_for(uint32_t ow, uint32_t oh, xess_rules::Range* out) {
     }
 }
 
+/// (longshot, a stutter) XeSS's pipelines kept across runs: each context's init compiled them again, inside the frame that
+/// made it (the first frame of play, and each preset change of the dynamic resolution). Read once; written at close after
+/// XeSS's creates are done (own_pipeline_cache_save writes only a changed size)
+constexpr const char* kOwnCacheFile = "longshot_xess_pipelines.bin";
+size_t own_cache_saved = 0;   // (the bytes last read or written)
+std::mutex own_cache_mu;   // (init and close: no cache fetch alongside XeSS's pipeline creates)
+VkPipelineCache own_cache_handle = VK_NULL_HANDLE;
+bool own_cache_closed = false;
+HANDLE own_cache_lock = INVALID_HANDLE_VALUE;   // (held through process exit, from before the read through the close's save)
+
+VkPipelineCache own_cache() {
+    static VkPipelineCache cache = [] {
+        size_t read = 0;
+        bool refused = false;
+        if (own_pipeline_cache_disk_enabled()) {
+            own_cache_lock = PipelineCacheFile::try_lock(cache_path(kOwnCacheFile));
+            if (own_cache_lock == INVALID_HANDLE_VALUE)
+                logf("vk: Intel XeSS: could not lock its pipeline cache file, saving is disabled");
+        }
+        // Writers replace the file atomically, so a compatible snapshot can be read without the sidecar.
+        const VkPipelineCache made = own_pipeline_cache(kOwnCacheFile, &read, &refused);
+        own_cache_saved = read;
+        logf("vk: Intel XeSS: its pipeline cache: %s", read ? "read" : refused ? "made by another driver or GPU: starts empty" : "starts empty");
+        return own_cache_handle = made;
+    }();
+    return cache;
+}
+
 std::shared_ptr<Context> make_context(uint32_t ow, uint32_t oh, int preset, const xess_rules::Range& range, bool hdr) {
     Library& l = lib();
     auto c = std::make_shared<Context>();
@@ -282,8 +313,12 @@ std::shared_ptr<Context> make_context(uint32_t ow, uint32_t oh, int preset, cons
     // Depth not inverted, motion at the render size in pixels, the jitter taken off it: the defaults. The file's head says why)
     ip.initFlags = hdr ? (uint32_t)XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE : (uint32_t)XESS_INIT_FLAG_LDR_INPUT_COLOR;
     ip.tempBufferHeap = VK_NULL_HANDLE, ip.tempTextureHeap = VK_NULL_HANDLE;   // (XeSS's own)
-    ip.pipelineCache = VK_NULL_HANDLE;
-    r = l.init(c->context, &ip);
+    {
+        std::lock_guard lk(own_cache_mu);
+        if (own_cache_closed) return nullptr;
+        ip.pipelineCache = own_cache();
+        r = l.init(c->context, &ip);
+    }
     if (r != XESS_RESULT_SUCCESS) {
         logf("vk: Intel XeSS: not initialised for %ux%u, %s (%d, %s)", ow, oh, xess_rules::kName[preset], (int)r, result_name(r));
         return nullptr;   // (the context destroyed with it)
@@ -405,7 +440,7 @@ bool evaluate(VkCommandBuffer cmd, const TemporalFrame& f) {
         GprofSpan timed(cmd, "xess xessVKExecute (Intel's passes)");   // (RX_VK_PASS_TIMING=1: Intel's own GPU time, named)
         ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);   // (xessVKExecute records into cmd itself: what this thread recorded through vk_work.h reaches cmd first)
         r = l.execute(s.context->context, cmd, &p);
-        note_work();   // (Intel's dispatches: full_barrier must not take the next barrier for a repeat of the one before them)
+        note_other_work();   // (Intel's dispatches: full_barrier must not take the next barrier for a repeat of the one before them)
     }
 
     const VkImageMemoryBarrier2 out[4] = {barrier(f.color.image, VK_ACCESS_2_SHADER_READ_BIT, any, R, G),
@@ -439,6 +474,30 @@ bool hdr() {
 const TemporalEngine kEngine{"Intel XeSS", "XeSS", start, prepare, evaluate, release, memory, hdr};
 
 }  // namespace
+
+void xess_close() {
+    using Clock = std::chrono::steady_clock;
+    const auto started = Clock::now();
+    logf("vk: Intel XeSS: close waiting for context initialization");
+    std::lock_guard lk(own_cache_mu);
+    const auto initialized = Clock::now();
+    logf("vk: Intel XeSS: close waited %lld ms for context initialization",
+         (long long)std::chrono::duration_cast<std::chrono::milliseconds>(initialized - started).count());
+    if (own_cache_closed) return;
+    own_cache_closed = true;
+    if (!own_cache_handle || own_cache_lock == INVALID_HANDLE_VALUE) return;
+    const char* fetch_timeout = nullptr;
+    logf("vk: Intel XeSS: close saving its pipeline cache");
+    const bool saved = own_pipeline_cache_save(own_cache_handle, kOwnCacheFile, &own_cache_saved,
+                                               pipeline_cache_close_wait_ms(), &fetch_timeout);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - initialized).count();
+    if (fetch_timeout)
+        logf("vk: Intel XeSS: its pipeline cache was not written (%lld ms, global fetch lock timed out at %s)",
+             (long long)ms, fetch_timeout);
+    else
+        logf("vk: Intel XeSS: close cache save finished in %lld ms%s", (long long)ms,
+             saved ? "" : ", its pipeline cache was not written");
+}
 
 bool xess_built() { return true; }
 const TemporalEngine* xess_engine() { return &kEngine; }
@@ -627,6 +686,7 @@ void xess_device_features(void** first, void** tail) {
 #else  // (not Windows: Intel makes no XeSS library for Linux. XeSS is not there)
 
 bool xess_built() { return false; }
+void xess_close() {}
 const TemporalEngine* xess_engine() { return nullptr; }
 bool xess_library_loaded() { return false; }
 void xess_probe() {}

@@ -1,4 +1,4 @@
-/* The host's allocations at the commit limit (host/mkw_glue.c), around the real hos_out_of_memory and
+/* The host's allocations at the commit limit (host/mkw_glue.c, issue 333), around the real hos_out_of_memory and
    hos_alloc_failed cut out by tests/test_host_alloc_wait.py: a fake malloc that fails as Windows' does at the limit, a
    clock that Sleep moves, a notice that is counted, and a hos_fatal that returns here. No game, window or GPU.
    Built twice on any host: -DFIXTURE_LINUX=0 runs the cut code's Windows side (GlobalMemoryStatusEx, page file wording),
@@ -159,7 +159,7 @@ int main(int argc, char **argv) {
         CHECK(STOPS(hos_xcalloc(65536, 8, "native NVN: recording handle set")));
         CHECK(slept_ms == 5000 && boxes == 1 && box_closing && threads == 1);
         CHECK(!strcmp(fatal_text, OOM_FATAL "native NVN: recording handle set (524288 bytes)"));
-    } else if (!strcmp(scenario, "renderer")) {   /* (the renderer's new_handler waited its 5 s; no size known) */
+    } else if (!strcmp(scenario, "renderer")) {   /* (issue 1280: the renderer's new_handler waited its 5 s; no size known) */
         CHECK(STOPS(hos_alloc_gave_up(0, "the renderer's C++ allocations")));
         CHECK(slept_ms == 0 && fatals == 1 && boxes == 1 && box_closing && threads == 1 && oom_state == 2);
         CHECK(strstr(logs, "mem: the renderer's C++ allocations: still refused after 5 s at the commit limit (10 MB of commit left)"));

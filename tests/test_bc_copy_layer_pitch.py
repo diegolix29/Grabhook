@@ -2,7 +2,7 @@
 
 An ASTC array kept as BC3/BC7 is decoded into a scratch a run of layers at a time, encoded into a buffer
 (host_shaders/bc_encoder.comp: block (z * blocks_y + y) * blocks_x + x, 16 bytes each) and copied into the image by
-bc_encode_into. On AMD's Windows driver (diagnosed on RDNA 2: RX 6700 XT, RX 6600), a single multi-layer
+bc_encode_into. On AMD's Windows driver (diagnosed on RDNA 2: RX 6700 XT, RX 6600; #2006, #2015), a single multi-layer
 VkBufferImageCopy (layerCount > 1) targeting a non-4-aligned compressed mip-tail level (such as 5x5 mip 8 on the
 1365 x 1365 x 90 terrain material arrays) truncates the copy to floor(w/4) x floor(h/4) blocks per layer, leaving the
 right and bottom edge blocks zeroed (pure black) even when bufferRowLength and bufferImageHeight are explicit.

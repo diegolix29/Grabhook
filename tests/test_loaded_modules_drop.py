@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The load at create lets a loaded graphics program's shader modules go once every noted pipeline of its variant is built
 (gpu/vk/vk_programs.cpp load_work, gpu/vk/vk_progcache.cpp program_cache_drop_loaded), and a new pipeline state in play has
-them remade from hookshot_programs.bin on its worker (program_cache_complete_graphics). RX_VK_DROP_LOADED_MODULES=0 keeps them.
+them remade from longshot_programs.bin on its worker (program_cache_complete_graphics). RX_VK_DROP_LOADED_MODULES=0 keeps them.
 
 On Windows NVIDIA's driver keeps each module's SPIR-V in the game's private memory for as long as the module lives: a Market
 stand held ~0.9 GB of modules made by the load at create, all of them for programs whose pipelines were
@@ -12,6 +12,7 @@ already built. Checked here without a GPU or game:
   real program cache file with tests/linux_pressure_test.cpp's stand-ins: a graphics program's two modules go and are remade
   with the same SPIR-V (and counted); a mesh fallback program, a compute program, a stage that cannot be remade and a second
   program of the same key and variant keep theirs;
+- the same with the shader store (gpu/vk/spirv_pack.h): the stages' code a place in it, remade from there;
 - the switch: on unset, off for 0/off/false/no.
 
 python -I -B tests/test_loaded_modules_drop.py [--cxx clang++]
@@ -47,10 +48,11 @@ def check_load_work():
     for needle, why in (
             ("if (built && !left && drop_loaded_modules_on()) census.load_modules_dropped += (int64_t)program_cache_drop_loaded(*p);",
              "load_work does not let a loaded program's modules go once its noted pipelines are built"),
-            ("census.load_pipes += pipeline_keep_ready(n.key, pl, p.get()), built++;", "a built noted pipeline is not counted"),
+            ("census.load_pipes += pipeline_keep_ready(n.key, pl), built++;", "a built noted pipeline is not counted"),
             ("else census.load_pipes_cold++, left++;", "a cold noted pipeline does not keep the modules"),
             ("census.load_pipes_deferred++, left++;", "a noted pipeline deferred to its draw does not keep the modules"),
-            ("if (!pipe_note_at(notes_in, n.at, note.get())) { left++; continue; }", "a note that did not read does not keep them")):
+            ("if (!pipe_note_at(notes_in, n.at, note.get())) { left++; continue; }", "a note that did not read does not keep them"),
+            ("if (!note_key_holds(*p, *note)) continue;", "a note whose key is another translator's is built, or keeps the modules")):
         if needle not in work:
             raise SystemExit("FAIL: " + why + " (looked for: " + needle + ")")
     if "shader modules let go once their programs' noted pipelines were built" not in programs:
@@ -69,6 +71,10 @@ def main():
     header = (ROOT / "gpu/vk/vk_shader.h").read_text(encoding="utf-8")
 
     structs = "\n".join(block(header, m) + ";" for m in ("struct Stage {", "struct Program {"))
+
+    # (Program holds a mod's curve hook by pointer: vk_shader.h's program_hooks::Curve, declared only)
+
+    structs = "namespace program_hooks { struct Curve; }\n" + structs
     structs += "\n" + block(cache_h, "struct DiskRecord {") + ";"
     functions = "\n".join(block(shader, m) for m in ("uint64_t answers_hash(", "bool answers_fit("))
     functions += "\n" + block(cache, "void idx_put(")
@@ -92,6 +98,9 @@ def main():
         subprocess.run([args.cxx, *flags, "-I" + str(folder), "-I" + str(ROOT / "tests"),
                         str(ROOT / "tests/loaded_modules_drop_test.cpp"), "-o", str(exe)], check=True, cwd=folder)
         subprocess.run([str(exe), str(folder)], check=True, timeout=30)
+        # (and with the shader store: the stages remade from their places in it)
+        (folder / "with-store").mkdir()
+        subprocess.run([str(exe), str(folder / "with-store"), str(folder / "store")], check=True, timeout=30)
         keep = {k: v for k, v in os.environ.items() if k in ("PATH", "SYSTEMROOT", "TMP", "TEMP")}
         failed = []
         for value, want in ((None, "1"), ("1", "1"), ("0", "0"), ("off", "0"), ("false", "0"), ("no", "0")):

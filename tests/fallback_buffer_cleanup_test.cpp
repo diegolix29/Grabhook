@@ -2,12 +2,17 @@
 // initialization/BDA functions are included verbatim from current vk_draw.cpp.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
+
+#include "fallback_overlap.h"   // (kSlotTaskGroups: a slot's payload room)
 
 using VkBuffer = uint64_t;
 using VkBufferUsageFlags = uint32_t;
@@ -45,13 +50,18 @@ static std::array<Allocation, 16> allocations;
 static Allocation poison;
 static std::unordered_map<VkBuffer, VmaAllocation> live;
 static unsigned create_calls, destroy_calls, address_calls;
-static unsigned fail_create, zero_address;
+static unsigned fail_create, zero_address, crooked_address;
 static VkBufferUsageFlags records_usage;   // (the first buffer made: the records)
+[[maybe_unused]] static void logf(const char*, ...) {}   // (the rejected-base note; the fixture reads outcome through the returns)
 static void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 static bool create_buffer(uint64_t size, VkBufferUsageFlags usage, bool,
-                          VkBuffer& buffer, VmaAllocation& allocation, void**) {
+                          VkBuffer& buffer, VmaAllocation& allocation, void**, bool = false, uint64_t min_align = 0) {
+    // (the records buffer is the one carrying the indirect header: its allocation must keep demanding 16, the base
+    // half of the packed4 vectors' Aligned-16 promise; the payload keeps the header's default of no request)
+    require(!(usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT) || min_align == 16,
+            "the records allocation no longer demands 16-byte alignment");
     require(size != 0, "fixture received a zero allocation size");
     ++create_calls;
     if (create_calls == 1) records_usage = usage;
@@ -79,8 +89,15 @@ static uint64_t vkGetBufferDeviceAddress(int device, const VkBufferDeviceAddress
     require(device == 1 && info->sType == VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
             "invalid authored BDA request");
     require(live.contains(info->buffer), "queried an unconfirmed allocation");
-    return ++address_calls == zero_address ? 0 : info->buffer * 4096;
+    if (++address_calls == zero_address) return 0;
+    if (address_calls == crooked_address) return info->buffer * 4096 + 4;   // (a base VMA placed at a 4-mod-16 offset)
+    return info->buffer * 4096;
 }
+
+// (the timeline, for the slot payloads' retirement: the value a recording completes at, and the one completed)
+static std::atomic<uint64_t> retire_value{0}, completed_value{0};
+[[maybe_unused]] static uint64_t vk_retirement_value() { return retire_value; }
+[[maybe_unused]] static uint64_t vk_timeline_completed() { return completed_value; }
 
 #include "fallback_actual.inc"
 
@@ -118,6 +135,70 @@ static void success_reuse(bool task) {
     require(fallback_buffers_of(p, out) && out == same && create_calls == calls,
             "successful reuse changed");
 }
+#ifdef FALLBACK_SLOTS
+// (RX_VK_FALLBACK_OVERLAP's slots past a batch's first: one payload each beside slot 0's records. One outgrown is retired at the
+// recording that made its successor, a thread's last ones when the thread ends, at the value each was last used at; each is
+// destroyed once the timeline has passed it, and slot 0's records, which they share, never are)
+static bool retired_has(VkBuffer payload, uint64_t after) {
+    std::lock_guard lk(fallback_retired_mu);
+    for (const FallbackRetired& r : fallback_retired())
+        if (r.buf == payload) return r.after == after;
+    return false;
+}
+static void slot_case(const std::string& name) {
+    Program p;
+    if (name == "slot_growth_retires") {
+        retire_value = 5;
+        FallbackBuffers* out = nullptr;
+        require(fallback_slot_buffers_of(p, out, 1) && out && out->payload, "a slot's payload was not made");
+        const VkBuffer records = out->records, small = out->payload;
+        require(out->payload_bytes == 5 * 4 + fallback_overlap::kSlotTaskGroups * 2 * 4,
+                "a slot's payload is not the map and kSlotTaskGroups task workgroups' payloads");
+        const auto calls = create_calls;
+        require(fallback_slot_buffers_of(p, out, 1) && out->payload == small && create_calls == calls, "a slot was made again");
+        Program big = p;
+        big.fallback_payload_words = 8;   // (outgrows it: the next recording)
+        retire_value = 6;
+        require(fallback_slot_buffers_of(big, out, 1) && out && out->payload != small && out->records == records,
+                "a grown slot did not take a bigger payload beside slot 0's records");
+        require(fallback_slot_buffers().slot.size() == 1, "a slot holds more than one payload");
+        require(live.contains(small) && retired_has(small, 6),
+                "the outgrown payload was not retired at the recording that last used it, or was destroyed while it may be read");
+        completed_value = 5;
+        fallback_slot_reap();
+        require(live.contains(small), "the outgrown payload was destroyed before its last recording completed");
+        completed_value = 6;
+        fallback_slot_reap();
+        require(!live.contains(small) && live.contains(records) && fallback_retired().empty(),
+                "the outgrown payload was not destroyed once its recording completed, or slot 0's records went with it");
+    } else {
+        // (a recording thread that ends, as with synchronous replay: its slots' payloads go to the list, not with the thread)
+        VkBuffer records = 0, slot1 = 0, slot2 = 0;
+        std::thread t([&] {
+            retire_value = 7;
+            FallbackBuffers* out = nullptr;
+            require(fallback_slot_buffers_of(p, out, 1) && out->payload, "slot 1's payload was not made");
+            slot1 = out->payload, records = out->records;
+            require(fallback_slot_buffers_of(p, out, 2) && out->payload, "slot 2's payload was not made");
+            slot2 = out->payload;
+            retire_value = 8;
+            require(fallback_slot_buffers_of(p, out, 2) && out->payload == slot2, "slot 2 was made again");
+        });
+        t.join();
+        require(slot1 && slot2 && slot1 != slot2 && live.contains(slot1) && live.contains(slot2),
+                "a thread's slot payloads were destroyed as it ended, while the GPU may still read them");
+        require(retired_has(slot1, 7) && retired_has(slot2, 8),
+                "a thread's slot payloads were not retired at the last recording that used each, as it ended");
+        completed_value = 7;
+        fallback_slot_reap();
+        require(!live.contains(slot1) && live.contains(slot2), "the retired payloads were not destroyed each at its own value");
+        completed_value = 8;
+        fallback_slot_reap();
+        require(!live.contains(slot2) && live.contains(records) && fallback_retired().empty(),
+                "a thread's last slot payload stayed, or slot 0's records went with it");
+    }
+}
+#endif
 static void run(const std::string& name) {
     Program p;
     FallbackBuffers* out = nullptr;
@@ -138,6 +219,28 @@ static void run(const std::string& name) {
         require(!out, "zero-address result was published");
         cleaned(p, 1);   // (the payload is not made once the records have no address)
         no_retry(p, out);
+    } else if (name == "records_address_crooked") {
+        // (#1477 CS-1: a records base that is not a multiple of 16 breaks the packed4 vectors' Aligned-16 promise: the
+        // draw is left out like any other impossible case, the buffer is destroyed, the next draw tries again)
+        crooked_address = 1;
+        require(!fallback_buffers_of(p, out), "a 4-mod-16 records address was accepted");
+        require(!out, "crooked-address result was published");
+        cleaned(p, 1);
+        no_retry(p, out);
+    } else if (name == "aligned_base_shared_on_growth") {
+        // (the reuse conditions hold across growth: the shared records base is the first one, still 16-aligned. The
+        // first set's pointer must not be read after the second call: sets.push_back can move the vector)
+        require(fallback_buffers_of(p, out), "first task pair failed");
+        const VkBuffer records = out->records;
+        const uint64_t base = out->records_address, payload_bytes = out->payload_bytes;
+        require(!(base & 15), "a fresh records base is not 16-aligned");
+        Program big = p;
+        big.fallback_payload_words = 40;   // (a bigger payload than the first pair's: records go with it, shared)
+        FallbackBuffers* grown = nullptr;
+        require(fallback_buffers_of(big, grown), "payload growth failed");
+        require(grown->records == records && grown->records_address == base && !(grown->records_address & 15),
+                "the shared records base is not the first 16-aligned one");
+        require(grown->payload_bytes > payload_bytes, "growth did not make a bigger payload");
     } else if (name == "records_only_address_zero") {
         p.fallback_task = false;
         zero_address = 1;
@@ -221,6 +324,12 @@ static void run(const std::string& name) {
         require(create_calls == 4 && destroy_calls == 1 && live.size() == 2,
                 "a payload with no address left a buffer or took the shared record arena");
         still_usable("the set before a payload with no address is gone");
+    } else if (name == "slot_growth_retires" || name == "slot_thread_exit_retires") {
+#ifdef FALLBACK_SLOTS
+        slot_case(name);
+#else
+        throw std::runtime_error("vk_draw.cpp keeps outgrown slot payloads and a thread's last ones for the session: none retired");
+#endif
     } else throw std::runtime_error("unknown authored case");
 }
 int main(int argc, char** argv) {

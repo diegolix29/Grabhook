@@ -16,10 +16,13 @@ made-up driver:
 No GPU or game. python -I -B tests/test_lost_wait_said.py --headers <Vulkan-Headers/include> [--cxx clang++] [--arch x86_64]
 """
 import argparse
-import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # (python -I leaves the check's own folder off the path)
+from test_device_lost_exit import lost_stray  # noqa: E402
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}", "--headers", "{vulkan_headers}"]
 
@@ -68,11 +71,14 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreCounterValue(VkDevice, VkSemaphore,
 }
 static uint64_t completed() { uint64_t v = 0; vkGetSemaphoreCounterValue(dev.device, timeline, &v); return v; }
 enum { FR_VALUE, FR_WAIT };
-static void queue_flush_for(int) {}
+static uint64_t queue_flush_for(int, uint64_t = 0) { return 0; }   // (the parts' wait before it: none here)
 namespace fps_stats { enum { kGpuWait }; }
 static int fps_gpu_wait_kind() { return fps_stats::kGpuWait; }   // (main's #928: the kind of GPU wait, outside the game's fence wait)
 struct FpsWait { explicit FpsWait(int) {} };
 static bool by_recording = true;
+// (vk_replay.cpp, RX_VK_RECORDER_PARTS: no recorder thread here, a recording's submit made before it can be waited for)
+[[maybe_unused]] static bool wait_seq_submitted(uint64_t, uint64_t&) { return true; }
+namespace rec { struct Settled { Settled() {} ~Settled() {} }; }
 static void wait_rec_seq(uint64_t seq, uint64_t timeout_ns, int* ok);
 namespace {
 /* PIECES */
@@ -128,9 +134,9 @@ def check_source(replay, fails):
                 fails.append(name + " ends the process at a lost wait: this change is the line alone")
         except ValueError:
             fails.append("vk_replay.cpp has no " + marker)
-    # (test_device_lost_exit reads a line with VK_ERROR_DEVICE_LOST and `if (` as a check that must end the process)
-    stray = [line.strip() for line in replay.splitlines() if "VK_ERROR_DEVICE_LOST" in line and "if (" in line and
-             not re.search(r"== VK_ERROR_DEVICE_LOST\) device_lost\(\);", line)]
+    # (test_device_lost_exit reads a line with VK_ERROR_DEVICE_LOST and `if (` as a check that must end the process, in
+    # one of its two forms)
+    stray = lost_stray(replay)
     if stray:
         fails.append("vk_replay.cpp: a VK_ERROR_DEVICE_LOST check not in test_device_lost_exit's form: " + "; ".join(stray))
 
@@ -146,7 +152,7 @@ def main():
     check_source(replay, fails)
     # (the lost wait's result and line, before vk_timeline_wait; a tree from before has neither, and its waits are cut as they
     # are, to show what they said)
-    start = replay.find("/// (hookshot) What the calling thread's last wait on the recordings' timeline came back with")
+    start = replay.find("/// (longshot) What the calling thread's last wait on the recordings' timeline came back with")
     end = replay.find("} // namespace\nuint64_t vk_timeline_completed()")
     pieces = replay[start:end] if 0 <= start < end else ""
     try:

@@ -1,8 +1,8 @@
-// (hookshot) The FPS counter's measurements (vk_fps.h): the game's frames, present to present on the thread that presents,
-// into a ring of the last seconds; from Breakdown on, where each frame's time went. OoT simulates on its main thread and
+// (longshot) The FPS counter's measurements (vk_fps.h): the game's frames, present to present on the thread that presents,
+// into a ring of the last seconds; from Breakdown on, where each frame's time went. The game simulates on its main thread and
 // records its frame on its presentation thread, which presents: the parts are that thread's. The renderer's time is its
 // entries' (submit, present, finish, which replay on the calling thread), less the waits inside them; the waits for the GPU
-// are the recording slots', the fences', the swapchain's frame fence, OoT's own present poll (the host's, MkwVkHost
+// are the recording slots', the fences', the swapchain's frame fence, the game's own present poll (the host's, MkwVkHost
 // slept_ns) and a present that waited for the frame's copy (NVIDIA on Linux: vk_replay.cpp present_out; the presenter
 // thread's wait for it); the pacing is the window acquire's sleep, the game's other sleeps, vsync (the swapchain's acquire
 // and present) and Reflex's or Anti-Lag 2's wait; the game is the rest, its own code on that thread and its waits for its
@@ -40,6 +40,8 @@ std::atomic<int64_t> other_wait[2];   // (the fence waits of the game's other th
 std::atomic<int64_t> rt_wait[fs::kRtParts];   // (the render thread's waits by kind)
 std::atomic<bool> rt_running{false};
 thread_local bool on_render_thread = false;
+thread_local bool rt_wait_sum = false;   // (fps_rt_wait_sum: on the render thread only)
+thread_local int64_t rt_waited = 0, rt_waited_kind[fs::kRtParts];   // (in all, and by kind)
 
 std::mutex ring_mu;
 fs::Ring<fs::kRing> ring;
@@ -52,9 +54,21 @@ int64_t fps_clock() { return prof_now(); }
 int fps_gpu_wait_kind() { return tt.gpu_kind; }
 void fps_render_thread() { on_render_thread = true, rt_running.store(true); }
 bool fps_render_thread_on() { return rt_running.load(std::memory_order_relaxed); }
-FpsRtWait::FpsRtWait(int k) : kind(k), t0(on_render_thread && fps_breakdown_on() ? fps_clock() : 0) {}
+void fps_rt_wait_sum() { rt_wait_sum = on_render_thread; }
+int64_t fps_rt_waited() { return rt_waited; }
+int64_t fps_rt_waited(int kind) { return kind >= 0 && kind < fs::kRtParts ? rt_waited_kind[kind] : 0; }
+FpsRtWait::FpsRtWait(int k)
+    : kind(k), t0(0), lane(k > fs::kRtWork && k < fs::kRtParts && on_render_thread && fps_breakdown_on()) {   // (kind -1: never)
+    if (lane || rt_wait_sum) t0 = fps_clock();
+}
 FpsRtWait::~FpsRtWait() {
-    if (t0 && kind > fs::kRtWork && kind < fs::kRtParts) rt_wait[kind].fetch_add(fps_clock() - t0, std::memory_order_relaxed);
+    if (!t0) return;
+    const int64_t ns = fps_clock() - t0;
+    if (rt_wait_sum) {
+        rt_waited += ns;
+        if (kind >= 0 && kind < fs::kRtParts) rt_waited_kind[kind] += ns;
+    }
+    if (lane && kind > fs::kRtWork && kind < fs::kRtParts) rt_wait[kind].fetch_add(ns, std::memory_order_relaxed);
 }
 FpsFenceWait::FpsFenceWait(bool recorded) : saved(tt.gpu_kind) { tt.gpu_kind = recorded ? fs::kWaitGpu : fs::kWaitRender; }
 FpsFenceWait::~FpsFenceWait() { tt.gpu_kind = saved; }
@@ -78,12 +92,19 @@ FpsRender::~FpsRender() {
     tt.render += fps_clock() - t0 - (tt.waits - w0);
 }
 
+namespace {
+std::atomic<bool> hold_gap{false};   // (fps_hold_gap: set by the game's thread, taken at the next present)
+} // namespace
+void fps_hold_gap() { hold_gap.store(true, std::memory_order_release); }
+
 fs::Frame fps_last_frame() {
     std::lock_guard lk(ring_mu);   // (with the render thread, read there)
     return last_frame;
 }
 
 void fps_presented() {
+    static const bool perf_ticked = perf_report_init();   // (the launcher's tick, read at the first present)
+    const bool perf = perf_ticked && perf_measure.load(std::memory_order_relaxed);   // (off again if unticked in play)
     // (the frame trace measures as the Breakdown does, whatever the counter shows)
     const int level = fps_traced ? std::max<int>(fps_level_now.load(std::memory_order_relaxed), fs::kBreakdown)
                                  : fps_level_now.load(std::memory_order_relaxed);
@@ -93,23 +114,25 @@ void fps_presented() {
     static int last_level = 0;
     static int64_t last_other[2] = {}, last_rt[fs::kRtParts] = {};
     tt.presenter = true;
+    if (hold_gap.exchange(false, std::memory_order_acq_rel)) last_at = 0;   // (a hold in the background: no frame across it)
     {   // (the host times its sleeps only while the Breakdown shows: told when that changes)
         static int told = 0;
-        const int on = level >= fs::kBreakdown;
+        const int on = level >= fs::kBreakdown || perf;
         if (on != told && host->fps_timing) host->fps_timing(on), told = on;
     }
-    if (level < fs::kFrameTime) {
+    if (level < fs::kFrameTime && !perf) {
         last_at = 0, last_level = level;
         return;
     }
     const int64_t now = fps_clock();
-    const bool breakdown = level >= fs::kBreakdown;
+    const bool breakdown = level >= fs::kBreakdown || perf;
     int64_t slept[2] = {0, 0}, gpu = 0, pipes = 0, left = 0, slot = 0;
+    double wait_ms = 0;   // (the draws' waits for a translation, in all: the performance summary's too)
+    int64_t waits = 0;   // (how many draws waited; the perf summary's per-cause detail)
     if (breakdown) {
         if (host->slept_ns) host->slept_ns(slept);
         gpu = gpu_time_ns(), slot = slot_wait_ns();
-        int64_t d = 0, sk = 0, di = 0, waits = 0;
-        double wait_ms = 0;
+        int64_t d = 0, sk = 0, di = 0;
         draw_stats(&d, &sk, &di, &pipes);
         draw_stats3(&left, &waits, &wait_ms);
     }
@@ -118,7 +141,7 @@ void fps_presented() {
         f.at_ns = now;
         const double ms = (now - last_at) / 1e6;
         f.ms = (float)ms;   // (the Breakdown's first frame: its time, without parts)
-        if (breakdown && last_level >= fs::kBreakdown) {   // (the parts from the Breakdown's first whole frame on)
+        if (breakdown && (last_level >= fs::kBreakdown || perf)) {   // (the parts from the Breakdown's first whole frame on)
             const auto d = [](int64_t a, int64_t b) { return std::max<int64_t>(a - b, 0) / 1e6; };
             // (the recording slots' waits are inside the renderer's entries, timed by the replay itself: moved to the GPU's)
             const double slots = d(slot, last_slot);
@@ -132,15 +155,16 @@ void fps_presented() {
             f.gpu_ms = (float)d(gpu, last_gpu);
             if (rt_running.load(std::memory_order_relaxed)) {   // (the render thread's frame over the same span)
                 double waits = 0;
-                for (int k = fs::kRtWorkers; k < fs::kRtParts; k++)
+                for (int k = fs::kRtGpu; k < fs::kRtParts; k++)
                     waits += f.rt[k] = (float)std::min(ms, d(rt_wait[k].load(std::memory_order_relaxed), last_rt[k]));
                 const double scale = waits > ms && waits > 0 ? ms / waits : 1.0;
-                for (int k = fs::kRtWorkers; k < fs::kRtParts; k++) f.rt[k] = (float)(f.rt[k] * scale);
+                for (int k = fs::kRtGpu; k < fs::kRtParts; k++) f.rt[k] = (float)(f.rt[k] * scale);
                 f.rt[fs::kRtWork] = (float)std::max(0.0, ms - waits * scale);
             }
             f.pipelines = (uint16_t)std::clamp<int64_t>(pipes - last_pipes, 0, 65535);
             f.left_out = (uint16_t)std::clamp<int64_t>(left - last_left, 0, 65535);
         }
+        if (perf && f.ms > 0) perf_frame(f, wait_ms, waits);   // (two presents in the same clock tick: not a frame)
         {
             std::lock_guard lk(ring_mu);
             last_frame = f;
@@ -158,6 +182,19 @@ void fps_presented() {
 fs::Summary fps_summary(int64_t now, int64_t window, int64_t low_window) {
     std::lock_guard lk(ring_mu);
     return fs::summarize(ring, now, window, low_window);
+}
+
+int fps_samples(int64_t since, int64_t now, int cap, fs::Frame* out) {
+    if (cap <= 0) return 0;
+    std::lock_guard lk(ring_mu);
+    int n = 0;   // (the newest frames after since, within the graph's window: at most cap)
+    while (n < ring.size() && n < cap) {
+        const fs::Frame& f = ring.back(n);
+        if (f.at_ns <= since || now - f.at_ns > fs::kGraphWindow) break;
+        n++;
+    }
+    for (int i = 0; i < n; i++) out[i] = ring.back(n - 1 - i);   // (oldest first)
+    return n;
 }
 
 float fps_graph(int64_t now, int count, fs::Frame* frames, bool* marks, double* scroll) {

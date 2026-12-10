@@ -28,15 +28,14 @@ def state_header(rec, prof):
     # drain implementations; only the Vulkan-dependent routing/packers are out.
     includes = rec[rec.index("#include <algorithm>"):rec.index('#include "vk_loader.h"')]
     core = rec[rec.index("#define RX_REC_CALLS"):rec.index("// ---- The wrapper each vk_work.h macro calls:")]
-    scopes = prof[prof.index("// (hookshot) The per-draw phases (PROF_HOT)"):prof.index("} // namespace mkwvk", prof.index("struct ProfThread {"))]
+    scopes = prof[prof.index("// (longshot) The per-draw phases (PROF_HOT)"):prof.index("} // namespace mkwvk", prof.index("struct ProfThread {"))]
     # Test-only adapter lets the identical consumers exercise the old variable
     # and the new accessor, without rewriting either production implementation.
     arena = "rec::t_arena()" if "inline Arena& t_arena()" in rec else "rec::t_arena"
     return "#pragma once\n#include <cassert>\n" + includes + '''
-#include "hookshot_env.h"
+#include "longshot_env.h"
 #include "vk_new.h"
 namespace mkwvk {
-extern std::atomic<bool> par_active;
 void logf(const char*, ...);
 inline std::atomic<int64_t> clock_ticks{0}, prof_ns[2]{};
 inline int64_t prof_now() { return clock_ticks.fetch_add(10); }
@@ -82,7 +81,6 @@ B = r'''#include "state.h"
 
 DRIVER = r'''#include "state.h"
 namespace mkwvk {
-std::atomic<bool> par_active{false};
 void logf(const char*, ...) {}
 }
 std::atomic<int> calls{0};
@@ -125,19 +123,11 @@ def main():
     parser.add_argument("--cxx", default="clang++", help="native Clang with LLD and ThinLTO support")
     parser.add_argument("--source-ref", help="read production sources from this git revision instead of the working tree")
     args = parser.parse_args()
-    # (hookshot) the run_all's {cxx} is GCC where no Clang is installed: ThinLTO is Clang's, so nothing to check there
-    try:
-        probe = subprocess.run([args.cxx, "--version"], capture_output=True, text=True)
-    except OSError:
-        probe = None
-    if probe is None or probe.returncode != 0 or "clang" not in probe.stdout.lower():
-        print("SKIP: %s is not Clang (ThinLTO, -flto=thin, is Clang's)" % args.cxx)
-        return
     header = state_header(source("gpu/vk/vk_recorder.h", args.source_ref), source("gpu/vk/vk_internal.h", args.source_ref))
-    with tempfile.TemporaryDirectory(prefix="hookshot-thinlto-tls-") as directory:
+    with tempfile.TemporaryDirectory(prefix="longshot-thinlto-tls-") as directory:
         path = Path(directory)
         (path / "state.h").write_text(header, encoding="utf-8")
-        (path / "hookshot_env.h").write_text(source("gpu/vk/compat/hookshot_env.h", args.source_ref), encoding="utf-8")
+        (path / "longshot_env.h").write_text(source("gpu/vk/compat/longshot_env.h", args.source_ref), encoding="utf-8")
         (path / "vk_new.h").write_text(source("gpu/vk/vk_new.h", args.source_ref), encoding="utf-8")
         for name, text in (("a.cpp", A), ("b.cpp", B), ("main.cpp", DRIVER)):
             (path / name).write_text(text, encoding="utf-8")

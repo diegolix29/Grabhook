@@ -1,6 +1,7 @@
 // auto_settings (gpu/vk/auto_settings.h): the Quality preset "Auto (this PC)"'s rules. tests/test_auto_settings.py
 #include "../gpu/vk/auto_settings.h"
 #include "../gpu/vk/upscaler_rows.h"
+#include "../gpu/vk/compat/longshot_env.h"   // (the switches' one rule, for the kill switch's read below)
 namespace ur = mkwvk::upscaler_rows;
 
 #include <cstdio>
@@ -19,9 +20,11 @@ int main() {
     using namespace auto_settings;
     // (the copies of the menu's indices agree with upscaler_rows.h)
     expect((int)GAME == (int)ur::GAME && (int)DLSS == (int)ur::DLSS && (int)FSR4 == (int)ur::FSR4, "upscaler indices as upscaler_rows.h's");
-    expect(ur::percent(RES_QUALITY) == 67 && ur::percent(RES_BALANCED) == 58 && ur::percent(RES_PERFORMANCE) == 50 &&
-               ur::percent(RES_ULTRA_PERFORMANCE) == 33,
-           "render resolution indices: Quality 67, Balanced 58, Performance 50, Ultra Performance 33");
+    // (RES_FULL, the row a Deck is given, is the menu's 100%: pinned through the same table the Insert menu's row shows, so
+    // the Deck arms' "1" cannot drift into meaning something else if the table is ever re-ordered)
+    expect(ur::percent(RES_FULL) == 100 && ur::percent(RES_QUALITY) == 67 && ur::percent(RES_BALANCED) == 58 &&
+               ur::percent(RES_PERFORMANCE) == 50 && ur::percent(RES_ULTRA_PERFORMANCE) == 33,
+           "render resolution indices: 100, Quality 67, Balanced 58, Performance 50, Ultra Performance 33");
 
     Hardware h;
     h.vendor = NVIDIA, h.rtx = true, h.dlss_built = true, h.vram_mb = 12282, h.ram_mb = 32000, h.screen_w = 2560, h.screen_h = 1440;
@@ -67,7 +70,80 @@ int main() {
     Hardware deck;
     deck.vendor = AMD, deck.handheld = true, deck.vram_mb = 1024, deck.screen_w = 1280, deck.screen_h = 800;
     c = choose(deck);
-    expect(c.tier == 1 && std::strstr(c.why, "handheld"), "a Steam Deck: Minimum");
+    expect(c.tier == 1 && c.deck == gpu_clock::kNotDeck && std::strstr(c.why, "handheld"),
+           "a handheld PC, Steam's flag and no Deck answer: Minimum");
+
+    // (the Steam Deck by the name it reports, as a Deck's own APU and not merely Steam's flag: the picture at the panel's
+    // own size, with the game's own network. A Deck's facts as its log gives them: 6144 MB, 14798 MB of RAM, 8 threads, mesh
+    // shaders the card has but RADV runs as compute, screen 1280x800 at 60 Hz). The rows are pinned as numbers, not as the
+    // constants choose() assigns: 1 is the menu's 100%, 4 its 50%, 3 its 67%, 6 its 33%
+    Hardware lcd;
+    lcd.vendor = AMD, lcd.integrated = true, lcd.handheld = true, lcd.deck = gpu_clock::kDeckLcd, lcd.vram_mb = 6144, lcd.ram_mb = 14798,
+    lcd.threads = 8, lcd.mesh_as_compute = true, lcd.screen_w = 1280, lcd.screen_h = 800, lcd.refresh_hz = 60;
+    c = choose(lcd);
+    expect(c.tier == 1 && c.upscaler == GAME && c.resolution == 1 && c.deck == gpu_clock::kDeckLcd && std::strstr(c.why, "Steam Deck LCD"),
+           "Steam Deck LCD (Custom GPU 0405) at its panel: the game's own at 100%, not Minimum's 50%, and held there");
+    Hardware oled = lcd;
+    oled.deck = gpu_clock::kDeckOled;
+    c = choose(oled);
+    expect(c.resolution == 1 && c.deck == gpu_clock::kDeckOled && std::strstr(c.why, "Steam Deck OLED"), "Steam Deck OLED (Custom GPU 0932): the same picture");
+    // (a handheld that is not a Deck keeps Minimum's own: the rule was measured on the Deck, not on every handheld PC)
+    Hardware claw = lcd;
+    claw.deck = gpu_clock::kNotDeck;
+    c = choose(claw);
+    expect(c.resolution == 0 && c.deck == gpu_clock::kNotDeck && !std::strstr(c.why, "Steam Deck"), "another handheld, no Deck name: Minimum's own Render resolution");
+    // (which Deck the reported name is stays out of the fingerprint, and so does being a Deck at all: a Deck that already has
+    // settings for its hardware is not made to choose again by this change. Checked against the same reported ids, so the
+    // arms say what the hash does not hold rather than what real drivers happen to report)
+    expect(fingerprint(lcd, 0x1002, 0x163f) == fingerprint(oled, 0x1002, 0x163f), "the same reported ids, LCD or OLED: the same fingerprint");
+    expect(fingerprint(lcd, 0x1002, 0x163f) == fingerprint(claw, 0x1002, 0x163f), "a Deck or the same ids under another name: the same fingerprint");
+    // (what the hash does hold: the reported ids, so a driver that names the same APU by other ids - an OLED reported as
+    // 1002:1435 rather than 1002:163f, for one - moves it, and the game chooses again once for that player. Pinned so the
+    // arms above are read as what the hash leaves out, not as a claim that every Deck hashes alike)
+    expect(fingerprint(lcd, 0x1002, 0x163f) != fingerprint(lcd, 0x1002, 0x1435), "another reported device id: another fingerprint, and Auto chooses again");
+    // (and the hash's own value, pinned: seed, parts and order exactly as main has them. This is the number a real LCD
+    // Deck's saved settings carry - its settings.toml's auto_for=318ca2c8f040736f, read on the Deck on 2026-12-08, and the
+    // facts above are that Deck's own: 1002:163f, 6144 MB, 1280x800. So a changed seed, a part added to the hash, or the
+    // parts in another order fails here instead of quietly making every Deck already on Auto choose again on its next
+    // start, clearing its tuning history with it)
+    expect(fingerprint(lcd, 0x1002, 0x163f) == 0x318ca2c8f040736full,
+           "the fingerprint a Deck's saved auto_for carries: main's hash over these facts, so an upgrade does not make it choose again");
+    // (and the screen's size, which is main's rule, unchanged: a Deck docked before it launches chooses again for that
+    // display. Harmless here because the row is 100% whatever the screen is, which the docked arms below hold)
+    Hardware docked = lcd;
+    docked.screen_w = 2560, docked.screen_h = 1440;
+    expect(fingerprint(lcd, 0x1002, 0x163f) != fingerprint(docked, 0x1002, 0x163f), "a Deck docked to another display: another fingerprint, as on any PC");
+    // (docked: the row is still the menu's 100% of the Output resolution that display gets, as on any other PC. The Deck's
+    // own picture is the panel because its Output resolution is its screen (output.rs default_size), not because this row
+    // shrinks with a monitor; these arms keep that honest if anyone tries to size the row to the display)
+    c = choose(docked);
+    expect(c.resolution == 1 && std::strstr(c.why, "Steam Deck LCD"), "a Deck docked at 1440p: still the menu's 100%");
+    docked.screen_w = 1920, docked.screen_h = 1080;
+    expect(choose(docked).resolution == 1, "a Deck on a 1080p monitor: still the menu's 100%");
+    docked.screen_w = 3840, docked.screen_h = 2160;
+    // (the longest why of any arm: the Deck's rule is the last one added, so its words still being there says the buffer
+    // was not cut - a strlen test cannot tell a cut string from a short one)
+    c = choose(docked);
+    expect(c.resolution == 1 && std::strstr(c.why, "Steam Deck LCD: 100% of its Output resolution"),
+           "a Deck on a 4K TV: still the menu's 100%, and its why is whole");
+    docked.screen_w = 1280, docked.screen_h = 800;
+    expect(choose(docked).resolution == 1, "a Deck at its own panel: 100%, which there is 1280x800");
+    docked.screen_w = 0, docked.screen_h = 0;
+    expect(choose(docked).resolution == 1, "a Deck whose screen was not read: its own panel's 100%");
+
+    // (what a measured verdict is allowed to do: every PC's verdict that finished gathering is a fact the game's ladder can
+    // step on, and a Deck's is not - its picture is the panel's own, and the ladder's only way from there is back to the
+    // blur (auto_settings.h publish_load, vk_auto.cpp auto_tune_measure). The Deck still gets its measurement and its log
+    // line; only the publish is withheld)
+    expect(publish_load(gpu_clock::kNotDeck, LOAD_OVER) && publish_load(gpu_clock::kNotDeck, LOAD_CPU) &&
+           publish_load(gpu_clock::kNotDeck, LOAD_ROOM) && publish_load(gpu_clock::kNotDeck, LOAD_HELD),
+           "another PC's finished verdict: a fact for the game's tuning");
+    expect(!publish_load(gpu_clock::kNotDeck, LOAD_NONE), "windows still gathering: no verdict anywhere");
+    expect(!publish_load(gpu_clock::kDeckLcd, LOAD_OVER) && !publish_load(gpu_clock::kDeckLcd, LOAD_CPU) &&
+           !publish_load(gpu_clock::kDeckLcd, LOAD_ROOM) && !publish_load(gpu_clock::kDeckLcd, LOAD_HELD) &&
+           !publish_load(gpu_clock::kDeckOled, LOAD_OVER) && !publish_load(gpu_clock::kDeckOled, LOAD_CPU) &&
+           !publish_load(gpu_clock::kDeckOled, LOAD_ROOM) && !publish_load(gpu_clock::kDeckOled, LOAD_HELD),
+           "a Deck's verdict, every one of them, LCD or OLED: measured and logged, never stepped on");
 
     Hardware gtx;
     gtx.vendor = NVIDIA, gtx.mesh_native = false, gtx.vram_mb = 8192;
@@ -122,102 +198,76 @@ int main() {
     moved.vram_mb += 3;   // (the heap's size wobbles by a few MB between drivers)
     expect(fingerprint(h, 0x10de, 0x2782) == fingerprint(moved, 0x10de, 0x2782), "a few MB more memory: the same fingerprint");
 
-    // (the upscaler that runs: DLSS or FSR 4 chosen from the build, but not running on this PC)
     expect(kTierResolution[1] == 4 && kTierResolution[2] == 2 && kTierResolution[3] == 1 && ur::percent(kTierResolution[2]) == 75,
            "the tiers' own Render resolution: 50%, 75%, then 100%");
+
+    // (measured in play: facts for the game's tuning, longshot-game engine_rules auto_tune, whose tests hold the steps, the
+    // ceiling and the no-seesaw rule)
+    // (two of the game's own steps down from 100%: 67%, 0.449 of the pixels)
+    static constexpr float kTwoDown = 0.67f * 0.67f;
+    const auto windows = [&](Tuning& t, float gpu, float draws, float fps, float cap = 60, float share = 0.67f * 0.67f) {
+        Load l = LOAD_NONE;
+        for (int i = 0; i < kWindows; i++) l = measure(t, gpu, draws, fps, cap, share);
+        return l;
+    };
     {
-        Hardware rtx = h;
-        rtx.dlss_built = true;
-        const Choice q = choose(rtx);   // (High, DLSS Quality 67%)
-        const int chosen = ur::snap_render(q.upscaler, q.resolution);
-        expect(resolution_for(q, GAME, chosen, chosen) == kTierResolution[q.tier],
-               "DLSS chosen, the game's own runs: back to the tier's own (100%)");
-        expect(resolution_for(q, DLSS, chosen, chosen) == 0, "DLSS chosen and running: as it is");
-        expect(resolution_for(q, DLSS, kTierResolution[q.tier], chosen) == q.resolution,
-               "DLSS running again at the tier's own: back to the choice");
-        const int tuned = ur::step(GAME, kTierResolution[q.tier], 1);
-        expect(resolution_for(q, GAME, tuned, chosen) == 0, "a step the tuning made: left alone");
-        Hardware six_fsr;
-        six_fsr.vendor = AMD, six_fsr.rdna4 = true, six_fsr.fsr4_built = true, six_fsr.vram_mb = 6144;
-        const Choice l = choose(six_fsr);   // (Low, FSR 4 Performance 50%)
-        expect(l.tier == 2 && resolution_for(l, GAME, ur::snap_render(l.upscaler, l.resolution),
-                                             ur::snap_render(l.upscaler, l.resolution)) == kTierResolution[2],
-               "FSR 4 chosen at Low, the game's own runs: Low's own 75%");
-        expect(resolution_for(choose(r6600), GAME, 1, 1) == 0, "the game's own chosen: as it is");
+        Tuning t;
+        for (int i = 0; i < kWindows - 1; i++) expect(measure(t, 17.5f, 900, 52, 60, kTwoDown) == LOAD_NONE, "gathering");
+        expect(measure(t, 17.5f, 900, 52, 60, kTwoDown) == LOAD_OVER, "frames missed, the GPU over 90% of 16.7 ms: over");
+        expect(t.gpu_mid == 17.5f && t.fps_mid == 52 && t.n == 0, "the middle values said on, for the log; gathered again");
+    }
+    {
+        Tuning t;
+        expect(windows(t, 15.8f, 900, 60) == LOAD_HELD, "the cap held with the GPU at 95%: held (no step down without missed frames)");
+        expect(windows(t, 5.0f, 900, 60) == LOAD_ROOM, "the cap held, the GPU at 30%: room");
+        expect(windows(t, 7.0f, 900, 45) == LOAD_CPU, "45 fps with the GPU at 7 ms: the CPU holds it");
+        expect(windows(t, 5.0f, 900, 50) == LOAD_CPU, "frames missed with the GPU idle: the CPU, never room");
+        expect(windows(t, 17.0f, 900, 40) == LOAD_OVER,
+               "40 fps, the GPU at 17 ms of 16.7: over, the GPU's limit though under 75% of the 25 ms frame shown");
+        expect(windows(t, 14.0f, 900, 50) == LOAD_CPU, "50 fps, the GPU at 14 ms (under 0.9 of 16.7 and 0.75 of 20): the CPU");
+        // (a smaller picture only where it would reach the cap: the RTX 3060 laptop on a 165 Hz screen with no cap, 75 fps
+        // with the GPU at 9.4 ms at 75%, two steps down 50% (0.444): 3.9 + 4.2 ms, over 6.4: it had gone to 50% for 88 fps)
+        expect(windows(t, 9.4f, 900, 75, 165, (50.0f / 75) * (50.0f / 75)) == LOAD_CPU,
+               "165 Hz uncapped, the GPU at 9.4 ms of a 13.3 ms frame: no smaller picture reaches 165, not over");
+        expect(windows(t, 8.0f, 900, 54, 165, (50.0f / 75) * (50.0f / 75)) == LOAD_CPU, "54 fps of 165, the GPU at 8 ms: not over");
+        // (... and where it would: 60 capped, 52 fps with the GPU at 17.5 ms: 1.7 + 7.9 ms)
+        expect(windows(t, 17.5f, 900, 52) == LOAD_OVER, "the GPU the limit at 60: over");
+        // (at the smallest step already (share 1): no step reaches the cap. The GPU is the limit all the same (17.5 ms of a
+        // 19.2 ms frame): held, not the CPU (the review of #3370: the game's log said "the CPU holds the frame rate")
+        expect(windows(t, 17.5f, 900, 52, 60, 1.0f) == LOAD_HELD, "the smallest picture already: not over, and not the CPU");
+        // (the cap reached only at two steps down, not one: still over, the tuning makes both)
+        expect(windows(t, 32.0f, 900, 30, 60, 0.75f * 0.75f) == LOAD_HELD && windows(t, 32.0f, 900, 30, 60, kTwoDown) == LOAD_OVER,
+               "a cap two steps away is over; 30 fps with the GPU at 32 ms: 1.3 + 18.0 ms at 75% of the side, 1.3 + 14.4 at 67%");
+        // (144 Hz uncapped, 50 fps with the GPU at 19.5 ms of a 20 ms frame: 0.5 + 8.7 ms is over 7.3, so no step reaches 144;
+        // the GPU is busy for the whole frame: held, never the CPU)
+        expect(windows(t, 19.5f, 900, 50, 144, kTwoDown) == LOAD_HELD, "the GPU the limit, no step reaching the cap: the CPU");
+    }
+    {
+        Tuning t;
+        for (int i = 0; i < kWindows; i++) expect(measure(t, 20, 100, 30, 60, kTwoDown) == LOAD_NONE, "a menu: under 150 draws");
+        expect(t.n == 0, "menus and loading screens do not count");
     }
 
-    // (the tuning in play)
-    expect(best_step(DLSS) == RES_QUALITY && best_step(FSR4) == RES_QUALITY && best_step(3) == RES_QUALITY &&
-           best_step(GAME) == 1 && best_step(6) == 1, "the ceiling: Quality with an upscaler, 100% with the game's own or Off");
     {
-        Tuning t;
-        for (int i = 0; i < kWindows - 1; i++) expect(tune(t, 17.5f, 900, 52, 60, true, true) == WAIT, "gathering");
-        expect(tune(t, 17.5f, 900, 52, 60, true, true) == LIGHTER, "frames missed, the GPU over 90% of 16.7 ms: one step lighter");
-        expect(t.gpu_mid == 17.5f && t.fps_mid == 52, "the middle values the verdict was made on, for the log");
-        for (int i = 0; i < kWindows - 1; i++) tune(t, 6.0f, 900, 60, 60, true, true);
-        expect(tune(t, 6.0f, 900, 60, 60, true, true) == KEEP && t.done, "after a step down, never back up: done");
-    }
-    {
-        Tuning t;
-        for (int i = 0; i < kWindows - 1; i++) tune(t, 15.8f, 900, 60, 60, true, true);
-        expect(tune(t, 15.8f, 900, 60, 60, true, true) == KEEP && t.done,
-               "the cap held with the GPU at 95%: the picture kept (no step down without missed frames)");
-    }
-    {
-        Tuning t;
-        for (int i = 0; i < kWindows; i++) tune(t, 20, 100, 30, 60, true, true);   // (a menu: under 150 draws)
-        expect(t.n == 0 && !t.done, "menus and loading screens do not count");
-        for (int i = 0; i < kWindows - 1; i++) tune(t, 7.0f, 900, 45, 60, true, true);
-        expect(tune(t, 7.0f, 900, 45, 60, true, true) == CPU_BOUND && t.done, "45 fps with the GPU at 7 ms: the CPU holds it");
-    }
-    {
-        Tuning t;
-        for (int i = 0; i < kWindows - 1; i++) tune(t, 5.0f, 900, 60, 60, true, true);
-        expect(tune(t, 5.0f, 900, 60, 60, true, true) == HEAVIER, "the cap held, the GPU at 30%: one step heavier");
-        for (int i = 0; i < kWindows - 1; i++) tune(t, 5.0f, 900, 60, 60, true, false);
-        expect(tune(t, 5.0f, 900, 60, 60, true, false) == KEEP, "at the best step: no further");
-    }
-    {
-        Tuning t;
-        for (int i = 0; i < kWindows - 1; i++) tune(t, 5.0f, 900, 50, 60, true, true);
-        expect(tune(t, 5.0f, 900, 50, 60, true, true) == CPU_BOUND, "frames missed with the GPU idle: never a step up");
-    }
-    {
-        Tuning t;
-        int lighter = 0;
-        for (int r = 0; r < 5; r++)
-            for (int i = 0; i < kWindows; i++) lighter += tune(t, 25.0f, 900, 40, 60, true, true) == LIGHTER;
-        expect(lighter == kMaxSteps && t.done, "at most two steps");
-    }
-    {
-        Tuning t;
-        for (int i = 0; i < kWindows - 1; i++) tune(t, 18.0f, 900, 55, 60, false, true);
-        expect(tune(t, 18.0f, 900, 55, 60, false, true) == KEEP, "no lighter step left: keep");
-    }
-    {
-        // (40 fps under a 60 cap with the GPU at 17 ms, over the 16.7 ms budget: the GPU's limit, not the CPU's, though it is
-        // under 75% of the 25 ms frame shown)
-        Tuning t;
-        for (int i = 0; i < kWindows - 1; i++) tune(t, 17.0f, 900, 40, 60, true, true);
-        expect(tune(t, 17.0f, 900, 40, 60, true, true) == LIGHTER, "40 fps, the GPU at 17 ms of 16.7: one step lighter");
-    }
-    {
-        Tuning t;
-        for (int i = 0; i < kWindows - 1; i++) tune(t, 14.0f, 900, 50, 60, true, true);
-        expect(tune(t, 14.0f, 900, 50, 60, true, true) == CPU_BOUND && t.steps == 0,
-               "50 fps, the GPU at 14 ms (under 0.9 of 16.7 and 0.75 of 20): the CPU holds it, nothing changed");
-    }
-    {
-        // (the steps kept across restarts, as menu_init restores them from auto_steps=: after a step down, a new run with the cap
-        // held and the GPU idle does not step back up)
-        Tuning t;
-        t.steps = 1, t.went_down = true;
-        for (int i = 0; i < kWindows - 1; i++) tune(t, 5.0f, 900, 60, 60, true, true);
-        expect(tune(t, 5.0f, 900, 60, 60, true, true) == KEEP, "restored after a step down: never back up");
-        Tuning u;
-        u.steps = kMaxSteps;
-        for (int i = 0; i < kWindows - 1; i++) tune(u, 25.0f, 900, 40, 60, true, true);
-        expect(tune(u, 25.0f, 900, 40, 60, true, true) == KEEP, "restored at two steps: no third");
+        // (RX_VK_AUTO_TUNE is a bool in gpu/vk/switches.def, so it is read through the switch rule in
+        // gpu/vk/compat/longshot_env.h: unset takes the default, and "", "0", "false", "off" and "no", in any case and
+        // with spaces around them, all say off. Read here under another name, so the values can be set freely: on a Deck
+        // this value is what keeps the Render resolution where Auto put it, and on any other PC it is what lets the
+        // ladder step at all. A number-only read takes "0" and ignores the words, which is the difference between the
+        // switch doing what its own table says and not doing it)
+        const struct { const char* value; bool on; } reads[] = {
+            { nullptr, true }, { "1", true }, { "on", true }, { "true", true }, { " YES ", true },
+            { "0", false }, { "off", false }, { "OFF", false }, { "false", false }, { "no", false }, { "", false },
+        };
+        for (const auto& r : reads) {
+            if (r.value) setenv("RX_AUTO_TUNE_READ_TEST", r.value, 1); else unsetenv("RX_AUTO_TUNE_READ_TEST");
+            const bool got = env_on_or("RX_AUTO_TUNE_READ_TEST", 1);
+            char what[120];
+            std::snprintf(what, sizeof what, "a bool switch set to %s: expected %s, read %s",
+                          r.value ? r.value : "(unset)", r.on ? "on" : "off", got ? "on" : "off");
+            expect(got == r.on, what);
+        }
+        unsetenv("RX_AUTO_TUNE_READ_TEST");
     }
 
     if (failures) return EXIT_FAILURE;

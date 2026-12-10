@@ -1,6 +1,6 @@
-"""The renderer's C++ allocations at Windows' commit limit. In hookshot_vk.dll a refused operator new threw
+"""The renderer's C++ allocations at Windows' commit limit (issue 1280). In longshot_vk.dll a refused operator new threw
 std::bad_alloc that nothing caught, and the game ended with exception 0x20474343 ("An unexpected error"): no wait for memory
-and no out-of-memory notice, where the host's own allocations wait. Now mkwvk_init installs a new_handler,
+and no out-of-memory notice, where the host's own allocations wait since issue 333. Now mkwvk_init installs a new_handler,
 new_refused (gpu/vk/vk_main.cpp), that waits up to 5 s for memory and then stops the game through the host's out-of-memory
 line and notice (MkwVkHost out_of_memory, version 28).
 
@@ -14,7 +14,7 @@ operator new, which calls the handler each time malloc refuses and tries again w
   wait of its own;
 - nothrow: in a NewNothrow scope (gpu/vk/vk_new.h) a nothrow new, aligned or not, and new (std::nothrow)[] get their null at
   once, with no wait and no stop; nothrow-unscoped: without the scope they wait and stop too, which is why the scope is there;
-- old-host, no-host: a version-27 host (no out_of_memory) or none: std::bad_alloc after the wait, as before;
+- old-host, no-host: a host with no out_of_memory, or none: std::bad_alloc after the wait, as before;
 - small: an allocation that is given never runs the handler.
 
 And by text: mkwvk_init installs the handler once it has the host; every std::nothrow new in the renderer is in a NewNothrow
@@ -40,7 +40,7 @@ RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 ROOT = Path(__file__).resolve().parents[1]
 VK = ROOT / "gpu/vk"
 CASES = ("limit", "aligned", "array", "continues", "apart", "nothrow", "nothrow-unscoped", "old-host", "no-host", "small")
-HEAD = "// (hookshot) The renderer's C++ allocations at Windows' commit limit"
+HEAD = "// (longshot, issue 1280) The renderer's C++ allocations at Windows' commit limit"
 
 
 def read(path):
@@ -51,8 +51,8 @@ def check_sites(main):
     init = block(main, "static const MkwVkRenderer* init_body(const MkwVkHost* h) {")   # (mkwvk_init's work, behind its catch)
     if "std::set_new_handler(new_refused)" not in init:
         raise SystemExit("FAIL: mkwvk_init installs no new_handler: a C++ allocation refused at the commit limit throws "
-                         "std::bad_alloc that nothing catches, and the game ends with exception 0x20474343")
-    if init.index("host = h;") > init.index("std::set_new_handler(new_refused)"):
+                         "std::bad_alloc that nothing catches, and the game ends with exception 0x20474343 (issue 1280)")
+    if init.index("host = &host_storage;") > init.index("std::set_new_handler(new_refused)"):
         raise SystemExit("FAIL: mkwvk_init installs the new_handler before it has the host to stop the game through")
     for path in sorted(VK.glob("*.cpp")) + sorted(VK.glob("*.h")):
         if path.name == "vk_new.h":
@@ -67,7 +67,9 @@ def check_sites(main):
     if "hos_alloc_gave_up(0, what)" not in block(backend, "static void host_out_of_memory(const char *what)"):
         raise SystemExit("FAIL: the host's out_of_memory is not hos_alloc_gave_up's line, notice and stop")
     replay = read("gpu/vk/vk_replay.cpp")
-    if not re.search(r"presents\+\+;\n\s*presents_now = presents;\n\s*new_refuse_test\(presents\);", replay):
+    # (the recorder's frame note may come between: it allocates nothing the check would be about)
+    if not re.search(r"presents\+\+;\n\s*presents_now = presents;\n(?:\s*rec::note_frame\(\);[^\n]*\n)?\s*new_refuse_test\(presents\);",
+                     replay):
         raise SystemExit("FAIL: HOS_TEST_ALLOC_REFUSE's allocation (new_refuse_test) is not run at the replay's present")
 
 

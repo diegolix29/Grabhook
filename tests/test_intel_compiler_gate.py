@@ -1,11 +1,11 @@
 """Windows Intel's compiler is entered by one thread, and a fault creating a shader module leaves that program out.
 
 Intel UHD on Windows (igvk64) read address 0x170 during the first scene and the process ended. The stack was two frames
-in hookshot_vk.dll and then the thread start, and the log had no "driver faulted compiling" line, so the call was not
+in longshot_vk.dll and then the thread start, and the log had no "driver faulted compiling" line, so the call was not
 inside guarded_graphics or guarded_compute. vkCreateShaderModule (translation, the movie and upscale helpers, a masked
 clear) and gpl_link's vkCreateGraphicsPipelines were not guarded, and graphics pipelines were still built side by side.
 NVIDIA, AMD, and Intel on other systems are not held. The Debug tab's Intel shader compiles row (Intel graphics on
-Windows only), or RX_VK_NO_INTEL_SERIAL over it, leaves them side by side. The renderer's own compute pipelines (ASTC, BC
+Windows only), leaves them side by side. The renderer's own compute pipelines (ASTC, BC
 and unswizzle, write-back diff, reactive mask, FSR 3.1 and its inputs and interpolation, frame generation, the
 cooperative-matrix check) are guarded and held too: one of them built beside a worker's is the same two threads in it.
 
@@ -14,6 +14,10 @@ python -I -B tests/test_intel_compiler_gate.py
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+import sys  # noqa: E402
+sys.path.insert(0, str(ROOT / "tests"))
+from menu_model_fixture import menu_sources  # noqa: E402
+from area_settings import setting  # noqa: E402
 
 
 def block(text, marker, start_at=0):
@@ -51,20 +55,26 @@ def main():
     need("if (!intel_gate_on()) return;" in gate, "the lock is taken where it is off")
     # (an ask that compiles nothing never waits behind a worker's compile: it is answered cold, HumanBean's review of #252)
     need("std::try_to_lock" in gate and "busy = !hold.owns_lock();" in gate, "an ask waits for the lock")
-    menu = (ROOT / "gpu/vk/vk_menu.cpp").read_text(encoding="utf-8")
+    # (vk_menu.cpp and its modules, their rows as table lines: menu_text, #1633)
+    menu = menu_sources(ROOT)
     side = block(menu, "bool intel_compiles_side_by_side() {")
-    need("return intel_side_by_side_chosen(opts.intel_compiles, dev.props.deviceID, dev.props.driverVersion);" in side,
+    need("return intel_side_by_side_chosen(settings_start().intel_shader_compiles, dev.props.deviceID, dev.props.driverVersion);" in side,
          "the lock does not read the Intel shader compiles row (its Auto with the GPU and the driver: intel_compiles.h)")
-    need('if (const char* e = getenv("RX_VK_NO_INTEL_SERIAL")) env_override(&opts.intel_compiles, env_value_off(e) ? 2 : 1);'
-         in block(menu, "void menu_init() {"), "RX_VK_NO_INTEL_SERIAL does not turn the lock off")
-    need('{TAB_DEBUG, "Intel shader compiles", &opts.intel_compiles, 0, 2, 1, tx_intel_compiles,' in menu,
-         "no Intel shader compiles row")
+    # (#2434: RX_VK_NO_INTEL_SERIAL is gone; LONGSHOT_SET=system/developer:intel_shader_compiles=side-by-side or
+    # one-at-a-time sets the row for a run, the game's run layer)
+    switches = (ROOT / "gpu/vk/switches.def").read_text(encoding="utf-8")
+    need("GONE(RX_VK_NO_INTEL_SERIAL," in switches and "intel_shader_compiles=side-by-side" in switches,
+         "RX_VK_NO_INTEL_SERIAL's GONE row does not name the LONGSHOT_SET that replaces it")
+    # (the row: system/graphics' declaration on the Debug tab, shown on Intel graphics on Windows (needs "intel": the
+    # capabilities' LS_CAP_INTEL from intel_compiler_row), held by the game while the run sets it)
+    decl = setting("intel_shader_compiles")
+    need(decl is not None and decl.get("options") == ["Auto", "Side by side", "One at a time"] and decl.get("needs") == "intel"
+         and decl["place"]["tab"] == "debug", "no Intel shader compiles row")
     shown = block(menu, "bool intel_compiler_row() {")
-    need("#ifdef _WIN32" in shown and "dev.props.vendorID == 0x8086" in shown, "the row shows where the lock never holds")
-    need("(v != &opts.intel_compiles || intel_compiler_row())" in block(menu, "bool row_shown(int i) {"),
-         "the row is not limited to Intel graphics on Windows")
-    need('(value == &opts.intel_compiles && getenv("RX_VK_NO_INTEL_SERIAL"))' in block(menu, "bool row_fixed(const int* value) {"),
-         "the row can be changed while RX_VK_NO_INTEL_SERIAL holds it")
+    need("#ifdef _WIN32" in shown and "dev.props.vendorID == 0x8086" in shown and
+         "if (intel_compiler_row()) bits |= LS_CAP_INTEL;" in menu, "the row shows where the lock never holds")
+    intel = (ROOT / "gpu/vk/settings/intel.cpp").read_text(encoding="utf-8")
+    need("RX_VK_NO_INTEL_SERIAL" not in intel, "gpu/vk/settings/intel.cpp still reads RX_VK_NO_INTEL_SERIAL")
     need("std::unique_lock<std::mutex>(mu)" in gate, "the compiler is not entered by one thread")
     draw = (ROOT / "gpu/vk/vk_draw.cpp").read_text(encoding="utf-8")
     win = block(draw, "__declspec(noinline) VkResult guarded_shader_module(")
@@ -74,7 +84,7 @@ def main():
     linux = block(draw, "VkResult guarded_shader_module(", linux_at)
     need("sigsetjmp(fault_jmp, 1)" in linux and "vkCreateShaderModule" in linux,
          "Linux does not guard vkCreateShaderModule")
-    # (a graphics build passes the gate on a preparation thread where intel_prepare_open; a compute one never)
+    # (a graphics build passes the gate on a preparation thread where intel_prepare_open, #1706; a compute one never)
     for fn, gate_line in (("VkResult cached_graphics(", "IntelDriverGate gate(compiles_nothing(ci->flags), true);"),
                           ("VkResult cached_compute(", "IntelDriverGate gate(compiles_nothing(ci->flags));")):
         body = block(draw, fn)
@@ -113,7 +123,7 @@ def main():
     need(link.index("IntelDriverGate") < link.index("guarded_graphics"), "gpl_link's pipeline is not guarded")
     need("vkCreateGraphicsPipelines" not in link, "gpl_link still calls the driver with no guard")
     # (a pipeline cache's data fetched while another thread builds: the same crash in igvk64. main's fetch lock covers it,
-    # PcacheFetch, #190 (tests/test_pcache_fetch_lock.py). The gate stays outside that lock: a builder
+    # PcacheFetch, MagicBeanDev/Longshot#190 (tests/test_pcache_fetch_lock.py). The gate stays outside that lock: a builder
     # takes the gate, then PcacheUse's shared side, so a fetch taking the gate inside PcacheFetch would wait for a builder
     # that waits for it)
     for fn in ("size_t play_file_write(", "void pcache_init()", "bool pcache_saved_now()", "void pipeline_cache_save(bool force)"):
@@ -135,7 +145,7 @@ def main():
     need(module.index("driver_faulted_program(program)") < module.index("IntelDriverGate"),
          "a program the driver faulted on is handed to it again")
     need("if (r == (VkResult)-77) driver_faulted_module(program);" in module,
-         "a fault making a module is not kept in hookshot_driver_faults.txt")
+         "a fault making a module is not kept in longshot_driver_faults.txt")
     temporal = (ROOT / "gpu/vk/vk_temporal.cpp").read_text(encoding="utf-8")
     pipe = block(temporal, "bool make_pipeline(")
     actor = block(temporal, "bool make_actor_pipeline()")

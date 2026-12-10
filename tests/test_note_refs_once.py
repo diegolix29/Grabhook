@@ -1,4 +1,4 @@
-"""A start walks the pipeline notes (hookshot_pipelines.bin) once for their references.
+"""A start walks the pipeline notes (longshot_pipelines.bin) once for their references.
 
 notes_lost_by_driver, precompile_warm and precompile_at_create each walked the whole file for the notes' references
 (pipe_notes_refs, gpu/vk/vk_draw.cpp): two walks on a normal start that loads at create calls, three when the driver had
@@ -51,6 +51,7 @@ DRIVER = r'''#define _CRT_SECURE_NO_WARNINGS 1
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #ifndef _WIN32
@@ -71,6 +72,7 @@ static int fails;
 
 // (a note shaped as the real one: its first words, then a state of several KB with the vertex formats inside it, so that the
 // front, the formats and the note's end are on different 4 KB pages)
+#include "note_pack.h"
 struct NvnState {
     uint8_t before[5000];
     uint32_t vattr[16];
@@ -84,8 +86,9 @@ struct PipeNote {
 };
 /* NOTEREF */;
 std::vector<NoteRef> pipe_notes_refs(bool* whole = nullptr);   // (vk_pipelines.h)
+static void notes_pack_file() {}   // (these files stay whole records, as where the packed one could not be written)
 static std::string dir;
-std::string pipe_notes_path() { return dir + "hookshot_pipelines.bin"; }
+std::string pipe_notes_path() { return dir + "longshot_pipelines.bin"; }
 // (stand-ins, put in place of the cut source's own calls: the opens of the notes, the walk's seeks, the file's size and time)
 static bool open_fails, size_fails, time_fails;
 static int64_t seek_fails_at = -1, read_fails_from = -1;
@@ -126,6 +129,10 @@ std::filesystem::file_time_type id_last_write_time(const std::string& path, std:
 }
 constexpr uint64_t kStamp = 0x5354414d50ull;
 uint64_t program_cache_stamp() { return kStamp; }
+bool pipelines_stamp_ok(uint64_t stamp) { return stamp == kStamp; }
+bool notes_stamp_ok(uint64_t stamp) { return stamp == kStamp; }
+static uint64_t restamped;   // (the head the walk took, handed to be stamped as the notes' own)
+void notes_restamp(const std::string&, uint64_t had) { restamped = had; }
 /* TARGETS_OK */
 bool formats_ok(uint32_t n, const uint32_t color[8], uint32_t has_depth, uint32_t depth) {
     for (uint32_t i = 0; i < n && i < 8; i++) if (color[i] == 0xBAD) return false;
@@ -135,7 +142,8 @@ void note_color_types(const PipeNote& n, uint8_t types[8]) { for (int i = 0; i <
 
 /* WALK */
 
-// (the walk before this change, as main 0de25c3e had it: the reference every answer is compared with)
+// (the walk before this change, as main 0de25c3e had it, but for a duplicate key, whose later note is the one kept now (a key
+// noted again after its old note was passed over): the reference every answer is compared with)
 std::vector<NoteRef> base_notes_refs() {
     std::vector<NoteRef> refs;
     FILE* f = fopen(pipe_notes_path().c_str(), "rb");
@@ -144,7 +152,7 @@ std::vector<NoteRef> base_notes_refs() {
     if (fread(head, 8, 2, f) == 2 && head[0] == program_cache_stamp() && head[1] == sizeof(PipeNote)) {
         constexpr size_t kFront = offsetof(PipeNote, s);
         constexpr size_t kVattr = offsetof(PipeNote, s) + offsetof(NvnState, vattr);
-        std::unordered_set<uint64_t> seen;
+        std::unordered_map<uint64_t, size_t> seen;
         uint8_t front[kFront];
         PipeNote probe{};
         for (int64_t at = 16;; at += (int64_t)sizeof(PipeNote)) {
@@ -158,7 +166,9 @@ std::vector<NoteRef> base_notes_refs() {
                 continue;
             r.key = probe.key, r.prog = probe.prog, r.variant = probe.variant, r.at = at;
             note_color_types(probe, r.color_types);
-            if (seen.insert(r.key).second) refs.push_back(r);
+            const auto [slot, fresh] = seen.try_emplace(r.key, refs.size());
+            if (fresh) refs.push_back(r);
+            else refs[slot->second] = r;
         }
     }
     fclose(f);
@@ -220,7 +230,7 @@ int main(int argc, char** argv) {
                 fails++;
             }
         };
-        // (whole notes; a duplicate key, the first kept; a note refused by its targets and one by its formats)
+        // (whole notes; a duplicate key, the later kept; a note refused by its targets and one by its formats)
         std::vector<PipeNote> notes = some(6);
         notes.push_back(make(3));
         notes.push_back(make(40, 9));
@@ -228,6 +238,12 @@ int main(int argc, char** argv) {
         notes.push_back(make(42));
         write(notes);
         agree("whole notes, a duplicate key, refused targets and formats", 7);
+        CHECK(pipe_notes_refs()[2].key == 3 && pipe_notes_refs()[2].at == 16 + 6 * rec);   // (its place, the later note's record)
+        CHECK(restamped == kStamp);   // (a walk alone, a preparation's, stamps the head it took as the notes' own)
+        restamped = 0;
+        write(notes, kStamp + 1);
+        CHECK(pipe_notes_refs().empty() && restamped == 0);   // (a head it refuses is left alone)
+        write(notes);
         // (a tail cut inside the next note's front, inside its middle, one byte short; and a whole note past a cut one: the
         // walk stops at the cut, as before)
         for (const long keep : {10L, front + 4, (long)(offsetof(PipeNote, s) + offsetof(NvnState, vattr)) + 8, rec / 2, rec - 1}) {
@@ -440,10 +456,10 @@ BROKEN = (("kept-unchecked", "once", KEPT_TEST, "if (!k.kept) {", "grown.size() 
 
 def fixture(draw, pipelines):
     walk = block(draw, "std::vector<NoteRef> pipe_notes_refs(bool* whole) {", where="gpu/vk/vk_draw.cpp")
-    start = between(draw, "struct StartNoteRefs {", "/// (hookshot, RX_VK_LOAD=create) The first start after a preparation",
+    start = between(draw, "struct StartNoteRefs {", "/// (longshot, RX_VK_LOAD=create) The first start after a preparation",
                     where="gpu/vk/vk_draw.cpp")
     for anchor, text, n in ((KEPT_TEST, start, 1), (KEEP, start, 1), (SIZE_OF_ID, start, 1), (WHOLE, walk, 1),
-                            (WALK_OPEN, walk, 1), (WALK_SEEK, walk, 3), (ID_OPEN, start, 1), (ID_CALLS[0], start, 1),
+                            (WALK_OPEN, walk, 1), (WALK_SEEK, walk, 4), (ID_OPEN, start, 1), (ID_CALLS[0], start, 1),
                             (ID_CALLS[1], start, 1)):
         if text.count(anchor) != n:
             raise SystemExit("FAIL: gpu/vk/vk_draw.cpp does not have %r %d times (the check and its broken variants cut it)"
@@ -462,7 +478,7 @@ def run(cxx, code, tmp, name, part="all"):
     cpp, exe = Path(tmp) / (name + ".cpp"), Path(tmp) / (name + ".exe")
     cpp.write_text(code, encoding="utf-8")
     r = subprocess.run([cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-variable",
-                        str(cpp), "-o", str(exe)], capture_output=True, text=True)
+                        "-I" + str(ROOT / "gpu/vk"), str(cpp), "-o", str(exe)], capture_output=True, text=True)
     if r.returncode:
         raise SystemExit("FAIL: the %s fixture does not build:\n%s%s" % (name, r.stdout, r.stderr))
     files = Path(tmp) / name
@@ -480,11 +496,7 @@ def source_checks(draw):
         body = block(draw, marker, where="gpu/vk/vk_draw.cpp")
         if body.count("start_note_refs(") != 1 or call not in body or "pipe_notes_refs(" in body:
             raise SystemExit("FAIL: %s does not take the notes' references once through %s" % (marker.split("(")[0], call))
-    # (start_note_refs' walk and the definition; and Hookshot's precompile_index_only, the one walk of a start that skips
-    # the startup compilation: it runs in the precompile's place, never beside it)
-    index_only = block(draw, "void precompile_index_only() {", where="gpu/vk/vk_draw.cpp") \
-        if "void precompile_index_only() {" in draw else ""
-    if draw.count("pipe_notes_refs(") - index_only.count("pipe_notes_refs(") != 2 or index_only.count("pipe_notes_refs(") > 1:
+    if draw.count("pipe_notes_refs(") != 2:   # (start_note_refs' walk and the definition)
         raise SystemExit("FAIL: pipe_notes_refs() is called somewhere other than start_note_refs: a second walk a start")
     # (a start that leaves the load-at-create pass without taking them, the warm pass's marker unwritten, lets them go before the
     # precompile and play: kept, they were held for the session)

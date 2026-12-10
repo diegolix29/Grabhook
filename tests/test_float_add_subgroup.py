@@ -15,13 +15,14 @@ import subprocess
 import sys
 import tempfile
 
-RUN_ALL_ARGS = ["--cxx", "{cxx}", "--headers", "{spirv_headers}"]
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # (python -I leaves this folder off the path)
+import check_libs  # noqa: E402
+
+RUN_ALL_ARGS = ["--cxx", "{cxx}", "--headers", "{spirv_headers}", "--lib", "{lib:sirit}"]
 
 ROOT = Path(__file__).resolve().parents[1]
 VK = ROOT / "gpu" / "vk"
 SPIRV = VK / "eden" / "shader_recompiler" / "backend" / "spirv"
-sys.path.insert(0, str(ROOT / "third_party" / "a64-kit" / "tools"))
-import toolchain
 
 
 def block(text, marker, start=0):
@@ -239,6 +240,7 @@ def check(name, ops, serialized):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--headers", type=Path, required=True)
+    parser.add_argument("--lib", help="libsirit.a (tests/check_libs.py; built here when not given)")
     parser.add_argument("--cxx", default="g++")
     parser.add_argument("--spirv-val", default=None)
     args = parser.parse_args()
@@ -267,10 +269,13 @@ def main():
         cpp.write_text(fixture, encoding="utf-8")
         flags = []
         if os.name == "nt" and "clang" in Path(args.cxx).name.lower():
-            flags = toolchain.native_target(host=True)
-            if toolchain.mingw(host=True):
-                flags += toolchain.native_link(host=True)
+            # (the targets the builder gives clang, builder/crates/build-compile/src/toolchain.rs: llvm-mingw's when
+            # LONGSHOT_MINGW names it, else the MSVC target)
+            if os.environ.get("LONGSHOT_MINGW"):
+                flags = ["--target=x86_64-w64-mingw32", "-fms-extensions", "-D_CRT_SECURE_NO_WARNINGS", "-fuse-ld=lld",
+                         "-static"]
             else:
+                flags = ["--target=x86_64-pc-windows-msvc", "-fms-extensions", "-D_CRT_SECURE_NO_WARNINGS"]
                 here = str(Path(args.cxx).resolve().parent)
                 link = shutil.which("lld-link", path=here) or shutil.which("lld-link")
                 if not link:
@@ -282,7 +287,7 @@ def main():
                     flags += ["-fuse-ld=lld", "-B" + str(Path(link).parent), "-Wl,/nodefaultlib:oldnames"]
         r = subprocess.run([args.cxx, *flags, "-std=c++20", "-O1", "-I" + str(sirit / "include"), "-I" + str(sirit / "src"),
                             "-I" + str(args.headers), "-I" + str(VK / "eden"), "-I" + str(VK / "compat"), str(cpp),
-                            *map(str, sorted((sirit / "src").rglob("*.cpp"))), "-o", str(exe)],
+                            *check_libs.inputs("sirit", args.cxx, args.headers, given=args.lib), "-o", str(exe)],
                            capture_output=True, text=True, timeout=600)
         if r.returncode:
             print(r.stdout + r.stderr)

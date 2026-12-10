@@ -1,4 +1,4 @@
-// (hookshot) The programs' life (vk_programs.cpp): what the game does with its programs (makes them, gives them their shaders,
+// (longshot) The programs' life (vk_programs.cpp): what the game does with its programs (makes them, gives them their shaders,
 // frees them), what each needed when it was first drawn or dispatched, and one set of counters for all of it (the census).
 // Not part of the translator stamp: a change here keeps every player's translated programs.
 #pragma once
@@ -25,6 +25,18 @@ bool programs_load_at_create();
 /// (vk_main.cpp, once the device is up) RX_VK_LOAD or the default decided. native_mesh: the GPU draws mesh programs itself, so
 /// a start keeps no mesh fallback programs ready
 void programs_load_decide(bool native_mesh);
+/// (start only) begin: as the loads before the title begin (vk_draw.cpp precompile_run); else as they end
+/// (pipeline_cache_play): what they took in private memory goes in longshot_load_start_cost.txt (load_default.h)
+void programs_start_measure(bool begin);
+/// (start the marker took, vk_draw.cpp precompile_run) Whether its loads have taken more private memory than the RAM's room
+/// (ram_budget.h): then the precompile takes no new pipeline and calls programs_start_brake, which writes what they took in
+/// longshot_load_start_cost.txt, so that the next starts load programs at create
+bool programs_start_over();
+void programs_start_brake();
+/// (the window closed or the game quit: mkwvk_close_asked) A start the marker took, closed in order before the title, is not one
+/// that died (out of memory): the cost found at its start goes back in longshot_load_start_cost.txt, in place of its 0. Any
+/// thread, once a process: from then on no start arms that file, and neither the title nor the brake writes it
+void programs_start_closed();
 /// (the replay thread, with each frame line) the safety net's second part: the listed pipelines this session's loads found in
 /// no cache (load_default.h caches_lacked). Draws left out for pipelines no list names are not this mode's and not counted
 void programs_frames_note();
@@ -43,7 +55,7 @@ void programs_slow_upload(double ms, uint32_t width, uint32_t height, uint32_t n
 /// (the device's start) the extension is on: a compute module made from its code is learned by its identifier from now on, and
 /// a load at a create call asks for a learned variant's pipeline by it, with no code read and no module made.
 void module_ids_on();
-/// A compute program's module made from its code: its identifier kept for the next run (hookshot_module_ids.bin)
+/// A compute program's module made from its code: its identifier kept for the next run (longshot_module_ids.bin)
 void module_id_learned(uint64_t key, uint64_t variant, VkShaderModule module);
 /// What was learned, written (a load worker after its job, and the close)
 void module_ids_flush();
@@ -89,7 +101,7 @@ struct ProgramCensus {
     // ... for the first uses that needed something (a load, a translation, a pipeline made)
     std::atomic<int64_t> needy{0}, needy_after_100{0}, needy_in_load{0};
     // everything play makes, first use or not
-    std::atomic<int64_t> play_loads{0}, play_load_ns{0};   // (program records read from hookshot_programs.bin in play)
+    std::atomic<int64_t> play_loads{0}, play_load_ns{0};   // (program records read from longshot_programs.bin in play)
     std::atomic<int64_t> play_pipes_new{0};                // (graphics pipelines play asked for that were not ready)
     std::atomic<int64_t> play_from_driver{0}, play_from_start{0}, play_compiled{0};   // (create_cached, graphics and compute)
     // the load at create (RX_VK_LOAD=create)

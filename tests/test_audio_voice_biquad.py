@@ -13,8 +13,8 @@ import subprocess
 import sys
 import tempfile
 
-# (env_on, the switches' rule, before the code cut out of the sources: gpu/vk/compat/hookshot_env.h)
-ENV_ON_H = str(Path(__file__).resolve().parents[1] / "gpu" / "vk" / "compat" / "hookshot_env.h")
+# (env_on, the switches' rule, before the code cut out of the sources: gpu/vk/compat/longshot_env.h)
+ENV_ON_H = str(Path(__file__).resolve().parents[1] / "gpu" / "vk" / "compat" / "longshot_env.h")
 
 RUN_ALL_ARGS = ["--cc", "gcc"]
 
@@ -40,7 +40,7 @@ def main():
         constants.extend(matches)
     types = source[source.index("enum { K_VOICE"):source.index("static CRITICAL_SECTION lock;")]
     queue = source[source.index("enum { OP_VOICE_RELEASE"):source.index("static int64_t last_update_ns;")]
-    runtime = (ROOT / "third_party/a64-kit/rt/a64_rt.c").read_text(encoding="utf-8")
+    runtime = (ROOT / "builder/rt/a64_rt.c").read_text(encoding="utf-8")
     actual = ["\n".join(constants), types, """
 static Voice voices[MAX_VOICES];
 static Mix mixes[MAX_MIXES];
@@ -52,6 +52,8 @@ static void release_wb(Voice *voice, uint64_t buffer) { (void)voice; (void)buffe
         "static void put_handle(", "static int get_handle(", "static int voice_index(", "static Voice *voice_of("))
     if "static uint64_t split_bq_epoch;" in source:
         actual.append("static uint64_t split_bq_epoch;")
+    if "static void fx_mix_released(int mix)" in source:   # (a released mix's effects: tests/test_audio_effects.py)
+        actual.append("static void fx_mix_released(int mix) { (void)mix; }")
     if "} AuxRing;" in source:
         actual.append(next(line for line in source.splitlines() if line.startswith("#define MAX_EFFECTS")))
         aux_start = source.rfind("typedef struct {", 0, source.index("} AuxRing;"))

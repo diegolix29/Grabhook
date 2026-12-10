@@ -1,4 +1,4 @@
-// The renderer's C++ allocations at the commit limit (gpu/vk/vk_main.cpp new_refused), around the real new_handler
+// The renderer's C++ allocations at the commit limit (gpu/vk/vk_main.cpp new_refused, issue 1280), around the real new_handler
 // and its constants cut out by tests/test_renderer_new_handler.py: a clock that the sleep moves, a log that is kept, and a host
 // whose out_of_memory throws GaveUp here (in the game it does not return). The refusals are real: 1 PB, more than any PC's
 // address space, asked of the C++ library's own operator new, which calls the handler each time malloc says no and tries again
@@ -79,8 +79,8 @@ static bool gave_up_after_5s() {
 int main(int argc, char** argv) {
     using namespace mkwvk;
     scenario = argc > 1 ? argv[1] : "";
-    host_v28.version = 30, host_v28.out_of_memory = fake_out_of_memory;
-    host_v27.version = 29, host_v27.out_of_memory = fake_out_of_memory;   // (an older host: the slot is not its)
+    host_v28.version = 28, host_v28.out_of_memory = fake_out_of_memory;
+    host_v27.version = 28, host_v27.out_of_memory = nullptr;   // (a host with no out_of_memory)
     host = &host_v28;
     std::set_new_handler(new_refused);
     if (!std::strcmp(scenario, "limit")) {   // (operator new: 5 s of tries, then the host's out-of-memory stop)
@@ -114,7 +114,7 @@ int main(int argc, char** argv) {
     } else if (!std::strcmp(scenario, "nothrow-unscoped")) {   // (why the scope: without it a nothrow new waits and stops too)
         CHECK(::operator new(big, std::align_val_t(64), std::nothrow) == nullptr);
         CHECK(gave_up_after_5s());
-    } else if (!std::strcmp(scenario, "old-host")) {   // (a version-29 host has no out_of_memory: thrown, as before)
+    } else if (!std::strcmp(scenario, "old-host")) {   // (a host with no out_of_memory: thrown, as before)
         host = &host_v27;
         CHECK(ends([] { kept = ::operator new(big); }) == 2);
         CHECK(sleeps == 100 && oom_calls == 0);

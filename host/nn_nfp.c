@@ -1,8 +1,8 @@
-/* (hookshot) nn::nfp, the console's NFC tag library, on a library of the player's own tag dumps.
+/* (longshot) nn::nfp, the console's NFC tag library, on a library of the player's own tag dumps.
  *
  * The game asks for an NFC tag with StartDetection, polls GetDeviceState until a tag is found, mounts it and reads what it
  * wants (GetTagInfo, GetModelInfo, the application area), then StopDetection. Here the reader is a pretended one: the tags
- * are files in the player's NFC folder (hos_nfc_dir: put there by the player), and the
+ * are files in the player's NFC folder (hos_nfc_dir: put there by the Longshot Launcher's NFC page, or by hand), and the
  * Insert menu's NFC tab holds one of them to the reader (hos_nfc_tap), as tapping a figure on the controller does.
  *
  * A file is a dump of an NTAG215 tag: 540 bytes as they are on the tag (".bin", as most tools write them; 532 and 572 byte
@@ -10,13 +10,16 @@
  * model (pages 21 and 22) are plain on the tag and are all that is read from it. The rest of a real tag (its owner, its
  * write counter, the games' application areas) is encrypted with keys this code does not have and does not need: a tag here
  * is never written back, so what a game keeps on it (its application area, by the game's access ID) is kept in a file of
- * Hookshot's own beside the saves instead (user/nfc/<uid>.area), and an NFC tag is always shown as registered.
+ * Longshot's own beside the saves instead (user/nfc/<uid>.area), and an NFC tag is always shown as registered.
  *
  * Nothing of a dump leaves the PC, and none is in the repository. */
 #include "hos.h"
+#ifndef LONGSHOT_ENV_H   /* (env_on: the switches' one rule) */
+#include "../gpu/vk/compat/longshot_env.h"
+#endif
 #include "hos_paths.h"
-#ifndef HOOKSHOT_ENV_H   /* (env_on: the switches' one rule) */
-#include "../gpu/vk/compat/hookshot_env.h"
+#ifdef _WIN32
+#include "sandbox.h"
 #endif
 
 #include <ctype.h>
@@ -61,12 +64,12 @@ static uint8_t area[AREA_SIZE];
 static uint32_t area_id;
 static int area_there, area_open;
 
-/* The NFC tag folder: HOOKSHOT_NFC_DIR; else %LOCALAPPDATA%\Hookshot\nfc (Windows), $XDG_DATA_HOME/hookshot/nfc
-   (Linux, ~/.local/share by default): every build of the game shares it */
+/* The NFC tag folder: LONGSHOT_NFC_DIR; else %LOCALAPPDATA%\Longshot\nfc (Windows), $XDG_DATA_HOME/longshot/nfc
+   (Linux, ~/.local/share by default): every build of the game and the launcher share it */
 const char *hos_nfc_dir(void) {
     static char dir[520];
     if (dir[0]) return dir;
-    const char *e = getenv("HOOKSHOT_NFC_DIR");
+    const char *e = getenv("LONGSHOT_NFC_DIR");
     if (e && *e) {
         snprintf(dir, sizeof dir, "%s", e);
         return dir;
@@ -76,11 +79,11 @@ const char *hos_nfc_dir(void) {
     const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", w, MAX_PATH);
     char base[400] = "";
     if (n && n < MAX_PATH) WideCharToMultiByte(CP_UTF8, 0, w, -1, base, sizeof base, NULL, NULL);
-    snprintf(dir, sizeof dir, "%s\\Hookshot\\nfc", base[0] ? base : ".");
+    snprintf(dir, sizeof dir, "%s\\Longshot\\nfc", base[0] ? base : ".");
 #else
     const char *xdg = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
-    if (xdg && *xdg) snprintf(dir, sizeof dir, "%s/hookshot/nfc", xdg);
-    else snprintf(dir, sizeof dir, "%s/.local/share/hookshot/nfc", home && *home ? home : ".");
+    if (xdg && *xdg) snprintf(dir, sizeof dir, "%s/longshot/nfc", xdg);
+    else snprintf(dir, sizeof dir, "%s/.local/share/longshot/nfc", home && *home ? home : ".");
 #endif
     return dir;
 }
@@ -103,7 +106,7 @@ static int tag_ending(const char *name) {   /* (the length of the name without "
     char low[4] = {(char)tolower((unsigned char)e[1]), (char)tolower((unsigned char)e[2]), (char)tolower((unsigned char)e[3]), 0};
     return !strcmp(low, "bin") || !strcmp(low, "nfc") ? (int)(n - 4) : 0;
 }
-/* (by name, letters' case aside, as the menu lists them) */
+/* (by name, letters' case aside, as the launcher's NFC page lists them) */
 static int by_name(const void *a, const void *b) {
     const unsigned char *x = (const unsigned char *)((const NfcFile *)a)->name, *y = (const unsigned char *)((const NfcFile *)b)->name;
     for (; *x && *y; x++, y++) {
@@ -197,7 +200,7 @@ static int load_tag(const char *path, uint8_t out[TAG_SIZE]) {
     return out[0x0c] == 0xf1 && out[0x0d] == 0x10 && out[0x0e] == 0xff && out[0x0f] == 0xee && out[0x5b] == 0x02;
 }
 
-/* ---- the application area a game keeps on the tag: Hookshot's own file, by the tag's UID ------------------------------------ */
+/* ---- the application area a game keeps on the tag: Longshot's own file, by the tag's UID ------------------------------------ */
 static void make_dir(const char *path) {
 #ifdef _WIN32
     wchar_t w[700];
@@ -256,7 +259,7 @@ static void area_save(void) {
     fclose(f);
 }
 
-/* ---- the Insert menu's side (MkwVkHost: nfc_count, nfc_name, nfc_tap, nfc_state) ---------------------------------------------- */
+/* ---- the Insert menu's side (game_host.h: nfc_count, nfc_name, nfc_tap, for api services/devices.rs) ----------------------- */
 int hos_nfc_count(void) {
     AcquireSRWLockExclusive(&nfc_lk);
     list_files();
@@ -294,16 +297,8 @@ int hos_nfc_tap(int index) {
     ReleaseSRWLockExclusive(&nfc_lk);
     return ok;
 }
-/* What the reader is doing, as bits: 1 the game uses NFC tags (nn::nfp started), 2 it is waiting for one now, 4 one is held
-   to it, 8 the game has read it */
-int hos_nfc_state(void) {
-    AcquireSRWLockShared(&nfc_lk);
-    const int s = (nfp_ready ? 1 : 0) | (dev_state == ST_SEARCHING ? 2 : 0) | (tag_held ? 4 : 0) | (dev_state == ST_MOUNTED ? 8 : 0);
-    ReleaseSRWLockShared(&nfc_lk);
-    return s;
-}
 
-/* ---- the Switch 2 Pro Controller's own reader (host/pad_switch2.c: the controller over USB) --------------------------------------
+/* ---- the Switch 2 Pro Controller's own reader (the controller over USB, the builder's: build_core::switch2) -----------------------
    While the game waits for a tag and none of the folder's is held to the pretended reader, the controller's reader looks for
    a real one: command 0x01's subcommands, as the controller answered them here (the community's notes name them without their
    answers: github.com/ndeadly/switch2_controller_research):
@@ -317,14 +312,20 @@ int hos_nfc_state(void) {
    A tag is read with the password first, as a figure's tag wants, and without it when that is refused (a plain NTAG215). Only
    a tag that is a figure's (load_tag's test) is given to the game; nothing is ever written to one */
 #ifdef _WIN32
-int hos_switch2_command(const uint8_t *out, unsigned out_n, uint8_t *in, unsigned in_max);
-int hos_switch2_connected(void);
+int game_builder_switch2(const uint8_t *out, size_t n, uint8_t *in, size_t cap);   /* (game/game.h) */
+/* (the reader's state asked: whether the builder holds a controller to read with) */
+static int switch2_connected(void) {
+    const uint8_t ask[8] = {0x01, 0x91, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00};
+    uint8_t in[64];
+    return game_builder_switch2(ask, sizeof ask, in, sizeof in) != -2;
+}
 
 static int reader_cmd(uint8_t sub, const uint8_t *data, unsigned n, uint8_t *in, unsigned in_max) {
-    uint8_t out[40] = {0x01, 0x91, (uint8_t)(sub == 0x15 || sub == 0x0c ? 1 : 0), sub, 0x00, (uint8_t)n, 0x00, 0x00};
+    uint8_t out[40] = {0x01, 0x91, (uint8_t)(sub == 0x15 ? 1 : 0), sub, 0x00, (uint8_t)n, 0x00, 0x00};
     if (n > sizeof out - 8) return -1;
     if (n) memcpy(out + 8, data, n);
-    return hos_switch2_command(out, 8 + n, in, in_max);
+    const int got = game_builder_switch2(out, 8 + n, in, in_max);
+    return got < 0 ? -1 : got;
 }
 static int reader_state(uint8_t st[24]) {
     uint8_t in[128];
@@ -382,7 +383,7 @@ static void scan_run(void) {
     static uint8_t read[TAG_SIZE];
     uint8_t st[24];
     InterlockedExchange(&scan_state, SCAN_LOOKING);
-    if (!hos_switch2_connected() || !reader_look()) {
+    if (!switch2_connected() || !reader_look()) {
         hos_log("nfp: scan: no Switch 2 Pro Controller over USB to read a tag with");
         InterlockedExchange(&scan_state, SCAN_NO_CONTROLLER);
         return;
@@ -450,15 +451,12 @@ static DWORD WINAPI reader_main(LPVOID unused) {
         AcquireSRWLockShared(&nfc_lk);
         const int want = nfp_ready && dev_state == ST_SEARCHING && !tag_held;
         ReleaseSRWLockShared(&nfc_lk);
-        if (!hos_switch2_connected()) {
-            looking = 0;
-            continue;
-        }
         uint8_t in[64], st[24];
         if (!want) {
             if (looking) reader_cmd(0x04, NULL, 0, in, sizeof in), looking = 0;
             continue;
         }
+        if (!looking && !switch2_connected()) continue;   /* (asked of the builder only while the game waits for a tag) */
         if (!looking) {
             static const uint8_t start[5] = {0x00, 0xe8, 0x03, 0x2c, 0x01};
             reader_cmd(0x04, NULL, 0, in, sizeof in);
@@ -505,9 +503,13 @@ static void reader_start(void) {
     static LONG started;
     if (!InterlockedExchange(&started, 1)) CreateThread(NULL, 0, reader_main, NULL, 0, NULL);
 }
-/* The Insert menu's Scan row (MkwVkHost.nfc_scan): start 1 begins a scan; returns its state (SCAN_*: 0 none, 1 looking for a
-   tag, 2 saved, 3 no tag in ten seconds, 4 the tag is no figure's, 5 no controller, 6 failed). The saved file's name: hos_nfc_scan_name */
+/* The Insert menu's Scan row (game_host.h): start 1 begins a scan; returns its state (SCAN_*: 0 none, 1 looking for a
+   tag, 2 saved, 3 no tag in ten seconds, 4 the tag is no figure's, 5 no controller, 6 failed, 7 unavailable: the builder
+   serves no pads, and the controller is the builder's to read, build_core::switch2).
+   The saved file's name: hos_nfc_scan_name */
+int game_builder_pads_remote(void);   /* (game/game.h: whether the builder reads the controllers) */
 int hos_nfc_scan(int start) {
+    if (!game_builder_pads_remote()) return 7;
     if (start && scan_state != SCAN_LOOKING) {
         reader_start();
         InterlockedExchange(&scan_state, SCAN_LOOKING);
@@ -613,17 +615,20 @@ HLE(_ZN2nn3nfp5MountERKNS0_12DeviceHandleENS0_9ModelTypeENS0_11MountTargetE) {
     RET(ok ? 0 : NFP_WRONG_STATE);
 }
 /* ModelInfo (0x40): the tag's model as it is on it (page 21 and page 22's first three bytes: the character, its variant, the
-   figure's type, the model's number, the series) */
+   figure's type, the model's number, the series), in the SDK's order: the character id (three bytes), the series, the model's
+   number, the figure's type. The tag keeps the type before the number and the series after it. */
 HLE(_ZN2nn3nfp12GetModelInfoEPNS0_9ModelInfoERKNS0_12DeviceHandleE) {
     AcquireSRWLockShared(&nfc_lk);
     const int ok = dev_state == ST_MOUNTED;
     if (ok && ARG(0)) {
         uint8_t *m = GP(ARG(0));
         memset(m, 0, 0x40);
-        memcpy(m, tag + 0x54, 7);
+        memcpy(m, tag + 0x54, 3);   /* (the character id: its two bytes and the variant) */
+        m[3] = tag[0x5a];           /* (the series) */
         /* The tag stores the model number big endian; ModelInfo returns a native u16. */
         m[4] = tag[0x59];
         m[5] = tag[0x58];
+        m[6] = tag[0x57];           /* (the figure's type) */
     }
     ReleaseSRWLockShared(&nfc_lk);
     RET(ok ? 0 : NFP_WRONG_STATE);

@@ -2,16 +2,16 @@
 the Core Ultra GPUs (row on Auto, driver 101.9175 or newer); its compute pipelines and play's builds stay one at a time
 (no game/GPU required).
 
-Reports from an Arc A730M and an Arc iGPU (Core Ultra 7 155H), both on driver 101.9175: the preparation took hours, its
+#1706 (Arc A730M) and #2011 (an Arc iGPU, Core Ultra 7 155H), both on driver 101.9175: the preparation took hours, its
 CPU and GPU at 5-8%, as IntelDriverGate (gpu/vk/vk_internal.h) let one thread at a time into the compiler there: the
-row's Auto is side by side only on the Arc B-series (intel_compiles.h). The fault the gate was put in for was the
-pipeline cache's data fetched beside builds, which pcache_fetch_lock keeps apart by itself.
+row's Auto is side by side only on the Arc B-series (intel_compiles.h). The fault the gate was put in for (#252) was the
+pipeline cache's data fetched beside builds, which pcache_fetch_lock keeps apart by itself (#190).
 
 The real gate (vk_internal.h: intel_gate_on, IntelDriverGate and, where there, IntelPrepareLane and intel_prepare_open),
-the real row questions (gpu/vk/vk_menu.cpp) and the real cached_graphics and cached_compute (gpu/vk/vk_draw.cpp) are cut
+the real row questions (gpu/vk/settings/intel.cpp) and the real cached_graphics and cached_compute (gpu/vk/vk_draw.cpp) are cut
 out and compiled with stand-ins: a "driver" that counts the builds inside it at once. Four threads build, on a preparation
 thread (IntelPrepareLane) or not, a graphics or a compute pipeline, for an Intel GPU, driver and row value each run. And
-intel_prepare_workers (intel_compiles.h): the workers held to the free memory (a 16 GB A730M at its commit limit).
+intel_prepare_workers (intel_compiles.h): the workers held to the free memory (#1717, a 16 GB A730M at its commit limit).
 
     python -I -B tests/test_intel_prepare_side_by_side.py [--cxx g++]
 """
@@ -35,9 +35,9 @@ B580, A730M, A770, MTL, IRIS_XE, UHD = 0xE20B, 0x5691, 0x56A0, 0x7D55, 0x9A49, 0
 SIDE, ONE = 2, 1
 CASES = [
     (0, A730M, D9175, 1, "g", SIDE, "the preparation's graphics pipelines are one at a time on an Arc A730M, driver 101.9175, "
-                                    "on Auto (hours, the GPU at 5%)"),
+                                    "on Auto (#1706: hours, the GPU at 5%)"),
     (0, MTL, D9175, 1, "g", SIDE, "the preparation's graphics pipelines are one at a time on a Core Ultra's Arc iGPU, driver "
-                                  "101.9175, on Auto (over 7 hours, the CPU at 8%)"),
+                                  "101.9175, on Auto (#2011: over 7 hours, the CPU at 8%)"),
     (0, A770, D9175 + 30, 1, "g", SIDE, "a newer driver than 101.9175 keeps the preparation one at a time"),
     (0, B580, D9154, 1, "g", SIDE, "the Arc B-series (Auto side by side already) is held in the preparation"),
     (1, UHD, D7088, 1, "g", SIDE, "the row's Side by side does not hold in the preparation"),
@@ -68,15 +68,16 @@ STANDINS = r"""
 using VkResult = int;
 using VkPipeline = void*;
 using VkPipelineCache = void*;
-#define VK_NULL_HANDLE nullptr   // (main's cached_compute names it)
 using VkPipelineCreateFlags = uint32_t;
+#define VK_NULL_HANDLE nullptr
 constexpr VkResult VK_SUCCESS = 0, VK_PIPELINE_COMPILE_REQUIRED = 1000297000, VK_ERROR_OUT_OF_HOST_MEMORY = -1;
 constexpr VkPipelineCreateFlags VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT = 0x100;
 struct VkGraphicsPipelineCreateInfo { VkPipelineCreateFlags flags = 0; };
 struct VkComputePipelineCreateInfo { VkPipelineCreateFlags flags = 0; };
 void logf(const char*, ...) {}
 struct { struct { uint32_t vendorID = 0x8086, deviceID = 0, driverVersion = 0; } props; } dev;
-struct { int intel_compiles = 0; } opts;
+struct LsSettings { int intel_shader_compiles = 0; } start_settings;   // (the start's snapshot: the row as the run started)
+const LsSettings& settings_start() { return start_settings; }
 VkResult intel_gate_busy() { return VK_PIPELINE_COMPILE_REQUIRED; }
 struct ComputeTurn {
     explicit ComputeTurn(const VkComputePipelineCreateInfo&) {}
@@ -107,7 +108,7 @@ VkResult create_cached(VkResult (*create)(VkPipelineCache, const CI*, VkPipeline
 MAIN = r"""
 int main(int argc, char** argv) {
     if (argc != 6) return 2;
-    opts.intel_compiles = atoi(argv[1]);
+    start_settings.intel_shader_compiles = atoi(argv[1]);
     dev.props.deviceID = (uint32_t)strtoul(argv[2], nullptr, 0);
     dev.props.driverVersion = (uint32_t)strtoul(argv[3], nullptr, 0);
     const bool lane = atoi(argv[4]) != 0, graphics = argv[5][0] == 'g';
@@ -158,7 +159,7 @@ def need(cond, why):
 
 def gate_source():
     """vk_internal.h's gate, from intel_gate_on to the end of IntelDriverGate (with the lane between where it is there),
-    Windows' half taken; the lane a stand-in that does nothing where vk_internal.h has none (main before this fix)"""
+    Windows' half taken; the lane a stand-in that does nothing where vk_internal.h has none (main before #1706's fix)"""
     internal = (VK / "vk_internal.h").read_text(encoding="utf-8")
     start = internal.index("inline bool intel_gate_on() {")
     gate = block(internal, "struct IntelDriverGate {")
@@ -170,7 +171,7 @@ def gate_source():
 
 
 def menu_source():
-    intel = (VK / "vk_menu.cpp").read_text(encoding="utf-8")
+    intel = (VK / "settings" / "intel.cpp").read_text(encoding="utf-8")
     out = [block(intel, "bool intel_compiles_side_by_side() {")]
     if "bool intel_prepare_side_by_side() {" in intel:
         out.append(block(intel, "bool intel_prepare_side_by_side() {"))

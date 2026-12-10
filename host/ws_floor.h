@@ -1,4 +1,4 @@
-/* (hookshot) The game's memory kept in RAM: a working-set minimum (HOS_WS_FLOOR_MB), Windows only.
+/* (longshot) The game's memory kept in RAM: a working-set minimum (HOS_WS_FLOOR_MB), Windows only.
 
    When the PC runs short of memory, Windows trims the processes' working sets, and of each it keeps at least its minimum: a few
    hundred KB unless the process asks for more. A player's session with other programs open had the game trimmed to about
@@ -35,7 +35,7 @@ static inline uint64_t ws_floor_mb(uint64_t ram_mb, const char *env) {
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-/* Sets this process's working-set minimum by the rule above, from env (getenv("HOS_WS_FLOOR_MB")): 1 set, 0 none asked for,
+/* Sets this process's working-set minimum by the rule above, from env (the switch's text, from system/memory-settings:ws_floor_mb: hos_main.c ws_floor): 1 set, 0 none asked for,
    -1 refused (*err the error). *mb and *ram_mb: the minimum and the PC's RAM, MB */
 static inline int ws_floor_apply(const char *env, uint64_t *mb, uint64_t *ram_mb, unsigned long *err) {
     MEMORYSTATUSEX ms;

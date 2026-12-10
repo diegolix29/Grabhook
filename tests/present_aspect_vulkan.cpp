@@ -17,7 +17,8 @@ using namespace mkwvk;
 VkDevice device;
 VkPhysicalDevice physical;
 VkPhysicalDeviceMemoryProperties memory_props;
-struct { VkExtent2D swap_extent; bool hdr = false; } dev;
+struct { VkExtent2D swap_extent; bool hdr = false; std::vector<VkImageView> swap_views = std::vector<VkImageView>(1);
+         VkFormat swap_format = VK_FORMAT_UNDEFINED; } dev;
 std::atomic<bool> present_native_pq{false};
 float display_aspect;
 float get_aspect() { return display_aspect; }
@@ -31,10 +32,18 @@ VkImage framegen_hdr(VkCommandBuffer,VkImageView,uint32_t,uint32_t,const int*,ui
 VkImageView framegen_scaled_view() { return VK_NULL_HANDLE; }
 void full_barrier(VkCommandBuffer) {}
 void logf(const char*,...) {}
+void dlssg_backbuffer(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t) {} // Streamline's: covered by test_present_aspect.py.
+// (and its HUD-less picture, test_dlssg_hudless.py's: Streamline does not run here)
+bool dlssg_active() { return false; }
+bool dlssg_hudless_wanted() { return false; }
+template <class... A> bool framegen_hudless_for_dlssg(A...) { return false; }
+template <class... A> void dlssg_hudless(A...) {}
 // @PRODUCTION_HELPERS@
 void record_actual(VkCommandBuffer command,VkImage src,uint32_t sw,uint32_t sh,const int* crop,VkImage dst) {
     struct { VkCommandBuffer cmd; } f{command};
     VkImageView view=VK_NULL_HANDLE;
+    const bool allow_scale=true, source_srgb=false;
+    [[maybe_unused]] const VkFormat framegen_format=VK_FORMAT_UNDEFINED;
 // @PRODUCTION_PRESENT@
 }
 uint32_t memory_type(uint32_t bits,VkMemoryPropertyFlags flags) {
@@ -95,7 +104,7 @@ int main(int argc,char** argv) {
     std::string requested;
     if(argc==3 && std::strcmp(argv[1],"--device")==0 && argv[2][0]) requested=lower(argv[2]);
     else if(argc!=1) { std::fprintf(stderr,"usage: %s [--device NAME_SUBSTRING]\n",argv[0]); return 2; }
-    VkApplicationInfo app{};app.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO;app.pApplicationName="Hookshot F01 synthetic presentation";
+    VkApplicationInfo app{};app.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO;app.pApplicationName="Longshot F01 synthetic presentation";
     app.apiVersion=VK_API_VERSION_1_3;
     VkInstanceCreateInfo ici{};ici.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;ici.pApplicationInfo=&app;
     VkInstance instance{};OK(vkCreateInstance(&ici,nullptr,&instance));

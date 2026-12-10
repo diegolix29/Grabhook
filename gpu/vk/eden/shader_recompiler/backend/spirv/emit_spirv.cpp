@@ -17,7 +17,8 @@
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #include "shader_recompiler/frontend/ir/basic_block.h"
 #include "shader_recompiler/frontend/ir/program.h"
-#include "shader_recompiler/backend/spirv/mma_layout.h"   // (hookshot)
+#include "shader_recompiler/backend/spirv/mma_layout.h"   // (longshot)
+#include "shader_recompiler/backend/spirv/mma_software.h"   // (longshot: the Dot2 form's capability)
 
 namespace Shader::Backend::SPIRV {
 namespace {
@@ -112,12 +113,12 @@ void EmitInstOf(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitInst(EmitContext& ctx, IR::Inst* inst) {
-    // (hookshot) the emitters that are left unimplemented say only "SPIR-V Instruction": name the IR op
+    // (longshot) the emitters that are left unimplemented say only "SPIR-V Instruction": name the IR op
     try {
         EmitInstOf(ctx, inst);
     } catch (const NotImplementedException& e) {
         throw NotImplementedException("{} ({})", e.what(), IR::NameOf(inst->GetOpcode()));
-    } catch (const std::runtime_error& e) {   // (sirit's null Id, named by the IR op that asked for it)
+    } catch (const std::runtime_error& e) {   // (super build: sirit's null Id, named by the IR op that asked for it)
         std::string args;
         for (size_t i = 0; i < inst->NumArgs(); ++i) {
             const IR::Value a{inst->Arg(i)};
@@ -142,7 +143,6 @@ Id TypeId(const EmitContext& ctx, IR::Type type) {
 
 void Traverse(EmitContext& ctx, IR::Program& program) {
     IR::Block* current_block{};
-    bool prologue_done{};
     // (EvilOOT, RX_VK_BLOCK_PROBE=1 with RX_VK_MISS_LOG=1 and RX_VK_MISS_LOG_PROG=<key>: each block's entries counted, by
     // invocation, in the miss log's words 128 + the block's index in program.blocks: IR::DumpProgram's "Block $n")
     static const bool probe_env{std::getenv("RX_VK_BLOCK_PROBE") != nullptr};
@@ -160,7 +160,6 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
             }
             current_block = node.data.block;
             ctx.AddLabel(label);
-            if (!prologue_done) prologue_done = true, ctx.EmitEntryPrologue();   // (RX_VK_MESH_G3: before the first instruction)
             bool probed{!probe};
             for (IR::Inst& inst : node.data.block->Instructions()) {
                 if (!probed && inst.GetOpcode() != IR::Opcode::Phi) {   // (after the phis: they must lead the block)
@@ -171,6 +170,13 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
                     ctx.OpAtomicIAdd(ctx.U32[1], counter, ctx.Const(static_cast<u32>(spv::Scope::Device)), ctx.u32_zero_value,
                                      ctx.Const(1U));
                 }
+                if (ctx.wmma16_fused.active) {
+                    if (ctx.wmma16_fused.skip_insts.contains(&inst)) continue;
+                    if (inst.GetOpcode() == IR::Opcode::MatrixMulAddF16) {
+                        EmitMatrixMulAddF16Fused(ctx, &inst);
+                        continue;
+                    }
+                }
                 EmitInst(ctx, &inst);
             }
             break;
@@ -178,7 +184,7 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
         case IR::AbstractSyntaxNode::Type::If: {
             const Id if_label{node.data.if_node.body->Definition<Id>()};
             const Id endif_label{node.data.if_node.merge->Definition<Id>()};
-            // (hookshot: the shared warp's region, said before the merge instruction, which must stand right before its branch)
+            // (longshot: the shared warp's region, said before the merge instruction, which must stand right before its branch)
             WarpOpenRegion(ctx, node.data.if_node.body, ctx.Def(node.data.if_node.cond));
             ctx.OpSelectionMerge(endif_label, spv::SelectionControlMask::MaskNone);
             ctx.OpBranchConditional(ctx.Def(node.data.if_node.cond), if_label, endif_label);
@@ -232,7 +238,7 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
             break;
         case IR::AbstractSyntaxNode::Type::Unreachable:
             if (ctx.stage == Stage::Mesh && !ctx.mesh_fallback) {
-                // (hookshot) an indirect branch to none of its table's targets: the mesh shader leaves with no outputs.
+                // (longshot) an indirect branch to none of its table's targets: the mesh shader leaves with no outputs.
                 // RADV makes OpUnreachable a return that leaves its output counts undefined, and GS_ALLOC_REQ then asked
                 // for a garbage count and hung the GPU (issue 1000). Marker for OpSetMeshOutputsEXT 0 0
                 // (PatchMeshInstructions); the epilogue writes the outputs, so none were written yet
@@ -288,7 +294,7 @@ spv::ExecutionMode ExecutionMode(TessSpacing spacing) {
 void DefineEntryPoint(const IR::Program& program, EmitContext& ctx, Id main) {
     const std::span interfaces(ctx.interfaces.data(), ctx.interfaces.size());
     if (ctx.mesh_fallback && (program.stage == Stage::Task || program.stage == Stage::Mesh)) {
-        // (hookshot, issue 640: on a GPU without mesh shaders, a task or mesh program is a compute shader)
+        // (longshot, issue 640: on a GPU without mesh shaders, a task or mesh program is a compute shader)
         ctx.AddExecutionMode(main, spv::ExecutionMode::LocalSize, program.workgroup_size[0], 1U, 1U);
         ctx.AddEntryPoint(spv::ExecutionModel::GLCompute, main, "main", interfaces);
         return;
@@ -514,7 +520,7 @@ void SetupCapabilities(const Profile& profile, const Info& info, EmitContext& ct
         ctx.AddExtension("SPV_KHR_shader_draw_parameters");
         ctx.AddCapability(spv::Capability::DrawParameters);
     }
-    // (hookshot: not for a stage on the shared warp, which has no subgroup instruction; its check keeps them)
+    // (longshot: not for a stage on the shared warp, which has no subgroup instruction; its check keeps them)
     const bool subgroup_free{ctx.warp_shared && !ctx.warp_shared_check};
     if ((info.uses_subgroup_vote || info.uses_subgroup_invocation_id ||
          info.uses_subgroup_shuffles || info.uses_subgroup_mask) &&
@@ -537,9 +543,13 @@ void SetupCapabilities(const Profile& profile, const Info& info, EmitContext& ct
         ctx.AddCapability(spv::Capability::VulkanMemoryModelDeviceScope);
         ctx.SetMemoryModel(spv::MemoryModel::VulkanKHR);
     }
-    if (info.uses_cooperative_matrix && mma_software) {   // (hookshot: DefineSoftwareMatrixFunction's)
+    if (info.uses_cooperative_matrix && mma_software) {   // (longshot: DefineSoftwareMatrixFunction's)
         ctx.AddCapability(spv::Capability::GroupNonUniform);
         ctx.AddCapability(spv::Capability::GroupNonUniformShuffle);
+        if (mma_software_form == static_cast<uint32_t>(SoftwareMmaForm::Dot2)) {   // (its OpFDot2MixAcc32VALVE)
+            ctx.AddExtension(kMixedFloatDotProductExtension);
+            ctx.AddCapability(kDotProductFloat16AccFloat32VALVE);
+        }
     }
     if (info.uses_quad_shuffles) {
         if (profile.support_quad_shuffles) {
@@ -690,9 +700,15 @@ void PatchMeshInstructions(std::vector<u32>& code, const EmitContext& ctx) {
 
 std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info, IR::Program& program, Bindings& bindings) {
     EmitContext ctx{profile, runtime_info, program, bindings};
-    if (program.info.uses_cooperative_matrix && mma_software) DefineSoftwareMatrixFunction(ctx);
+    if (program.info.uses_cooperative_matrix && mma_software) DefineSoftwareMatrixFunction(ctx, program);
+    if (program.info.uses_cooperative_matrix && !mma_software && mma_wmma16) {
+        if (!DefineWmma16MatrixFunction(ctx, program))
+            DefineSoftwareMatrixFunction(ctx, program);   // (the tiles do not fit the shared memory)
+        else if (mma_wmma16_fused)
+            DefineWmma16PairFunction(ctx, program);
+    }
     Id main{};
-    if (runtime_info.mesh_fallback_vertex) {   // (hookshot: the fallback's generated vertex stage, which reads the records)
+    if (runtime_info.mesh_fallback_vertex) {   // (longshot: the fallback's generated vertex stage, which reads the records)
         const Id void_function{ctx.TypeFunction(ctx.void_id)};
         main = ctx.OpFunction(ctx.void_id, spv::FunctionControlMask::MaskNone, void_function);
         ctx.AddLabel();

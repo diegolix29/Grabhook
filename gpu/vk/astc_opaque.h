@@ -1,67 +1,55 @@
-// (hookshot) Whether ASTC blocks decode with every texel's alpha at 255, from their headers alone (no decode): an image of such
-// a texture is kept as BC1 instead of BC3 (vk_texture.cpp), the colour half of BC3's blocks, so half the video memory for the
-// same texels. tests/test_astc_opaque.py.
+// (longshot) What a texture's ASTC blocks all are, read from their colour endpoints without decoding their texels
+// (texdecode::astc_block_kind): a big ASTC texture kept as BC whose blocks are all opaque can be BC1 (4 bits a texel) rather than
+// BC3 (8), half the VRAM, its alpha being 255 everywhere (vk_texture.cpp, RX_VK_ASTC_BC1); one whose blocks are all gray, its
+// red, green and blue one value, can be BC5 (two channels: the gray and the alpha), a quarter of RGBA8 (RX_VK_ASTC_BC5).
+// tests/test_astc_opaque.py
 //
-// A block is opaque when:
-// - it is a void-extent block (one colour) in LDR whose alpha's high byte is 0xFF (the decoder scales the 16-bit alpha to 8);
-// - or it is a block whose colour endpoint mode carries no alpha: 0-3, 6-9, 11, 14 and 15. The modes with alpha are 4, 5
-//   (luminance + alpha), 10 (RGB scale + two alphas), 12 and 13 (RGBA). The mode is in bits 13-16 for one partition, and in
-//   bits 25-28 for partitions that share one (bits 23-24 zero).
-// Partitions of different modes would need the weights' size to read their modes whole: counted as maybe-alpha, as are an
-// HDR void extent and an alpha mode (which could still decode to 255 everywhere: a decode would tell; here BC3 stays).
-// A block of zeros is counted apart: the storage before the game wrote the texture, or the padding between levels, says
-// nothing about its texels.
+// A block counts as opaque only when every texel's alpha decodes to 255 whatever its weights: an LDR void extent of alpha 255,
+// or every partition's two endpoint alphas at 255; as gray when every texel's red, green and blue are one, whatever its weights.
+// An error block and an HDR mode count as neither. An all-zero block is an error block too, but also what a storage's layout
+// pads with, and is skipped: where one is a texel block, its transparent black stays so (BC1's punch-through code,
+// bc3_encode.glsl; BC5's red and alpha both zero).
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
+#include "texdecode/texdecode.h"
+
 namespace astc_opaque {
 
-enum Kind { kAlpha = 0, kOpaque = 1, kEmpty = 2 };
+using mkwvk::texdecode::kAstcGray;
+using mkwvk::texdecode::kAstcOpaque;
 
-inline bool cem_alpha(uint32_t cem) { return cem == 4 || cem == 5 || cem == 10 || cem == 12 || cem == 13; }
-
-inline Kind block(const uint8_t* b) {
+/// All 16 bytes zero: no block an encoder writes (a reserved mode); the padding of a layout, or an error block
+inline bool block_zero(const uint8_t* b) {
     uint64_t lo, hi;
     std::memcpy(&lo, b, 8);
     std::memcpy(&hi, b + 8, 8);
-    if (!lo && !hi) return kEmpty;
-    const uint32_t mode = (uint32_t)(lo & 0x7FF);
-    if ((mode & 0x1FF) == 0x1FC) {   // void extent: bit 9 HDR, its RGBA as 16-bit values in bits 64-127 (alpha in 112-127)
-        if (mode & 0x200) return kAlpha;
-        return b[15] == 0xFF ? kOpaque : kAlpha;
-    }
-    const uint32_t parts = (uint32_t)(lo >> 11 & 3) + 1;
-    uint32_t cem;
-    if (parts == 1) {
-        cem = (uint32_t)(lo >> 13 & 0xF);
-    } else {
-        const uint32_t enc = (uint32_t)(lo >> 23 & 0x3F);
-        if (enc & 3) return kAlpha;   // (partitions of different modes: not read whole here)
-        cem = enc >> 2 & 0xF;
-    }
-    return cem_alpha(cem) ? kAlpha : kOpaque;
+    return (lo | hi) == 0;
 }
 
-struct Scan {
-    uint64_t opaque = 0, alpha = 0, empty = 0;
-};
-
-/// The 16-byte blocks of [p, p + n) counted by kind (n's last partial block, if any, left out); stops at the first block that
-/// may carry alpha when stop_at_alpha
-inline Scan scan(const uint8_t* p, uint64_t n, bool stop_at_alpha = true) {
-    Scan s;
-    for (uint64_t i = 0; i + 16 <= n; i += 16) {
-        const Kind k = block(p + i);
-        if (k == kOpaque) s.opaque++;
-        else if (k == kEmpty) s.empty++;
-        else if (s.alpha++, stop_at_alpha) break;
+/// `bytes` of a texture's storage, whole blocks of footprint bw x bh (16 bytes each) and the zero padding between them: the kinds
+/// of `want` every block is (`any` set where a block was seen). Stops once none is left. A part of a storage, read on its own
+/// (vk_texture.cpp reads a large one on several threads)
+inline uint32_t blocks_kinds(const uint8_t* p, size_t bytes, uint32_t bw, uint32_t bh, uint32_t want, bool& any) {
+    for (size_t at = 0; at + 16 <= bytes && want; at += 16) {
+        if (block_zero(p + at)) continue;
+        want = mkwvk::texdecode::astc_block_kind(p + at, bw, bh, want);
+        any = true;
     }
-    return s;
+    return want;
 }
 
-/// The choice for a whole upload of a texture not yet decided: BC1 when every block with texels is opaque and they are most of
-/// the storage (a texture the game has written, not storage still being filled)
-inline bool whole_opaque(const Scan& s) { return !s.alpha && s.opaque && s.opaque >= s.empty; }
+/// No block that is not opaque (`any` set where an opaque one was seen)
+inline bool blocks_scan(const uint8_t* p, size_t bytes, uint32_t bw, uint32_t bh, bool& any) {
+    return blocks_kinds(p, bytes, bw, bh, kAstcOpaque, any) != 0;
+}
 
-}  // namespace astc_opaque
+/// The whole of a storage: every block opaque, and one at least
+inline bool blocks_opaque(const uint8_t* p, size_t bytes, uint32_t bw, uint32_t bh) {
+    bool any = false;
+    return blocks_scan(p, bytes, bw, bh, any) && any;
+}
+
+} // namespace astc_opaque

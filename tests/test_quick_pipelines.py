@@ -49,14 +49,14 @@ def check_source(draw):
     slow = build.index("if (slow_full_build && test_slow_ms() > 0) std::this_thread::sleep_for(")
     if not build.index("fault_quarantine().begin(") < slow < build.index("graphics_with("):
         raise SystemExit("RX_VK_TEST_SLOW_MS does not hold the full build inside the driver-fault gate")
-    if "if (!quick_build) {   // (hookshot: quick builds are counted apart" not in build or \
-            build.index("st_pipelines++;") < build.index("if (!quick_build) {   // (hookshot: quick builds are counted apart"):
+    if "if (!quick_build) {   // (longshot: quick builds are counted apart" not in build or \
+            build.index("st_pipelines++;") < build.index("if (!quick_build) {   // (longshot: quick builds are counted apart"):
         raise SystemExit("a quick build is counted in st_pipelines")
     if "const VkPipelineCache cache = quick_build ? VK_NULL_HANDLE" not in build:
         raise SystemExit("a quick build goes into a pipeline cache")
     if "pcache_built_since_save += !driver_cache_only && !quick_build;" not in build:
         raise SystemExit("a quick build counts towards saving the pipeline cache")
-    job = between(draw, "    jobs_push([job] {\n        // (over a linked one", "}, false, &e->ready,")
+    job = between(draw, "    auto build = [job] {\n        // (over a linked one", "    auto failed = [job]() noexcept {")
     if "if (full) {\n            job->e->pipeline = full;" not in job:
         raise SystemExit("the worker's full build no longer replaces the quick one")
     raised = "const quick_pipe::Raise slow(slow_full_build);"
@@ -72,7 +72,7 @@ def check_source(draw):
     for name in ("quick_pipeline(", "pipe_wait_budget_ms(", "jobs_hurry("):
         if name in translation:
             raise SystemExit(f"{name} applies to a shader still translating: that wait stays as it is "
-                             "(https://github.com/ZuanCrisp/Zelda-OOT-Port/pull/1573)")
+                             "(https://github.com/NotRexed/Hookshot/pull/1573)")
     pipe = between(body, "    if (!pe->ready.load(std::memory_order_acquire)) {", "\n    if (use.on) use.pipeline_made(")
     for name in ("quick_pipeline(*pe, p, s, at, topo, !may_skip)", "pipe_wait_budget_ms()", "jobs_hurry(pe->ready)",
                  "wait_for(pe->ready)"):
@@ -84,15 +84,15 @@ def check_source(draw):
     for switch in ("RX_VK_QUICK_MS", "RX_VK_PIPE_WAIT_MS", "RX_VK_TEST_SLOW_MS"):
         if f'getenv("{switch}")' not in draw or "atoi(getenv(\"" + switch in draw or "atof(getenv(\"" + switch in draw:
             raise SystemExit(f"{switch} is not read strictly (quick_pipe.h)")
-    docs = (ROOT / "docs/development.md").read_text(encoding="utf-8")
+    table = (ROOT / "gpu/vk/switches.def").read_text(encoding="utf-8")
     for switch in ("RX_VK_QUICK_MS", "RX_VK_PIPE_WAIT_MS", "RX_VK_TEST_SLOW_MS"):
-        if f"`{switch}" not in docs:
-            raise SystemExit(f"{switch} is not in docs/development.md's switch table")
+        if f"\nSW({switch}," not in table:
+            raise SystemExit(f"{switch} has no row in gpu/vk/switches.def")
 
 
 def cut(draw):
     entry = between(draw, "struct PipeEntry {", "\n};\n") + "\n};\n"
-    code = between(draw, "/// (hookshot) RX_VK_QUICK_MS, read once and logged", "\n// ---- samplers")
+    code = between(draw, "/// (longshot) RX_VK_QUICK_MS, read once and logged", "\n// ---- samplers")
     return entry + code
 
 

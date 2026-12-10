@@ -1,9 +1,9 @@
-"""The compute fallback's records area holds the floor grass at the Grass distance's 4x, without game files or a GPU.
+"""The compute fallback's records area holds the floor grass at the Grass distance's 4x (#1877), without game files or a GPU.
 
 Every mesh program on the fallback takes its records from one fixed area (emit_spirv.h MESH_FALLBACK_RECORD_WORDS), so a program
 with long records fits fewer: the grass's blades (records of 22 words) were held at 762528 records a frame at 4x while their
 partner program (7 words) drew ~1.02M, and the blades it left out were drawn white. tests/mesh_fallback_capacity_test.cpp
-gives both programs the same workgroups at the measured load and at the load the caps reach, with the real
+gives both programs the same workgroups at the measured load and at the load #1877's caps reach, with the real
 MeshFallbackFit, and checks they draw the same records, every one. Then it calls vk_draw.cpp's real fallback_buffers_of (cut
 out here), with the attribute pool and the shared warp's counters off and on, and checks the records buffer that area needs is
 made: past its limit fallback_buffers_of refuses it, and every program's fallback with it.
@@ -55,13 +55,7 @@ def main():
         (tmp / "fallback_actual.inc").write_text(cut(a.source.read_text(encoding="utf-8")), encoding="utf-8")
         exe = tmp / ("capacity.exe" if os.name == "nt" else "capacity")
         # (the recompiler's flags; no SPIR-V header is read, so its folder is one already on the list)
-        try:
-            f = flags(argparse.Namespace(cxx=cxx, headers=ROOT / "gpu" / "vk"))
-        except SystemExit as e:   # (a compiler with no C++23 mode: skipped, as tests/test_mesh_fallback_layout.py is there)
-            if "no C++23 mode" not in str(e):
-                raise
-            print("SKIP: %s" % str(e)[6:])
-            return
+        f = flags(argparse.Namespace(cxx=cxx, headers=ROOT / "gpu" / "vk"))
         made = subprocess.run([cxx, *f, "-I" + str(tmp), str(ROOT / "tests" / "mesh_fallback_capacity_test.cpp"),
                                "-o", str(exe)], capture_output=True, text=True, env=env, creationflags=creation)
         if made.returncode:

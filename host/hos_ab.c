@@ -1,22 +1,21 @@
-/* (hookshot) An A/B within one run: HOS_AB=<switch>=<value>[,<seconds>[,<warm-up seconds>]].
+/* (longshot) An A/B within one run: HOS_AB=<switch>=<value>[,<seconds>[,<warm-up seconds>]].
 
    Two runs of the same build differ by a few fps (the PC's other work, its clocks, where the game's threads land), more than
    the 2-5 % a change is often worth. Here one run measures both sides: after the warm-up (20 s from the start of the process),
    the named switch alternates every period (3 s) between its normal value (side 0, first) and <value> (side 1), and each
    frame is counted for the side it ran on, so whatever drifts slower than a period cancels. The idea is the A/B blocks of
-   dkb-pc-recomp's runtime/perf.c (TOTK_AB); the code is Hookshot's own.
+   dkb-pc-recomp's runtime/perf.c (TOTK_AB); the code is Longshot's own.
 
    A switch takes part when its reader asks hos_ab_value (host/hos.h) each time it is used, instead of only its value cached
-   at the start: host/hos_thread.c's os_yield (HOS_OS_YIELD) and host/oot_barrier.c (HOS_OOT_BARRIER_WAIT) do, and
-   tests/test_hos_ab.py lists every reader that
+   at the start: host/rx_backend.c's collect_in (HOS_COLLECT_WIDE) does, and tests/test_hos_ab.py lists every reader that
    does. Only a switch that can change between two calls without breaking what the other value built may be wired so; a
    switch whose value sets something up once, at the start or at the lift, may not.
 
    The side changes on a thread of its own (a sleep to the next flip on the host's clock, hos_now_ns), never at a present.
    The frame trace (RX_VK_FRAME_TRACE) gets each frame's side as its ab_side column (MkwVkHost.ab_frame): -1 outside the A/B,
    0 or 1, and 2 or 3 for that side's frames in a transition (a flip inside the frame, or less than AB_SETTLE_NS before its
-   end), which scripts/ab_summary.py leaves out. The host also sums the presents' intervals by side (rx_nvn_present) and logs
-   the sums at the end of the run (hos_close_finish): "ab: ...". docs/development.md, "An A/B within one run". */
+   end), which scripts/perf.py ab leaves out. The host also sums the presents' intervals by side (rx_nvn_present) and logs
+   the sums at the end of the run (hos_close_finish): "ab: ...". docs/dev/developing.md, "An A/B within one run". */
 #include "hos.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -148,7 +147,7 @@ static int hos_ab_setup(const char *text, int64_t now) {
     __atomic_store_n(&ab.on, 1, __ATOMIC_RELEASE);   /* (the plan whole before a thread that reads it sees it on) */
     __atomic_store_n(&hos_ab_side_now, -1, __ATOMIC_RELAXED);
     hos_log("ab: HOS_AB: after %.0f s of warm-up, %s alternates every %.1f s between its normal value (side 0, first) and %d "
-            "(side 1); the frame trace (RX_VK_FRAME_TRACE) has each frame's side in its ab_side column (scripts/ab_summary.py)",
+            "(side 1); the frame trace (RX_VK_FRAME_TRACE) has each frame's side in its ab_side column (scripts/perf.py ab)",
             ab.warm_s, ab.name, ab.period_s, ab.value);
     return 1;
 }
@@ -193,7 +192,7 @@ static int hos_ab_summary(char *out, size_t cap) {
     if (at < (int)cap && n[0] && n[1])
         at += snprintf(out + at, cap - at, "side 1 %+.2f %% frame time; ", 100 * (m1 - m0) / m0);
     if (at < (int)cap)
-        at += snprintf(out + at, cap - at, "%lld frames in transitions left out (the host's presents; scripts/ab_summary.py "
+        at += snprintf(out + at, cap - at, "%lld frames in transitions left out (the host's presents; scripts/perf.py ab "
                                            "on the frame trace for medians and a confidence interval)", (long long)(n[2] + n[3]));
     if (at < (int)cap && !__atomic_load_n(&ab_read, __ATOMIC_RELAXED))
         at += snprintf(out + at, cap - at, "; %s was never read during the A/B: no switch of that name takes part, both sides "
@@ -219,7 +218,9 @@ static DWORD WINAPI ab_main(void *arg) {
 }
 void hos_ab_start(void) {
     if (!hos_ab_setup(getenv("HOS_AB"), hos_now_ns())) return;
-    if (!CreateThread(NULL, 64u << 10, ab_main, NULL, 0, NULL)) {
+    /* (1 MB: on Linux glibc takes the thread's static TLS, about 55 KB here, out of the stack asked for, so 64 KB left the
+       A/B's thread a few KB and its first log line (hos_vlog's buffers) crashed the game at boot) */
+    if (!CreateThread(NULL, 1u << 20, ab_main, NULL, 0, NULL)) {
         __atomic_store_n(&ab.on, 0, __ATOMIC_RELEASE);
         hos_log("ab: the A/B's thread did not start: no A/B in this run");
     }

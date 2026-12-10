@@ -68,6 +68,13 @@ constexpr uint64_t kPageShift = 12;
 static std::vector<uint8_t> guest(4096 * 4096);   // (16 MB of "guest memory")
 struct Host { void* guest_base() { return guest.data(); } uint64_t guest_size() { return guest.size(); } } host_obj, *host = &host_obj;
 static std::atomic<bool> hold_guest{false};   // (copy_pages' guest copies wait while it is set: the helpers kept busy)
+// (capture_threads as the game sets it from RX_VK_CAPTURE_THREADS: the count plus one; unset Auto)
+static struct { int capture_threads = 0; } fixture_settings;
+static const auto& settings_start() {
+    const char* e = std::getenv("RX_VK_CAPTURE_THREADS");
+    fixture_settings.capture_threads = e ? std::atoi(e) + 1 : 0;
+    return fixture_settings;
+}
 static std::atomic<int> held{0};
 static bool guarded_copy(void* dst, const void* src, size_t n) {
     if (hold_guest.load()) {
@@ -144,7 +151,7 @@ int main() {
         cpp.write_text(fixture, encoding="utf-8")
         # (_CRT_SECURE_NO_WARNINGS: the MSVC CRT's getenv deprecation, as the game's own Windows build passes)
         subprocess.run([a.cxx, "-std=c++20", "-O2", "-pthread", "-Wall", "-Wextra", "-Werror", "-D_CRT_SECURE_NO_WARNINGS",
-                        "-include", str(ROOT / "gpu" / "vk" / "compat" / "hookshot_env.h"), str(cpp), "-o", str(exe)], check=True)   # (env_on: RX_VK_LOW_SPEC)
+                        "-include", str(ROOT / "gpu" / "vk" / "compat" / "longshot_env.h"), str(cpp), "-o", str(exe)], check=True)   # (env_on: RX_VK_LOW_SPEC)
         subprocess.run([str(exe)], check=True, timeout=120, env={**os.environ, "RX_VK_CAPTURE_THREADS": "2"})
 
 

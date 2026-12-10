@@ -19,7 +19,7 @@ Id Decorate(EmitContext& ctx, IR::Inst* inst, Id op) {
 }
 
 // (amd-fix, Lichii #432/#437) The guest's FMNMX returns the operand that is not NaN and saturation turns NaN into 0.
-// FMin/FMax/FClamp leave NaN undefined: NVIDIA happens to return the other operand, AMD returns the NaN, and in OoT's
+// FMin/FMax/FClamp leave NaN undefined: NVIDIA happens to return the other operand, AMD returns the NaN, and in the game's
 // bloom chain it fills the screen (the yellow-white haze). NMin/NMax return the operand that is not NaN.
 Id Clamp(EmitContext& ctx, Id type, Id value, Id zero, Id one) {
     return ctx.OpNMin(type, ctx.OpNMax(type, value, zero), one);
@@ -385,7 +385,7 @@ Id EmitFPUnordGreaterThanEqual64(EmitContext& ctx, Id lhs, Id rhs) {
     return FPUnordCompare(&EmitContext::OpFUnordGreaterThanEqual, ctx, lhs, rhs);
 }
 
-// (hookshot) isnan of a scalar float of that many bits. With nan_bits (mma_layout.h: AMD's older Windows shader compiler) it is
+// (longshot) isnan of a scalar float of that many bits. With nan_bits (mma_layout.h: AMD's older Windows shader compiler) it is
 // a test of the value's bits, a NaN being an exponent of all ones and a mantissa that is not 0, which no float-mode setting of the
 // compiler can fold away; else OpIsNan, as before
 Id IsNan(EmitContext& ctx, Id value, u32 bits) {

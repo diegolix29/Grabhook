@@ -173,14 +173,7 @@ bool serial_builds_on() { return false; }
 #include "precompile_save.h"
 thread_local precompile_save::Outcome pcache_save_outcome;
 using SaveOutcome = precompile_save::Outcome;
-// (vk_draw.cpp: the gate for a save in play, RX_VK_PCACHE_PLAY_SAVE; here every save goes through, as with its default 2)
-std::atomic<std::int64_t> pcache_saved_at_s{-1};
-constexpr std::uint64_t kPlaySaveSpareMB = 4096;
-int pcache_play_save_mode() { return 2; }
-std::uint64_t pcache_available_bytes() { return UINT64_MAX; }
-std::uint64_t pcache_file_bytes() { return 0; }
-int pcache_play_save_gate(int, std::uint64_t, std::uint64_t, std::int64_t) { return 0; }
-static bool env_on(const char*) { return false; }   // (gpu/vk/compat/hookshot_env.h: RX_VK_PCACHE_SAVE_ALWAYS unset)
+#include "settings_stand_in.h"   // (settings_start(): the play save's growth, play_save_start_mb)
 #include "pipeline_cache_save.inc"
 #ifdef CACHE_VECTOR_BASELINE
 #undef fwrite
@@ -360,7 +353,7 @@ int run(const std::string& name) {
         CHECK(copies == 2 && writes == 2 && replacements == 2 && pcache_saved_size == 96 + (64u << 20));
         CHECK(save_errors == 0 && start_errors == 0);
     } else if (name == "no-save") {
-        // The file not read: the cache's own part is never fetched nor written, but the play part still runs at
+        // The file not read (issue 388): the cache's own part is never fetched nor written, but the play part still runs at
         // each save, the ordinary one included, to let play's generations go (tests/test_pipeline_play_cache.py no-save-periodic)
         pcache_no_save = true;
         pcache_built_since_save = 31;

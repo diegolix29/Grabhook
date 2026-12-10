@@ -74,7 +74,7 @@ inline LoweredProgram LowerToMaxwell(std::span<const Instruction> code) {
             const s64 relative = s64{address_of(target)} - address_of(relocation.output_index) - 8;
             u64& word = result.instructions[relocation.output_index];
             if (relative < -0x800000 || relative > 0x7fffff) {
-                // (hookshot) past the reach of BRA and CAL (a 24-bit offset, 8 MiB either way): their absolute forms,
+                // (longshot) past the reach of BRA and CAL (a 24-bit offset, 8 MiB either way): their absolute forms,
                 // JMP and JCAL, with the target's address in 32 bits (20-51), as gpu/vk/eden's lowering
                 const u64 op = word >> 52;
                 if (op != 0xe24 && op != 0xe26) return fail(index, "lowered branch distance");
@@ -2148,7 +2148,7 @@ inline LoweredProgram LowerToMaxwell(std::span<const Instruction> code) {
             const s64 relative = static_cast<s64>(raw << 14) >> 14;
             if (s64{index} * 16 + 16 + relative != 0)
                 return fail(index, "native computed branch relative base");
-            // (hookshot) past BRX's 8 MiB reach back to the table's base: JMX, the value plus -8 alone (gpu/vk/eden's lowering)
+            // (longshot) past BRX's 8 MiB reach back to the table's base: JMX, the value plus -8 alone (gpu/vk/eden's lowering)
             const s64 back = -s64{address_of(static_cast<u32>(result.instructions.size()))} - 8;
             const bool absolute = back < -0x800000;
             const s64 offset = absolute ? -8 : back;

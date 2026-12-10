@@ -26,8 +26,8 @@ def main():
 #include "import_reach.h"
 
 struct Pool { uint64_t lo, hi, memory; };
-import_reach::Reach live_reach;   // (the import table's reach: gpu/vk/vk_memory.cpp)
 std::map<uint64_t, Pool> imported;
+import_reach::Reach live_reach;   // (the imports' spans, for the scan down the table: none imported here)
 std::deque<decltype(imported)::node_type> retired_pools, evicted_pools;
 std::mutex pools_mu, bg_mu;
 std::map<uint64_t, uint64_t> bg_inflight;

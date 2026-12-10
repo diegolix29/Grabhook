@@ -6,12 +6,20 @@
 #include "hos.h"
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#ifndef HOOKSHOT_ENV_H   /* (env_on: the switches' one rule) */
-#include "../gpu/vk/compat/hookshot_env.h"
+#ifndef LONGSHOT_ENV_H   /* (env_on: the switches' one rule) */
+#include "../gpu/vk/compat/longshot_env.h"
 #endif
+
+/* rt/a64.h: an import stub's (gen/imports.c), an import of the game no HLE implements: the first call of each logged,
+   0 returned. The runtime's own, as the OS layer's other hooks are: a game module (RX_GAME_MODULE) has no weak
+   default of it (rt/a64_rt.c) and imports this one from the executable. */
+void a64_unimplemented(Ctx *A64_NOESC c, const char *sym, int *seen) {
+    if (!__atomic_exchange_n(seen, 1, __ATOMIC_RELAXED))
+        hos_log("[a64] unimplemented import %s (lr %#llx)", sym, (unsigned long long)c->x[30]);
+    c->x[0] = 0;
+}
 
 #define HOS_HOSTCALL_BASE 0x06000000ULL
 #define HOS_HOSTCALL_MAX 8192
@@ -74,11 +82,11 @@ static volatile LONG ring_pos;
 
 void hos_setjmp_return(Ctx *c, uint64_t target);   /* hos_setjmp.c: a longjmp's BR to a setjmp site */
 int a64_call_miss(Ctx *c, uint64_t target) {
-    hos_setjmp_return(c, target);   /* (hookshot; does not return when it is one) */
+    hos_setjmp_return(c, target);   /* (longshot; does not return when it is one) */
     if (!target) {
-        /* (hookshot) a callback table entry zeroed at run time: OoT's UpdateTextBoxTextureThread reaches its text release trampoline
+        /* (longshot) a callback table entry zeroed at run time: the game's UpdateTextBoxTextureThread reaches its text release trampoline
            with a null function pointer at the same cutscene point every session. 0 is never a real function; returning 1 turns the
-           tail call into a plain return. chrispository */
+           tail call into a plain return. chrispository, Longshot PR 55 */
         static volatile LONG logged;
         if (InterlockedIncrement(&logged) <= 8)
             hos_log("skipped an indirect call to 0 (lr %#llx, thread %s)", (unsigned long long)c->x[30], hos_thread_name(hos_self()));
@@ -110,7 +118,7 @@ int a64_call_miss(Ctx *c, uint64_t target) {
 
 /* HOS_HLE_STATS=1 (off by default): about every 5 s, how often each HLE function (hos.h's HLE) and each host call ran in
    the measured clock span, most called first: "hle: <total> calls of <n> functions in <elapsed> s", then "<count> <name>;"
-   (HLE functions by their full mangled name). scripts/cpu_report.py --calls reads them. HLE functions called from host
+   (HLE functions by their full mangled name). scripts/perf.py cpu --calls reads them. HLE functions called from host
    code (one HLE function calling another) count too; the sdk's NVN exports count as their host call (nvn2_dispatch). */
 int hos_hle_stats;
 static HleCount *volatile hos_hle_list;
@@ -180,65 +188,33 @@ void hos_hle_stats_start(void) {
     CloseHandle(thread);
 }
 
-/* Call guest code from inside a host function (an HLE handler), with up to four arguments, on the current guest
-   stack. The guest callee keeps the AArch64 callee-saved registers; LR is restored here. Returns x0. */
-uint64_t hos_call_guest(Ctx *c, uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
-    uint64_t lr = c->x[30];
-    c->x[0] = a0; c->x[1] = a1; c->x[2] = a2; c->x[3] = a3;
-    c->x[30] = 0;
-    a64_icall(c, fn);
-    c->x[30] = lr;
-    return c->x[0];
-}
-
-/* The current guest thread's register x<i> (0..30), 0 with no guest thread: for host code without the context's type */
-uint64_t hos_guest_x(int i) {
-    Ctx *c = hos_ctx();
-    return c && i >= 0 && i < 31 ? c->x[i] : 0;
-}
-
-/* hos_call_guest on the current guest thread from a hook in the middle of guest code: every register (x0..x30, the vector
-   registers, NZCV) comes back as it was, so the code hooked goes on as if nothing ran. Returns the callee's x0, 0 with no
-   guest thread */
-uint64_t hos_call_guest_kept(uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
-    Ctx *c = hos_ctx();
-    if (!c) return 0;
-    uint64_t x[31], v[32][2];
-    const uint8_t f[4] = {c->n, c->z, c->c, c->v};
-    memcpy(x, c->x, sizeof x);
-    memcpy(v, c->vreg, sizeof v);
-    const uint64_t r = hos_call_guest(c, fn, a0, a1, a2, a3);
-    memcpy(c->x, x, sizeof x);
-    memcpy(c->vreg, v, sizeof v);
-    c->n = f[0], c->z = f[1], c->c = f[2], c->v = f[3];
-    return r;
-}
-
-/* One text box's picture at a time (f_80e6e0e0): UpdateTextBoxTextureThread's job calls it through hos_text_picture_thread
-   (nx2/oot_patches.py patch_text_picture), and host/prompts.c's shown_picture holds the same lock for its own call of it, so
-   the hint bars' picture after a change of the prompts never runs while that thread makes a picture. The draw's own calls
-   (boxes it makes the pictures of itself) are not in it */
-static SRWLOCK text_picture_lock = SRWLOCK_INIT;
-void hos_text_picture_lock(void) { AcquireSRWLockExclusive(&text_picture_lock); }
-void hos_text_picture_unlock(void) { ReleaseSRWLockExclusive(&text_picture_lock); }
-void hos_text_picture_thread(Ctx *c) {
-    AcquireSRWLockExclusive(&text_picture_lock);
-    a64_icall(c, 0x80e6e0e0ull);
-    ReleaseSRWLockExclusive(&text_picture_lock);
-}
-
 /* HOS_HOSTCALL_STATS=1: at exit, how often each host call ran (the NVN surface a game really uses). */
-void hos_hostcall_stats(void) {
-    if (!env_on("HOS_HOSTCALL_STATS")) return;
-    fprintf(stderr, "[hos] host calls:\n");
-    for (LONG i = 0; i < ncalls; i++) fprintf(stderr, "  %10ld  %s\n", calls[i].calls, calls[i].name);
+static void hostcall_stats(void (*line)(const char *, ...)) {
+    line("[hos] host calls:\n");
+    for (LONG i = 0; i < ncalls; i++) line("  %10ld  %s\n", calls[i].calls, calls[i].name);
     LONG end = ring_pos, start = end > RING ? end - RING : 0;
-    fprintf(stderr, "[hos] last %ld host calls (oldest first): thread, call(x0, x1, x2, x3) lr\n", end - start);
+    line("[hos] last %ld host calls (oldest first): thread, call(x0, x1, x2, x3) lr\n", end - start);
     for (LONG k = start; k < end; k++) {
         Recent *r = &ring[k & (RING - 1)];
-        fprintf(stderr, "  %6u %s(%#llx, %#llx, %#llx, %#llx) lr %#llx\n", r->thread, calls[r->call].name,
-                (unsigned long long)r->x[0], (unsigned long long)r->x[1], (unsigned long long)r->x[2],
-                (unsigned long long)r->x[3], (unsigned long long)r->lr);
+        line("  %6u %s(%#llx, %#llx, %#llx, %#llx) lr %#llx\n", r->thread, calls[r->call].name,
+             (unsigned long long)r->x[0], (unsigned long long)r->x[1], (unsigned long long)r->x[2],
+             (unsigned long long)r->x[3], (unsigned long long)r->lr);
     }
+}
+
+static void hostcall_stats_stderr(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+}
+
+void hos_hostcall_stats(void) {
+    if (!env_on("HOS_HOSTCALL_STATS")) return;
+    hostcall_stats(hostcall_stats_stderr);
     fflush(stderr);
+}
+
+void hos_hostcall_crash_stats(void) {
+    if (env_on("HOS_HOSTCALL_STATS")) hostcall_stats(hos_log_crash_printf);
 }

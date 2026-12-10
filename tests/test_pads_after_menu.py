@@ -13,11 +13,13 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/area_settings.py: python -I leaves this folder off the path)
+from area_settings import HOS_SETTING_C   # noqa: E402
 
 RUN_ALL_ARGS = ["--cc", "gcc"]
 
 ROOT = Path(__file__).resolve().parents[1]
-ENV_ON_H = str(ROOT / "gpu" / "vk" / "compat" / "hookshot_env.h")
+ENV_ON_H = str(ROOT / "gpu" / "vk" / "compat" / "longshot_env.h")
 
 
 def block(text, marker):
@@ -29,6 +31,11 @@ def block(text, marker):
         end += 1
     return text[start:end]
 
+
+# (read_input's pad block keeps the pads' right stick for Invert aiming, #1084: tests/test_aim_invert.py checks it)
+AIM_STUB = r"""static int32_t pad_aim[2];   /* (Invert aiming's record of the pads' right stick, #1084: test_aim_invert.py) */
+static void pads_stick_in(int32_t stick[4], const int32_t ps[4]);
+"""
 
 PRELUDE = r"""#include <stdint.h>
 #include <stdio.h>
@@ -71,16 +78,25 @@ static void hos_log(const char *format, ...) { (void)format; }
 static int64_t now_ns = 1000000000LL;
 static int64_t hos_now_ns(void) { return now_ns; }
 static int menu_open;
-int rx_option(int id, int otherwise) { return id == 1 ? menu_open : id == 11 || id == 16 || id == 17 ? 0 : otherwise; }
+int setting_value(const char *field, int otherwise) {
+    return !strcmp(field, "input_held") ? menu_open
+         : !strcmp(field, "stick_dead_zone") || !strcmp(field, "invert_camera_x") || !strcmp(field, "invert_camera_y") ? 0
+         : otherwise;
+}
 static uint64_t pads_down;      /* (by position, 1 << HOS_PAD_*: every pad SDL has, merged as pad_sdl.c merges them) */
 static int32_t pads_stick[4];
-int hos_sdl_pads(uint64_t *buttons, int32_t stick[4]) { *buttons |= pads_down; memcpy(stick, pads_stick, sizeof pads_stick); return 2; }
+int hos_sdl_pads(uint64_t *buttons, int32_t stick[4], int *deck_builtin_input) { (void)deck_builtin_input; *buttons |= pads_down; memcpy(stick, pads_stick, sizeof pads_stick); return 2; }
 static void player_used(void) {}
 static void binds_load(void) {}
-static SRWLOCK pad_bind_lock = SRWLOCK_INIT;
-static int pad_bind[HOS_SW_N][2];
+static void binds_fresh(void) {}
+static int pad_bind[HOS_KEY_N][2] = {[HOS_KEY_TOGGLE_HUD] = {-1, -1}};
+static int sampled_pad(int i, int k) { return pad_bind[i][k]; }
+static LONG hud_bind_generation;
 static uint64_t oc_consumed_pads;
-"""
+static volatile LONG pad_count_now;
+static int sprint_now;   /* (Sprint's gamepad input, read with the pads: tests/test_sprint.py) */
+static int sprint_read(void) { return sprint_now; }
+""" + AIM_STUB
 
 MAIN = r"""
 /* one read of the game's: what the pads give it */
@@ -88,6 +104,7 @@ static uint64_t game(int32_t stick[4]) {
     now_ns += 16000000;   /* (past pads_read's 2 ms cache) */
     uint64_t buttons = 0;
     memset(stick, 0, 4 * sizeof *stick);
+    sprint_now = 0;   /* read_input clears the sampled state before its pad block */
     game_pads(&buttons, stick);
     return buttons;
 }
@@ -100,6 +117,18 @@ int main(void) {
     CHECK(game(s) == 0);
     pads_down = PAD(SOUTH); CHECK(game(s) == SW(B));   /* (by position: the bottom face button is the Switch's B) */
     pads_down = 0; CHECK(game(s) == 0);
+
+    /* Sprint held through closing the menu waits for release, even while moving. */
+    pad_bind[HOS_SW_LS][0] = -1;   /* the automatic layout moved L3 from LS to Sprint */
+    pad_bind[HOS_KEY_SPRINT][0] = HOS_PAD_LSTICK;
+    pad_bind[HOS_KEY_SPRINT][1] = -1;
+    menu_open = 1; pads_down = PAD(LSTICK); pads_stick[0] = 30000; CHECK(game(s) == 0);
+    menu_open = 0; CHECK(game(s) == 0 && sprint_now == 0 && s[0] == 30000);
+    CHECK(game(s) == 0 && sprint_now == 0);
+    pads_down = 0; CHECK(game(s) == 0 && sprint_now == 0);
+    /* (#2038: the left stick's press is SPRINT_PAD | SPRINT_L3, so L3 is told from another pad button) */
+    pads_down = PAD(LSTICK); CHECK(game(s) == 0 && sprint_now == (SPRINT_PAD | SPRINT_L3));
+    pads_down = 0; pads_stick[0] = 0; CHECK(game(s) == 0);
 
     /* A trigger that stays down through the menu (worn, or past its rest), the menu closed with East (A) */
     menu_open = 1;
@@ -141,23 +170,35 @@ def main():
     a = p.parse_args()
     hid = (ROOT / "host" / "nn_hid.c").read_text(encoding="utf-8")
     api = (ROOT / "gpu" / "vk" / "vk_api.h").read_text(encoding="utf-8")
-    # (pads_merge: read_input's pads, in front and behind other windows alike, each input the menu had waiting until let go)
-    merge = block(hid, "static int pads_merge(")
+    read = block(hid, "static void read_input(")
+    pads = block(read, "{   /* (longshot) while the Insert menu is open the pads are its own")
     state = hid[hid.index("static volatile LONG pad_raw_now;"):hid.index("uint32_t hos_pad_raw(")]
+    # (#1563) pads_read also reports how many controllers are connected: the Keyboard row's Auto reads it
+    state = "static volatile LONG pad_count_now;\n" + state
     code = "\n".join((
         block(api, "enum { HOS_SW_A") + ";", block(api, "enum { HOS_PAD_SOUTH") + ";",
-        # (a touchpad of its own past the pads' list where it has one; Hookshot's is in HOS_PAD_SOUTH's list)
-        (lambda m: m.group(0) if m else "")(re.search(r"^enum \{ HOS_PAD_TOUCHPAD = \d+ \};", api, re.M)),
-        PRELUDE,
-        block(hid, "static const signed char pad_default[HOS_SW_N] =") + ";",
-        block(hid, "static void stick_max("), block(hid, "static uint64_t bound_pad_buttons("), state,
+        block(api, "enum { HOS_KEY_MOVE_UP") + ";",
+        re.search(r"^enum \{ HOS_PAD_TOUCHPAD = \d+ \};", api, re.M).group(0),
+        # (#2038 added SPRINT_L3: the test's hand-copied enum had only SPRINT_PAD, so the cut pad_sprint_down did not
+        #  compile. Cut nn_hid.c's own, as the HOS_ ones come from vk_api.h, so the next constant cannot drift again)
+        block(hid, "enum { SPRINT_KEY = 1") + ";",
+        PRELUDE, HOS_SETTING_C,   # (#2434: the host reads the game's snapshot by field)
+        "static const signed char pad_default[HOS_SW_N] = {1, 0, 3, 2, 7, 8, 9, 10, 15, 16, 6, 4, 13, 11, 14, 12};",
+        block(hid, "static void stick_max("), block(hid, "static void pads_stick_in("), block(hid, "static uint64_t hud_pad_mask("),
+        block(hid, "static uint64_t bound_pad_buttons("), state,
+        block(hid, "static int pad_sprint_down("),
         block(hid, "void hos_filter_stick("),
+        # (the Stick range row's scaling, which xinput_poll, the XInput thread's read, calls after the dead zone: the
+        # game's snapshot by field, HOS_SETTING(stick_range, ...), which answers with its default, 100, changing nothing)
+        "static volatile LONG pad_left_raw[2];", block(hid, "void hos_stick_range("),
         # (the XInput code before pads_read: its thread and its reading; never started here, SDL has the pads)
-        hid[hid.index("static volatile int xinput_pads_now;"):hid.index("static void pads_read(")],
+        hid[hid.index("static volatile LONG xinput_pads_now;"):hid.index("static void pads_read(")],
         block(hid, "static void pads_read("),
-        merge, "static void game_pads(uint64_t *buttons, int32_t stick[4]) { (void)pads_merge(buttons, stick, NULL); }",
+        # (read_input's `down`, the buttons down at this read, which the cut block fills for the player's input check below it;
+        #  deck_builtin_input is read_input's local the cut block passes to pads_read)
+        "static void game_pads(uint64_t *buttons, int32_t stick[4]) {\n    uint64_t down = 0;\n    int deck_builtin_input = 0;\n    (void)deck_builtin_input;\n    " + pads + "\n    (void)down;\n}",
         MAIN))
-    with tempfile.TemporaryDirectory(prefix="hookshot-pads-after-menu-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="longshot-pads-after-menu-") as tmp:
         src = Path(tmp) / "t.c"
         src.write_text(code, encoding="utf-8")
         exe = Path(tmp) / "t.exe"

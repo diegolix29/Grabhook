@@ -8,7 +8,7 @@
 //
 // The keys pipeline_key() makes are kept on players' disks (the pipeline state list, the predicted keys, the notes): a change
 // to mix() or to what pipeline_key() mixes, or in which order, makes every one of them a key nothing asks for.
-// tests/test_pipeline_key_values.py holds keys worked out apart from this file; nx2/bake.py restates the chain in Python.
+// tests/test_pipeline_key_values.py holds keys worked out apart from this file.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -160,11 +160,10 @@ struct KeyInputs {
     // (what the device sets as dynamic state is not in the key)
     bool eds3_blend = false, eds3_polygon = false, eds3_clamp = false, eds3_a2c = false;
 };
-/// A graphics pipeline's key from a seed of the caller's (hookshot: the ledger's is the program's fingerprint, vk_draw.cpp
-/// pipeline_key_from); pipeline_key's seed is the program's key and variant. 0: more colour targets than a pipeline has
-inline uint64_t pipeline_key_seeded(const KeyInputs& k, uint64_t seed) {
-    if (k.n < 0 || k.n > 8) return 0;   // (hookshot: at most 8 colour targets)
-    uint64_t key = mix(seed, k.topo_class << 8 | k.samples);
+/// A graphics pipeline's key: what is baked into it (the rest is dynamic state). 0: more colour targets than a pipeline has
+inline uint64_t pipeline_key(const KeyInputs& k) {
+    if (k.n < 0 || k.n > 8) return 0;   // (longshot: at most 8 colour targets)
+    uint64_t key = mix(mix(k.prog, k.variant), k.topo_class << 8 | k.samples);
     if (k.vertex_input) {
         for (int i = 0; i < 16; i++)
             if (k.loads >> i & 1) key = mix(key, k.vattr[i] << 8 | (i < k.nvattr));
@@ -181,8 +180,6 @@ inline uint64_t pipeline_key_seeded(const KeyInputs& k, uint64_t seed) {
     if (!k.eds3_a2c) key = mix(key, k.a2c);
     return key;
 }
-/// A graphics pipeline's key: what is baked into it (the rest is dynamic state). 0: more colour targets than a pipeline has
-inline uint64_t pipeline_key(const KeyInputs& k) { return pipeline_key_seeded(k, mix(k.prog, k.variant)); }
 
 /// What a graphics pipeline was built from, so the next draw of the same material does not hash it again
 inline bool pipe_same(uint64_t prog, uint64_t variant, int topo, uint32_t samples, int n, uint32_t depth, const uint32_t* formats,
@@ -222,6 +219,11 @@ inline void desc_counts_unpack(uint64_t packed, size_t* nbuf, size_t* nimg, size
     *nbuf = (size_t)(packed & kMask), *nimg = (size_t)(packed >> 21 & kMask), *nview = (size_t)(packed >> 42 & kMask);
 }
 
+/// How many words words_append gives w: its type and binding, then 3 a buffer, 2 an image, 1 a texel view
+inline size_t words_of(const VkWriteDescriptorSet& w) {
+    const size_t per = w.pBufferInfo ? 3 : w.pImageInfo ? 2 : w.pTexelBufferView ? 1 : 0;
+    return 1 + (size_t)w.descriptorCount * per;
+}
 /// A write's words appended to out (the words of the pushed state, a write after another): its type and binding, then its descriptors
 inline void words_append(const VkWriteDescriptorSet& w, std::vector<uint64_t>& out) {
     out.push_back((uint64_t)w.descriptorType << 32 | w.dstBinding);
@@ -237,11 +239,33 @@ inline void words_append(const VkWriteDescriptorSet& w, std::vector<uint64_t>& o
         }
     }
 }
+/// words_append's words of n writes, one write after another, and where each write's words begin: out sized once and filled,
+/// where words_append grows it a word at a time (RX_VK_PUSH_WORDS_BULK). A buffer's three words are its VkDescriptorBufferInfo's
+inline void words_store_all(const VkWriteDescriptorSet* w, size_t n, std::vector<uint64_t>& out, std::vector<uint32_t>& at) {
+    static_assert(sizeof(VkDescriptorBufferInfo) == 3 * sizeof(uint64_t) && offsetof(VkDescriptorBufferInfo, offset) == 8 &&
+                  offsetof(VkDescriptorBufferInfo, range) == 16 && sizeof(VkBuffer) == 8 && sizeof(VkBufferView) == 8);
+    size_t total = 0;
+    for (size_t i = 0; i < n; i++) total += words_of(w[i]);
+    out.resize(total), at.resize(n);
+    uint64_t* o = out.data();
+    for (size_t i = 0; i < n; i++) {
+        const VkWriteDescriptorSet& x = w[i];
+        const uint32_t c = x.descriptorCount;
+        at[i] = (uint32_t)(o - out.data());
+        *o++ = (uint64_t)x.descriptorType << 32 | x.dstBinding;
+        if (x.pBufferInfo) {
+            std::memcpy(o, x.pBufferInfo, (size_t)c * sizeof *x.pBufferInfo), o += (size_t)c * 3;
+        } else if (x.pImageInfo) {
+            for (uint32_t k = 0; k < c; k++) *o++ = (uint64_t)x.pImageInfo[k].sampler, *o++ = (uint64_t)x.pImageInfo[k].imageView;
+        } else if (x.pTexelBufferView) {
+            std::memcpy(o, x.pTexelBufferView, (size_t)c * sizeof *x.pTexelBufferView), o += c;
+        }
+    }
+}
 /// Whether the words in [o, end) are words_append's of w (1), or not (0: they are after the call). -1: w is not the write they were made for
 /// (its words do not fill them exactly), and nothing was touched
 inline int words_same_store(const VkWriteDescriptorSet& w, uint64_t* o, const uint64_t* end) {
-    const size_t per = w.pBufferInfo ? 3 : w.pImageInfo ? 2 : w.pTexelBufferView ? 1 : 0;
-    if ((size_t)(end - o) != 1 + (size_t)w.descriptorCount * per) return -1;
+    if ((size_t)(end - o) != words_of(w)) return -1;
     bool same = true;
     auto put = [&](uint64_t v) {
         same &= *o == v;
@@ -300,7 +324,7 @@ inline bool vertex_set_same(uint64_t stamp, const uint64_t* addr, const uint64_t
     }
     return true;
 }
-/// (hookshot) The vertex bindings that differ from the ones last bound on this command buffer: first..first+count, count 0
+/// (longshot) The vertex bindings that differ from the ones last bound on this command buffer: first..first+count, count 0
 /// when none does. Only those are bound again: the driver takes every binding it is handed, and all 16 were handed to it
 /// whenever one stream changed, the unused ones with the zero buffer again (1.1 % of the replay thread on a Steam Deck,
 /// in the driver). Nothing bound on this command buffer yet (valid false): all 16

@@ -8,7 +8,7 @@
 
 namespace Shader::Ampere {
 constexpr u64 NativeAddressMapMagic = 0x50414d4e4544454eULL;
-// (hookshot) The most native instructions a program may have: as gpu/vk/eden's copy of this file says
+// (longshot) The most native instructions a program may have: as gpu/vk/eden's copy of this file says
 constexpr u32 MaximumNativeInstructions = (16u << 20) / 16;
 inline bool HasNativeAddressMap(std::span<const u64> code) {
     return code.size() >= 2 && code.back() == NativeAddressMapMagic;

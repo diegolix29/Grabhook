@@ -129,7 +129,7 @@ def main():
     calls += "using Call = void (*)(Program&, VkComputePipelineCreateInfo&);\n"
     calls += "const Call calls[] = {%s};\n" % ", ".join("call_%d" % i for i in range(len(lines)))
     fixture = HEAD + helper + pin + "\n" + calls + CASES
-    with tempfile.TemporaryDirectory(prefix="hookshot-subgroup-pin-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="longshot-subgroup-pin-") as tmp:
         cpp, exe = Path(tmp) / "fixture.cpp", Path(tmp) / "fixture.exe"
         cpp.write_text(fixture, encoding="utf-8")
         subprocess.run([args.cxx, "-std=c++20", str(cpp), "-o", str(exe)], check=True, timeout=120)

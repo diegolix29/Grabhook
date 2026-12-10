@@ -14,17 +14,17 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
-#include "bank_write.h"
 #include "vk_internal.h"
 #include "vk_state.h"
-#ifndef HOOKSHOT_ENV_H   // (env_on: the switches' one rule)
-#include "hookshot_env.h"
+#ifndef LONGSHOT_ENV_H   // (env_on: the switches' one rule)
+#include "longshot_env.h"
 #endif
 
 namespace mkwvk {
-// (hookshot) the seed's compute programs (vk_shader.cpp seed_program) have no bound program to read their layout from. Translated
+// (longshot) the seed's compute programs (vk_shader.cpp seed_program) have no bound program to read their layout from. Translated
 // with Maxwell's table instead, one kept the right key and the wrong storage buffers, and play would have used it as it was
 thread_local const uint8_t* seed_cs_control = nullptr;
+int kept_control(uint64_t serial, uint16_t stage, uint8_t* ctl);   // (vk_shader.cpp: a released program's kept control section)
 namespace {
 
 struct TexReg {
@@ -52,16 +52,16 @@ std::atomic<uint64_t> samp_gen{1};  // (bumped when a sampler registration's con
 // as checked, and keep it under the new reg_gen: nothing would make it look again until the next registration.
 constexpr int kSlotVersions = 1 << 20;
 std::unique_ptr<std::atomic<uint32_t>[]> slot_versions{new std::atomic<uint32_t>[kSlotVersions]()};
-// (hookshot, RX_VK_SAMPLER_CACHE: the same for sampler ids, so what a sampler id resolves to can be cached and checked
+// (longshot, RX_VK_SAMPLER_CACHE: the same for sampler ids, so what a sampler id resolves to can be cached and checked
 // without taking reg_mu, and descriptor reuse can tell that a sampler was registered anew)
 constexpr int kSampVersions = 1 << 12;
 std::unique_ptr<std::atomic<uint32_t>[]> samp_versions{new std::atomic<uint32_t>[kSampVersions]()};
 
 // NVN2 compute's c0: the workgroup counts at 0, then the uniform buffer table, the storage buffer table, texture
 // handles and image handles, as many slots of each as the control section says (+0xb1, +0xb2, +0xb3, +0xb6)
-// (hookshot) with push constants first, right after the counts: +0xa9 is their size in words (OoT's NV12 -> RGBA
+// (longshot) with push constants first, right after the counts: +0xa9 is their size in words (the game's NV12 -> RGBA
 // shader: 15, reading 0x10..0x4b; its upscaler's last pass: 21), the area rounded to 16 bytes; +0xba is the whole
-// bank's size (0x10 + push area + the tables), which this matches for every program OoT dispatches.
+// bank's size (0x10 + push area + the tables), which this matches for every program the game dispatches.
 struct CsLayout {
     uint32_t ubo = 0, ssbo = 0, tex = 0, img = 0, push = 0;
     uint32_t ubo_at() const { return 0x10 + push; }
@@ -76,14 +76,16 @@ CsLayout cs_layout_of(const uint8_t* c) {   // (c: the control section from +0x5
     l.push = ((uint32_t)c[0xa9 - 0x58] * 4 + 15) & ~15u;
     return l;
 }
+std::mutex cs_mu;   // (cs_layout's layouts by program serial; a kept program's let go at the replay's turn for its release)
+std::unordered_map<uint64_t, CsLayout> cs_by_serial;
 CsLayout cs_layout(const NvnState& s) {
     if (seed_cs_control) return cs_layout_of(seed_cs_control + 0x58);
-    static std::mutex mu;
-    static std::unordered_map<uint64_t, CsLayout> by_serial;
-    std::lock_guard lk(mu);
-    if (auto it = by_serial.find(s.prog.serial); it != by_serial.end()) return it->second;
+    std::lock_guard lk(cs_mu);
+    if (auto it = cs_by_serial.find(s.prog.serial); it != cs_by_serial.end()) return it->second;
     CsLayout l;
-    for (uint32_t i = 0; i < s.prog.nstage && i < 6; i++) {
+    uint8_t kc[0xd8];   // (released after a recording bound it: the control section read at the release, as its code)
+    int kept = kept_control(s.prog.serial, 5, kc);
+    for (uint32_t i = 0; kept < 0 && i < s.prog.nstage && i < 6; i++) {
         uint8_t c[0x60];
         uint32_t magic = 0;
         uint16_t st = 0;
@@ -92,7 +94,7 @@ CsLayout cs_layout(const NvnState& s) {
         host->gpu_read(s.prog.sd[i].control + 0x56, &st, 2);
         if (magic != 0x98761234 || st != 5) continue;
         l = cs_layout_of(c);
-        static const bool log_cs = env_on("RX_VK_LOG_CS");   // (hookshot) the control bytes 0xb0..0xbf
+        static const bool log_cs = env_on("RX_VK_LOG_CS");   // (longshot) the control bytes 0xb0..0xbf
         if (log_cs) {
             char hex[700];
             int k = 0;
@@ -104,12 +106,22 @@ CsLayout cs_layout(const NvnState& s) {
         }
         break;
     }
-    if (by_serial.size() > 4096) by_serial.clear();
-    by_serial[s.prog.serial] = l;
+    if (kept < 0) kept = kept_control(s.prog.serial, 5, kc);   // (released during that read: the release's bytes)
+    if (kept >= 0) l = kept ? cs_layout_of(kc + 0x58) : CsLayout{};
+    if (cs_by_serial.size() > 4096) cs_by_serial.clear();
+    cs_by_serial[s.prog.serial] = l;
     return l;
 }
 
 } // namespace
+
+/// (longshot) A kept program's layout let go, at the replay's turn for its release (vk_shader.cpp's program_released): a look
+/// before that turn found the release's bytes, or a live read of a control section the game wrote before the release; from
+/// that turn on, a dispatch runs the code kept_control gives the control section of
+void cs_layout_forget(uint64_t serial) {
+    std::lock_guard lk(cs_mu);
+    cs_by_serial.erase(serial);
+}
 
 /// (EvilOOT) where the bound compute program's storage buffer table is in c0, and how many slots it has (vk_shader.cpp gives
 /// them to the translator: Eden's Maxwell layout had it at 0x310, NVN2 compute right after the uniform buffer table)
@@ -120,11 +132,11 @@ uint32_t compute_ssbo_table(const NvnState& s, uint32_t* count, uint32_t* layout
     return l.ssbo_at();
 }
 
-/// (hookshot, #940) For the seed's compute programs (vk_shader.cpp seed_compute), whether c0+offset holds a buffer's address in play:
+/// (longshot) For the seed's compute programs (vk_shader.cpp seed_compute), whether c0+offset holds a buffer's address in play:
 /// the address word of an entry of the uniform or storage buffer table its control section lays out. Nothing is bound before the
 /// game, so the storage buffer pass's port (EDEN_NX2_GM_LEGACY=0), which binds an access to a pointer only when that pointer is
-/// mapped (Env::IsCbufStorageBufferPointer), found none and left every access to the run-time search, under the key play then used
-/// the program by. Answered from the layout, the prepared program comes out as play translates it
+/// mapped (Env::IsCbufStorageBufferPointer), would find none and leave every access to the run-time search, under the key play then
+/// uses the program by. Answered from the layout, the prepared program comes out as play translates it
 bool seed_cs_buffer_word(uint32_t offset) {
     if (!seed_cs_control || (offset & 15)) return false;
     const CsLayout l = cs_layout_of(seed_cs_control + 0x58);
@@ -138,8 +150,7 @@ const void* descriptor_ok(const void* p, size_t n) {
     if (q >= base && q + n <= base + host->guest_size()) return p;
     // (the host's own copies: registrations made before the renderer started, kept by host/rx_backend.c. A registration's
     // pointer is a host pointer, never a GPU address: asked as one (host->gpu_ptr), a heap address between 16 MB and 512 GB,
-    // as Windows gives them, named guest memory, and the registration was copied from there, all zero: the game's sampler
-    // 258 filtered nearest and texture slot 0x102 had no image, issue 1117's blocky halos)
+    // as Windows gives them, names guest memory, and the registration would be copied from there, all zero: blocky halos)
     MEMORY_BASIC_INFORMATION mi{};
     if (VirtualQuery(p, &mi, sizeof mi) == sizeof mi && mi.State == MEM_COMMIT &&
         (mi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY)) && !(mi.Protect & PAGE_GUARD) &&
@@ -213,7 +224,7 @@ void register_sampler_copy(int id, const nvn_samp_par& par) {
     samp_regs[id].p = *p;
     samp_regs[id].ok = true;
     if (!same) samp_gen.fetch_add(1, std::memory_order_acq_rel);
-    samp_versions[id].fetch_add(1, std::memory_order_acq_rel);   // (hookshot: caches of what an id resolves to check this)
+    samp_versions[id].fetch_add(1, std::memory_order_acq_rel);   // (longshot: caches of what an id resolves to check this)
 }
 uint32_t sampler_slot_version(int id) {
     return id >= 0 && id < kSampVersions ? samp_versions[id].load(std::memory_order_acquire) : 0;
@@ -254,7 +265,7 @@ void driver_bank(const NvnState& s, int bank, int stage, uint8_t d[0xA00]) {
     }
 }
 
-// (hookshot) What task and mesh programs read through pointers: the words of their small storage buffers that are GPU addresses
+// (longshot) What task and mesh programs read through pointers: the words of their small storage buffers that are GPU addresses
 // outside every binding, gathered into up to three regions of one pool each. c0 from 0x880 (after the mesh table, which nothing else
 // uses) gives them to the programs as a table of storage buffers (translate_program.cpp AddGlobalTables). Without it those reads
 // gave 0: skinned and instanced models lost their bones and collapsed into spikes.
@@ -291,9 +302,9 @@ const PointerEntry* pointer_table(const NvnState& s, int stage) {
     std::sort(found, found + n);
     uint32_t regions = 0;
     if (stage == 5 || stage == 6 || stage == 7) {   // (EvilOOT) compute, task and mesh: whole pools
-        // (mesh programs too: once OoT's foliage draws were given work they read their instances through the same kind of
+        // (mesh programs too: once the game's foliage draws were given work they read their instances through the same kind of
         // pointers, and with 1 MB regions every primitive was clipped away: positions read as 0)
-        // OoT's culling passes follow pointers found in their records into lists that hold more pointers, spread over one
+        // The game's culling passes follow pointers found in their records into lists that hold more pointers, spread over one
         // ~100 MB pool: regions of 1 MB past the first pointers missed them, the reads gave 0 and every object was culled.
         // The pools that hold the pointers are bound whole (read by the shader's search; GPU-only, never copied back, as
         // vk_draw.cpp binds the table), as far as a storage buffer reaches.
@@ -322,8 +333,7 @@ const PointerEntry* pointer_table(const NvnState& s, int stage) {
     return e;
 }
 
-// (the word-by-word fill, the reference of the native writer below: HL_UBO_WRITER=0 runs it alone, HL_UBO_WRITER_CHECK=1 beside it)
-static void driver_bank_fill_ref(const NvnState& s, int bank, int stage, uint8_t* d, uint32_t n) {
+void driver_bank_fill(const NvnState& s, int bank, int stage, uint8_t* d, uint32_t n) {
     std::memset(d, 0, n);
     if (stage < 0 || stage >= kNvnStages) return;
     auto put = [&](uint32_t off, uint32_t v) {
@@ -343,7 +353,7 @@ static void driver_bank_fill_ref(const NvnState& s, int bank, int stage, uint8_t
     if (stage == 5) {
         const CsLayout l = cs_layout(s);
         for (uint32_t i = 0; i < 3; i++) put(4 * i, s.grid[i]);
-        for (uint32_t o = 0; o + 4 <= l.push && 0x10 + o + 4 <= n; o += 4) {   // (hookshot) the push area
+        for (uint32_t o = 0; o + 4 <= l.push && 0x10 + o + 4 <= n; o += 4) {   // (longshot) the push area
             uint32_t v = 0;
             if (o + 4 <= s.cs_push_n) std::memcpy(&v, s.cs_push + o, 4);
             put(0x10 + o, v);
@@ -352,7 +362,7 @@ static void driver_bank_fill_ref(const NvnState& s, int bank, int stage, uint8_t
         for (uint32_t i = 0; i < std::min(l.ssbo, 16u); i++) entry(l.ssbo_at() + 16 * i, s.ssbo[5][i]);
         for (uint32_t i = 0; i < l.tex && l.tex_at() + 8 * i < n; i++) put(l.tex_at() + 8 * i, (uint32_t)s.tex[5][std::min(i, 127u)]);
         for (uint32_t i = 0; i < l.img && l.img_at() + 8 * i < n; i++) put(l.img_at() + 8 * i, (uint32_t)s.img[5][std::min(i, 31u)]);
-        // (EvilOOT) compute programs read through pointers kept in their small storage buffers too (OoT's culling passes:
+        // (EvilOOT) compute programs read through pointers kept in their small storage buffers too (the game's culling passes:
         // their object lists, reached through the setup pass's records): the same table as task and mesh programs get, at
         // 0x880, past the layout (translate_program.cpp AddGlobalTables gives it to compute programs whose layout ends before)
         if (l.end() <= kPointerTable && n > kPointerTable) {
@@ -377,59 +387,7 @@ static void driver_bank_fill_ref(const NvnState& s, int bank, int stage, uint8_t
     if (stage == 0) put(0x610, std::bit_cast<uint32_t>(2047.9375f));
 }
 
-// (Hookshot, HL_UBO_WRITER=1, default off) the banks of a graphics stage (c2; c0 of the stages with a storage buffer table and no pointer
-// table) written by bank_write.h in one pass. Compute (stage 5), task and mesh (6, 7: the pointer table) and stages without a table
-// stay on the word-by-word fill. HL_UBO_WRITER_CHECK=1 (implies the switch): both run, the bytes are compared, the calls compared
-// and the mismatches counted (the first ones logged, a line every 10 s)
-namespace {
-bool ubo_writer_handles(int bank, int stage) {
-    if (stage < 0 || stage >= kNvnStages) return false;
-    if (bank == 2) return true;
-    return bank == 0 && stage != 5 && stage != 6 && stage != 7;
-}
-void ubo_writer_fill(const NvnState& s, int bank, int stage, uint8_t* d, uint32_t n) {
-    if (bank == 2) return bankw::write_c2(s.tex[stage], s.samp[stage], s.img[stage], d, n);
-    static constexpr uint32_t kTable[kNvnStages] = {0x110, 0x510, 0x410, 0x210, 0x310, 0, 0x670, 0x770};
-    if (!kTable[stage]) return std::memset(d, 0, n), void();
-    bankw::write_c0(s.ssbo[stage], kTable[stage], stage == 0, d, n);
-}
-}  // namespace
-
-void driver_bank_fill(const NvnState& s, int bank, int stage, uint8_t* d, uint32_t n) {
-    static const bool check = env_on("HL_UBO_WRITER_CHECK");
-    static const bool on = check || env_on("HL_UBO_WRITER");
-    if (!on || !ubo_writer_handles(bank, stage)) {
-        driver_bank_fill_ref(s, bank, stage, d, n);
-        return;
-    }
-    static std::atomic<bool> announced{false};
-    if (!announced.exchange(true))
-        logf("hl ubo writer: the graphics stages' driver banks written natively%s (HL_UBO_WRITER=1)",
-             check ? ", checked against the word path (HL_UBO_WRITER_CHECK=1)" : "");
-    ubo_writer_fill(s, bank, stage, d, n);
-    if (!check) return;
-    static std::atomic<uint64_t> compared{0}, bad{0}, bytes{0}, last_log{0};
-    thread_local std::vector<uint8_t> ref;
-    ref.resize(n);
-    driver_bank_fill_ref(s, bank, stage, ref.data(), n);
-    compared++, bytes += n;
-    if (std::memcmp(ref.data(), d, n)) {
-        if (bad++ < 12) {
-            uint32_t at = 0;
-            while (ref[at] == d[at]) at++;
-            logf("hl ubo writer check: MISMATCH bank c%d stage %d n %u first at %#x: word path %#x, native %#x", bank, stage, n, at,
-                 *(const uint32_t*)(ref.data() + (at & ~3u)), *(const uint32_t*)(d + (at & ~3u)));
-        }
-    }
-    const uint64_t now = GetTickCount64();
-    uint64_t prev = last_log.load();
-    if (prev == 0) last_log.compare_exchange_strong(prev, now);
-    else if (now - prev >= 10000 && last_log.compare_exchange_strong(prev, now))
-        logf("hl ubo writer check: %llu bank fills compared (%llu bytes), %llu mismatches", (unsigned long long)compared.load(),
-             (unsigned long long)bytes.load(), (unsigned long long)bad.load());
-}
-
-/// (hookshot) the bound compute program's texture and image slot counts (its control section's)
+/// (longshot) the bound compute program's texture and image slot counts (its control section's)
 void cs_slot_counts(const NvnState& s, uint32_t* tex, uint32_t* img) {
     const CsLayout l = cs_layout(s);
     *tex = l.tex, *img = l.img;
@@ -454,7 +412,7 @@ uint32_t driver_bank_word(const NvnState& s, int bank, int stage, uint32_t offse
         auto entry = [&](const nvn_p_bind_buf& e, uint32_t in) -> uint32_t {
             return in == 0 ? lo(e.addr) : in == 4 ? hi(e.addr) : in == 8 ? (uint32_t)e.size : 0;
         };
-        if (offset < l.ubo_at()) {   // (hookshot) the push area
+        if (offset < l.ubo_at()) {   // (longshot) the push area
             uint32_t v = 0;
             if (offset - 0x10 + 4 <= s.cs_push_n) std::memcpy(&v, s.cs_push + (offset - 0x10), 4);
             return v;
@@ -475,7 +433,7 @@ uint32_t driver_bank_word(const NvnState& s, int bank, int stage, uint32_t offse
         return 0;
     }
     // (the storage buffer tables: 0x110 + 0x100 a hardware stage: vertex 0x110, tessellation control 0x210 and
-    // evaluation 0x310, geometry 0x410, fragment 0x510; NVN2's task and mesh stages at 0x670 and 0x770: OoT binds index 0 to
+    // evaluation 0x310, geometry 0x410, fragment 0x510; NVN2's task and mesh stages at 0x670 and 0x770: the game binds index 0 to
     // both and its programs read those addresses. Taken for slot 6 of tables at 0x610 and 0x710, every task program read a null
     // buffer, found nothing to draw and made no primitives: the door, the fences and all else drawn this way never showed)
     static constexpr uint32_t kSsboTable[kNvnStages] = {0x110, 0x510, 0x410, 0x210, 0x310, 0, 0x670, 0x770};

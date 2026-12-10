@@ -1,6 +1,6 @@
 """AMD's older Windows proprietary shader compiler (RDNA 1 and 2, RX 5000 and RX 6000) reassociates NoContraction
 OpFMul inside compute-fallback mesh stages even with DISABLE_OPTIMIZATION_BIT, causing grass blade tips to differ
-by 1 ULP between depth pre-pass and colour pass and flash white under EQUAL depth testing.
+by 1 ULP between depth pre-pass and colour pass and flash white under EQUAL depth testing (issues #1710, #1799, #1934).
 
 EmitFPMul32 works around this by emitting OpFma(a, b, -0.0f) when ctx.mesh_fallback, mesh_fallback_strict_fmul, and
 no_contraction are all true. This game-free check verifies:
@@ -21,8 +21,9 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from srccut import block  # noqa: E402
+import check_libs  # noqa: E402
 
-RUN_ALL_ARGS = ["--cxx", "{cxx}", "--headers", "{spirv_headers}"]
+RUN_ALL_ARGS = ["--cxx", "{cxx}", "--headers", "{spirv_headers}", "--lib", "{lib:sirit}"]
 
 ROOT = Path(__file__).resolve().parents[1]
 SPIRV = ROOT / "gpu" / "vk" / "eden" / "shader_recompiler" / "backend" / "spirv"
@@ -145,6 +146,7 @@ def check_wiring():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--headers", type=Path, required=True)
+    parser.add_argument("--lib", help="libsirit.a (tests/check_libs.py; built here when not given)")
     parser.add_argument("--cxx", default="g++")
     args = parser.parse_args()
 
@@ -162,7 +164,7 @@ def main():
         cpp.write_text(fixture, encoding="utf-8")
         r = subprocess.run(
             [args.cxx, "-std=c++20", "-O1", "-I" + str(sirit / "include"), "-I" + str(sirit / "src"),
-             "-I" + str(args.headers), str(cpp), *map(str, sorted((sirit / "src").rglob("*.cpp"))), "-o", str(exe)],
+             "-I" + str(args.headers), str(cpp), *check_libs.inputs("sirit", args.cxx, args.headers, given=args.lib), "-o", str(exe)],
             capture_output=True, text=True, timeout=600)
         if r.returncode:
             print(r.stdout + r.stderr)

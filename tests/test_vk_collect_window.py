@@ -131,11 +131,6 @@ const std::vector<std::pair<uint64_t, uint64_t>> captured{{8 << kPageShift, 16 <
 const std::vector<std::pair<uint64_t, uint64_t>>& capture_ranges_merged() { return captured; }
 void cap_view_bump() {}
 void shadow_written_collected(const uint32_t*, int64_t) {}
-// (RX_VK_CAP_ONLY_GPU, main's: off here, so no pool is new and no heap page is left out)
-int cap_only_gpu() { return 0; }
-bool cap_excl_hit(uint64_t, uint64_t) { return false; }
-void cap_born_take(std::vector<std::pair<uint64_t, uint64_t>>&) {}
-void memory_stamp(uint64_t, uint64_t) {}
 uint32_t early_check_collect_begin() { return 0; }   // (RX_VK_LOG_EARLY_CHECK off)
 void early_check_cpu_pages(const uint32_t*, int64_t, bool, uint32_t) {}
 @WALK@

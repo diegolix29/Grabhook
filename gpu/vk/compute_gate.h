@@ -1,12 +1,11 @@
-// (hookshot) How many of the GPU driver's compute compiles run at once (vk_draw.cpp cached_compute and prepare_run's
+// (longshot) How many of the GPU driver's compute compiles run at once (vk_draw.cpp cached_compute and prepare_run's
 // warm_compute: the shader preparation, the precompile, the mesh fallback's compute pipelines and play's own builds).
 //
-// The preparation ran one on every worker: half the CPUs in its first part, every CPU in the precompile. That is right
-// where a compile holds a few hundred MB (prepare_workers.h: 400-520 MB a worker on AMD's Windows driver). Mesa's Intel
-// driver held gigabytes for each of the game's large compute programs while every one was held to 32 lanes, and an
-// integrated GPU has no memory of its own to hold anything else in: on an i9-13900H with Iris Xe and 32 GB (20 threads,
-// Mesa 26.2.4) the process passed 24 GB of private memory and 7 GB of swap and Linux killed it, in the build's last step
-// and then at every start of the game (issue 496 is the same compiler in play: four at once froze an A750's PC).
+// One on every worker (half the CPUs in the preparation's first part, every CPU in the precompile) is right where a
+// compile holds a few hundred MB (prepare_workers.h: 400-520 MB a worker on AMD's Windows driver). Mesa's Intel driver
+// holds gigabytes for each of the game's large compute programs held to 32 lanes, and an integrated GPU has no memory of
+// its own to hold anything else in: on an Iris Xe PC with 32 GB the process passes 24 GB of private memory and 7 GB of
+// swap and Linux kills it. (Intel's Windows compiler is the same in play: four at once can freeze the PC.)
 //
 // With only the programs that see their lanes held to 32 (compute_pin.h), ordinary compiles there were measured one at
 // a time: 16a842f009aff538 (730 KB of SPIR-V) added 0.8-1 GB over 23-25 s; one at the lanes the driver chose added
@@ -32,10 +31,10 @@
 // freed memory back when it leaves (trims(), glibc's malloc_trim; nothing on other C libraries).
 //
 // On by default on Mesa's Intel driver, where it was measured, and on RADV with an integrated GPU, whose memory is the
-// system's, on a PC with under kRadvSmallRamMB of RAM (radv_by_memory): an AMD Radeon 760M PC with 12 GB and 2 GB of swap
-// (Mesa 25.2.8, 12 threads) was killed for memory at a game's first start, while it made the mesh fallback's compute
-// pipelines on every CPU (precompile_at_create). The Steam Deck (16 GB, about 14.5 GB of it the system's) and the 16 GB APUs
-// work on main and keep its rule: nobody has run the gate there. RADV weighs a compile by its phis, at twice what
+// system's, on a PC with under kRadvSmallRamMB of RAM (radv_by_memory): a Radeon 760M PC with 12 GB and 2 GB of swap is
+// killed for memory at a game's first start, while it makes the mesh fallback's compute pipelines on every CPU
+// (precompile_at_create). The Steam Deck (16 GB, about 14.5 GB of it the system's) and the 16 GB APUs work without the
+// gate and keep that rule: the gate is untested there. RADV weighs a compile by its phis, at twice what
 // fallback_size_policy.h measured, as the Intel weights are twice theirs: about 2.9 GB for the two stages of 80,000 phis on
 // GFX9 and later, under 700 MB for those up to 29,400 phis (both on discrete cards); the rest, far smaller, at twice what
 // Mesa's Intel compiler took for most of them, under 200 MB (weight_radv: kRadvBigMB, kRadvMidMB, kRadvMB). None of the three
@@ -106,20 +105,46 @@ struct CgroupMemory {
     uint64_t available_mb = kUnknownMB;
 };
 
+enum class CgroupRoom { Raw, ReclaimFileCache };
+
+/// Estimate what can be reclaimed without swap or writeback. Swap-backed shmem is on the anon LRUs.
+inline uint64_t cgroup_file_cache(const std::string& dir, uint64_t current) {
+    FILE* f = fopen((dir + "/memory.stat").c_str(), "r");
+    if (!f) return kUnknownMB;
+    char key[64];
+    unsigned long long bytes = 0;
+    uint64_t active = kUnknownMB, inactive = kUnknownMB, dirty = 0, writeback = 0;
+    while (fscanf(f, "%63s %llu", key, &bytes) == 2) {
+        if (!strcmp(key, "active_file")) active = bytes;
+        else if (!strcmp(key, "inactive_file")) inactive = bytes;
+        else if (!strcmp(key, "file_dirty")) dirty = bytes;
+        else if (!strcmp(key, "file_writeback")) writeback = bytes;
+    }
+    fclose(f);
+    if (active == kUnknownMB || inactive == kUnknownMB) return kUnknownMB;
+    uint64_t cache = std::min(active, current);
+    cache += std::min(inactive, current - cache);
+    cache -= std::min(dirty, cache);
+    return cache - std::min(writeback, cache);
+}
+
 /// A parent slice can impose a tighter limit or have less room than the leaf.
-inline CgroupMemory cgroup_memory(const char* membership = "/proc/self/cgroup", const char* mount = "/sys/fs/cgroup") {
+inline CgroupMemory cgroup_memory(const char* membership = "/proc/self/cgroup", const char* mount = "/sys/fs/cgroup",
+                                  CgroupRoom room = CgroupRoom::Raw) {
     CgroupMemory result;
-    std::string path;
+    char line[4096];
+    bool found = false;
     if (FILE* f = fopen(membership, "r")) {
-        char line[4096];
         while (fgets(line, sizeof line, f))
             if (!strncmp(line, "0::", 3)) {
-                path = line + 3;
-                while (!path.empty() && (path.back() == '\n' || path.back() == '\r')) path.pop_back();
+                found = true;
                 break;
             }
         fclose(f);
     }
+    if (!found) return result;
+    std::string path = line + 3;
+    while (!path.empty() && (path.back() == '\n' || path.back() == '\r')) path.pop_back();
     if (path.empty() || path[0] != '/') return result;
     // A namespace may expose a membership outside its root. Only the mounted root is visible then.
     if (path.find("/../") != std::string::npos || (path.size() >= 3 && path.compare(path.size() - 3, 3, "/..") == 0)) path = "/";
@@ -134,9 +159,17 @@ inline CgroupMemory cgroup_memory(const char* membership = "/proc/self/cgroup", 
         }
         if (read && max[0] >= '0' && max[0] <= '9') {
             result.limit_mb = std::min(result.limit_mb, cgroup_room_mb(max, 0));
+            bool have_current = false;
             if (FILE* f = fopen((dir + "/memory.current").c_str(), "r")) {
-                if (fscanf(f, "%llu", &current) == 1) result.available_mb = std::min(result.available_mb, cgroup_room_mb(max, current));
+                have_current = fscanf(f, "%llu", &current) == 1;
                 fclose(f);
+            }
+            if (have_current) {
+                const uint64_t cache = room == CgroupRoom::ReclaimFileCache ? cgroup_file_cache(dir, current) : 0;
+                if (cache != kUnknownMB) {
+                    current -= cache;
+                    result.available_mb = std::min(result.available_mb, cgroup_room_mb(max, current));
+                }
             }
         }
         if (path == "/") break;

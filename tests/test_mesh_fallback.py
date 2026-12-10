@@ -104,6 +104,19 @@ def main():
     if "spv::MemoryAccessMask::Aligned, 4U" not in block(mesh, "Id LoadWord(") or \
             "spv::MemoryAccessMask::Aligned, 4U" not in block(mesh, "void StoreWord("):
         raise SystemExit("the fallback's PhysicalStorageBuffer accesses do not say their alignment")
+    # (#1477 CS-1: packed4's four-word record vectors say 16, not 4: the emitter's word arithmetic lands every vector access
+    # at (records base + 16k) and fallback_buffers_of demands and checks 16 on the base itself, so the declaration's other
+    # half is pinned here too. The word helpers keep their 4: the packed4 tail lines' addresses are not multiples of 16.
+    # Flattened, so reflowing the arguments cannot break the pin)
+    mesh_flat = " ".join(mesh.split())
+    vec_load = " ".join(block(mesh, "Id LoadVec(").split())
+    vec_store = " ".join(block(mesh, "void StoreVec(").split())
+    if "spv::MemoryAccessMask::Aligned, 16U" not in vec_load or "spv::MemoryAccessMask::Aligned, 16U" not in vec_store:
+        raise SystemExit("the fallback's packed4 vector accesses do not say their 16-byte alignment")
+    if "spv::MemoryAccessMask::Aligned, 4U" in vec_load or "spv::MemoryAccessMask::Aligned, 4U" in vec_store:
+        raise SystemExit("the fallback's packed4 vector accesses still promise only 4")
+    if "Id LoadVec(" not in mesh_flat:
+        raise SystemExit("the fallback has no vector accessor to promise 16 on")
     epilogue = block(mesh, "void MeshFallbackEpilogue(")
     # (records are taken a primitive's corners at a time from one area, and the draw's vertex count is theirs: a slot's worst
     # case each was ~650 MB for the floor grass's ~13900 slots)
@@ -167,6 +180,28 @@ def main():
     draw = DRAW.read_text(encoding="utf-8")
     if "bool fallback_record(VkCommandBuffer cmd, Program& p, const DrawArgs& d)" not in draw:
         raise SystemExit("vk_draw.cpp has no fallback dispatch")
+    # (#1477 CS-1: the records allocation demands 16 and EVERY path that reuses a records base checks the address — each
+    # guard pinned on its own, because a count over the function lets one guard's removal hide behind the others (an
+    # unrelated shift-mask log elsewhere in the file counts '& 15)' too, so the whole-file count reads 4, not 3))
+    fb = " ".join(block(draw, "bool fallback_buffers_of(").split())
+    if "create_buffer(records_alloc, usage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, false, f.records, f.records_mem, &mapped, false, 16)" \
+            not in fb:
+        raise SystemExit("the fallback records allocation does not demand 16")
+    if "!(it->records_address & 15)" not in fb:
+        raise SystemExit("the reused records search does not check the address")
+    if "!(sets.back().records_address & 15)" not in fb:
+        raise SystemExit("sharing the last set's records does not check the address")
+    if "(f.records_address & 15)" not in fb:
+        raise SystemExit("the fresh records allocation does not reject a crooked address")
+    # (and the request itself travels on VMA's own per-buffer API: vmaCreateBufferWithAlignment exists in the pinned 3.3.0
+    # and raises the requirements' alignment before allocating. The first attempt's VmaAllocationCreateInfo::alignment
+    # does not exist at all (no machine compiles it); the pool detour was dropped too (duplicate address-flags pNext,
+    # init race with the parallel replay), so neither may come back quietly)
+    vma = " ".join(VMA.read_text(encoding="utf-8").split())
+    if "vmaCreateBufferWithAlignment(vma, &bi, &ai, min_align, &buffer, &allocation, &info)" not in vma:
+        raise SystemExit("the records' alignment request is not delivered through vmaCreateBufferWithAlignment")
+    if "VmaAllocationCreateInfo" in vma and "ai.alignment" in vma:
+        raise SystemExit("VmaAllocationCreateInfo has no alignment member in VMA 3.3.0; nothing compiles")
     if "vkCmdDispatchIndirect(cmd, mesh_conv_buf, mesh_conv_off);" not in draw:
         raise SystemExit("an indirect mesh draw does not dispatch from its converted arguments")
     if "batch.first_task += (uint32_t)batch.groups[0];" not in draw or \
@@ -175,7 +210,7 @@ def main():
         raise SystemExit("a task draw loses its direct or GPU-provided starting workgroup")
     if "if (p.fallback && d.mesh && !fallback_record(cmd, p, d)) {" not in draw:
         raise SystemExit("the fallback dispatches do not run before the pass")
-    if "vkCmdDrawIndirect(cmd, fallback_draw_records, 0, 1, sizeof(VkDrawIndirectCommand));" not in draw:
+    if "vkCmdDrawIndirect(cmd, fallback_draw_records, fallback_draw_offset, 1, sizeof(VkDrawIndirectCommand));" not in draw:
         raise SystemExit("the fallback is not drawn from the records' header as an indirect draw")
     if "fallback_payload_address" not in draw or "MESH_FALLBACK_PAYLOAD_PUSH_OFFSET" not in draw:
         raise SystemExit("the fallback's buffer addresses are not pushed")
@@ -255,7 +290,7 @@ def main():
         raise SystemExit("the precompile leaves the mesh fallback's compute pipelines to play")
     shader = _with_cache(ROOT / "gpu" / "vk" / "vk_shader.cpp")
     if "(fallbacks && (it->second[0].kind & 4))" not in block(shader, "size_t program_cache_load_some(") or \
-            "}, plan.all, true);" not in precompile:
+            "}, plan.all, true, programs_start_over);" not in precompile:
         raise SystemExit("the precompile loads only the mesh fallback programs play has drawn (white until compiled)")
     print("mesh shader fallback (compute records and a vertex stage) ok")
 

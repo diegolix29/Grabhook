@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 from srccut import block
 
-ENV_ON_H = ROOT / "gpu" / "vk" / "compat" / "hookshot_env.h"
+ENV_ON_H = ROOT / "gpu" / "vk" / "compat" / "longshot_env.h"
 
 FIXTURE = r'''#include <algorithm>
 #include <atomic>
@@ -61,7 +61,7 @@ FIXTURE = r'''#include <algorithm>
 typedef uint32_t VkFlags;
 enum VkImageType { VK_IMAGE_TYPE_2D = 1, VK_IMAGE_TYPE_3D = 2 };
 enum VkFormat { VK_FORMAT_D16_UNORM = 124 };
-enum VkImageLayout { VK_IMAGE_LAYOUT_GENERAL = 1 };
+enum VkImageLayout { VK_IMAGE_LAYOUT_GENERAL = 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL = 7 };
 enum : VkFlags { VK_IMAGE_ASPECT_COLOR_BIT = 1, VK_IMAGE_ASPECT_DEPTH_BIT = 2, VK_IMAGE_ASPECT_STENCIL_BIT = 4 };
 #define VK_REMAINING_MIP_LEVELS (~0U)
 #define VK_REMAINING_ARRAY_LAYERS (~0U)
@@ -83,10 +83,7 @@ struct Texture {
     VkFlags aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
     uint64_t gpu = 0;
     uint32_t width = 4096, height = 8192, nvn_format = 0x37;
-    int samples = 1;                            /* (main's: VK_SAMPLE_COUNT_1_BIT) */
-    uint64_t guest_size = 4096ull * 8192 * 2;   /* (main's: the storage the texture reads, a D16 4096 x 8192) */
 };
-enum { VK_SAMPLE_COUNT_1_BIT = 1 };
 using Ranges = std::vector<std::pair<uint64_t, uint64_t>>;
 static bool is_bc(VkFormat) { return false; }
 static bool is_astc(VkFormat) { return false; }
@@ -94,6 +91,10 @@ static bool memory_has_shadow(uint64_t, uint64_t) { return false; }
 static void texture_resident_flush(Texture*) {}
 static void helper_thread_start() {}   /* (a helper's start: on Linux, its thread's own nice value) */
 static VkCommandBuffer upload_cmd() { return nullptr; }
+struct Texture;
+struct UploadLayoutGuard {   /* (vk_texture.cpp: the clear's layout around it, no layouts here) */
+    UploadLayoutGuard(VkCommandBuffer, Texture*, VkImageLayout, bool) {}
+};
 static void checkpoint_mark(VkCommandBuffer, uint64_t, char) {}
 static void logf(const char* fmt, ...) {
     va_list ap;
@@ -158,8 +159,10 @@ int main(int argc, char** argv) {
     Texture tex;
     tex.gpu = at;
     const uint64_t before = backed(fd);
-    const bool zero = upload_all_zero(tex, total, nullptr, false);
+    bool checked = false;   /* (whether it looked at the storage at all: always here, a live 32 MB and more) */
+    const bool zero = upload_all_zero(tex, total, nullptr, false, checked);
     const uint64_t after = backed(fd);
+    CHECK(checked);
     std::printf("%s: %s, the memfd %llu KB backed before the check and %llu KB after\n", mode.c_str(),
                 zero ? "all zero" : "not all zero", (unsigned long long)(before >> 10), (unsigned long long)(after >> 10));
     if (mode == "allholes" || mode == "holes" || mode == "data" || mode == "tail") {

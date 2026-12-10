@@ -106,7 +106,7 @@ class NfcListCap(unittest.TestCase):
         src = (ROOT / "host" / "nn_nfp.c").read_text(encoding="utf-8")
         self.assertIn("#define NFC_MAX 256", src)
         code = cut(src, "static int tag_ending(const char *name) {", "/* The folder listed again, at most once a second (nfc_lk held) */")
-        with tempfile.TemporaryDirectory(prefix="hookshot-nfc-cap-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="longshot-nfc-cap-") as tmp:
             tmp = Path(tmp)
             (tmp / "t.c").write_text(FIXTURE.replace("/* CUT */", code), encoding="utf-8")
             binary = tmp / ("t.exe" if sys.platform == "win32" else "t")

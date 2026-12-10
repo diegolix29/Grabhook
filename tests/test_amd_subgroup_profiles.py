@@ -35,9 +35,8 @@ using VkShaderStageFlags = uint32_t;
 using VkBool32 = uint32_t;
 constexpr VkBool32 VK_FALSE = 0;
 enum VkShaderFloatControlsIndependence { VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL = 1, VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE = 2 };
-constexpr uint32_t VK_DRIVER_ID_AMD_PROPRIETARY = 1;
-constexpr bool VK_FALSE = false;
-constexpr uint32_t VK_DRIVER_ID_MESA_RADV = 3;   // (the RADV branch of the fragment shuffle fallback)
+constexpr uint32_t VK_DRIVER_ID_AMD_PROPRIETARY = 1, VK_DRIVER_ID_MESA_RADV = 3;
+#define VK_MAKE_VERSION(major, minor, patch) ((((uint32_t)(major)) << 22U) | (((uint32_t)(minor)) << 12U) | ((uint32_t)(patch)))
 struct {
     uint32_t sg32_stages = 0, subgroup_size = 32, subgroup_max = 32, driver_id = 0;
     uint32_t max_workgroup_subgroups = 32;   // (pins_32: 32-lane subgroups cover the 64 invocations profile_pinned assumes)
@@ -53,17 +52,23 @@ struct {
         // (make_profile: storage image and texel buffer arrays indexed nonuniformly where the GPU can)
         bool shaderStorageImageArrayNonUniformIndexing = true, shaderUniformTexelBufferArrayNonUniformIndexing = true,
              shaderStorageTexelBufferArrayNonUniformIndexing = true;
-        bool shaderInt8 = true;   // (make_profile: 8-bit integers where the GPU has them)
         VkBool32 shaderBufferInt64Atomics = 1;
     } vk12;
-    struct { bool shaderInt16 = true; } features;   // (and 16-bit)
     bool float_atomic_add = false;
-    struct { struct { uint64_t minStorageBufferOffsetAlignment = 16; } limits; } props;
+    // (driverVersion: make_profile's RADV mesh workaround, need_mesh_num_workgroups, reads it)
+    struct { uint32_t driverVersion = 0; struct { uint64_t minStorageBufferOffsetAlignment = 16; } limits; } props;
     // (device_policy.h, as make_profile reads it: the long warp path where a subgroup can have more than 32 lanes, the
     // fragment shuffles' fallback on AMD's Windows driver, the gather offset. main() fills the first two by those rules,
     // which tests/test_device_policy.py holds device_policy() to)
     struct { bool warp64 = false, frag_shuffle_fallback = false, gather_offset = false; } policy;
 } dev;
+// (the frag_shuffle_fallback setting as the game sets it from RX_VK_FRAG_SHUFFLE_FALLBACK: 0 Auto, an off word Off (1), else On (2))
+struct { int frag_shuffle_fallback = 0; } settings;
+const auto& settings_start() {
+    const char* e = getenv("RX_VK_FRAG_SHUFFLE_FALLBACK");
+    settings.frag_shuffle_fallback = !e ? 0 : e[0] == '0' ? 1 : 2;
+    return settings;
+}
 
 using Shader::Stage;
 using Id = uint32_t;
@@ -151,13 +156,13 @@ void check_stamp(uint32_t size, uint32_t pinned, bool workaround, bool forced) {
 }
 '''
     internal = (VK / "vk_internal.h").read_text(encoding="utf-8")
-    fixture = (FIXTURE + section(internal, "inline bool pins_32(", "/// (hookshot) Where a storage buffer binding starts")
+    fixture = (FIXTURE + section(internal, "inline bool pins_32(", "/// (longshot) Where a storage buffer binding starts")
                + section(internal, "inline uint64_t storage_binding_align()", "/// A range of guest memory")
                + section(shader, "Shader::Profile make_profile(", "Shader::HostTranslateInfo host_info()")
                + section(shader, "const Shader::Profile& profile()", "const std::vector<SharedCode>& codes_of(")
                + section(warp, "Id HostThreadId(", "Id GuestLane(")
                + section(warp, "bool UseShuffleFallback(", "Id ShuffleAbsolute(") + check_stamp + CASES)
-    with tempfile.TemporaryDirectory(prefix="hookshot-subgroup-profile-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="longshot-subgroup-profile-") as tmp:
         cpp, exe = Path(tmp) / "fixture.cpp", Path(tmp) / "fixture.exe"
         cpp.write_text(fixture, encoding="utf-8")
         subprocess.run([args.cxx, "-std=c++20", "-I", str(VK / "eden"), "-I", str(ROOT / "gpu/third_party/suyu"),

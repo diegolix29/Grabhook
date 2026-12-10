@@ -71,6 +71,8 @@ struct VkCommandBufferSubmitInfo { VkStructureType sType; const void* pNext; VkC
 struct VkSubmitInfo2 { VkStructureType sType; const void* pNext; uint32_t flags; uint32_t waitSemaphoreInfoCount;
                        const void* pWaitSemaphoreInfos; uint32_t commandBufferInfoCount;
                        const VkCommandBufferSubmitInfo* pCommandBufferInfos; };
+struct VkSemaphoreSubmitInfo { int unused; };
+static bool memory_sparse_wait(VkSemaphoreSubmitInfo*) { return false; }   // (no sparse binds made here)
 
 static Obj the_pool{1}, the_cmd{2}, the_fence{3}, the_device{4}, the_queue{5}, a_buffer{6}, the_image{7}, the_alloc{8};
 struct Dev { VkDevice device = &the_device; VkQueue queue = &the_queue; uint32_t queue_family = 0; std::mutex present_mu; } dev;
@@ -79,49 +81,56 @@ VkResult vkCreateCommandPool(VkDevice, const VkCommandPoolCreateInfo*, const voi
 VkResult vkAllocateCommandBuffers(VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer* c) { *c = &the_cmd; return VK_SUCCESS; }
 VkResult vkCreateFence(VkDevice, const VkFenceCreateInfo*, const void*, VkFence* f) { *f = &the_fence; return VK_SUCCESS; }
 VkResult vkResetCommandPool(VkDevice, VkCommandPool, uint32_t) { return VK_SUCCESS; }
-void vkDestroyCommandPool(VkDevice, VkCommandPool, const void*) {}   // (readback_begin lets a half-made pool go: not here)
-template <class F> void reap(F&& f) { f(); }   // (the reaper thread's queue: at once here)
 VkResult vkBeginCommandBuffer(VkCommandBuffer, const VkCommandBufferBeginInfo*) { return VK_SUCCESS; }
 void vkCmdPipelineBarrier2(VkCommandBuffer, const VkDependencyInfo*) {}
 VkResult vkEndCommandBuffer(VkCommandBuffer) { return VK_SUCCESS; }
 VkResult vkResetFences(VkDevice, uint32_t, const VkFence*) { return VK_SUCCESS; }
 VkResult vkQueueSubmit2(VkQueue, uint32_t, const VkSubmitInfo2*, VkFence) { return VK_SUCCESS; }
 VkResult vkWaitForFences(VkDevice, uint32_t, const VkFence*, uint32_t, uint64_t) { return VK_TIMEOUT; }   // (the GPU behind)
+void vkDestroyCommandPool(VkDevice, VkCommandPool, const void*) {}
 void vkDestroyImageView(VkDevice, VkImageView, const void*) {}
 void vkFreeMemory(VkDevice, VkDeviceMemory, const void*) {}
 void queue_flush_locked() {}
 
 struct LevelGeo {};
+static void memory_sparse_done(uint64_t) {}   // (no sparse binds made here)
 struct Texture {
     VkImage image = &the_image;
     VmaAllocation allocation = &the_alloc;
     uint64_t gpu = 0x100000, guest_size = 4096, bytes = 1 << 20, pad = 0, last_value = 0, pool_key = 0;
+    uint32_t id = 7;   // (its creation number: destroy_later names it to gone_note)
     std::vector<VkDeviceMemory> sparse_chunks;
+    uint64_t sparse_tl = 0;
+    uint64_t live_key = 0;   // (the dynamic hold: the shape it counts as alive in)
     std::unordered_map<uint64_t, VkImageView> views;
     struct BlockAttachment { VkImage image; VmaAllocation allocation; int format; uint32_t level; };
     std::vector<BlockAttachment> block_attachments;
-    uint64_t defer_frame = 0;   // (the upload budget's deferral: upload_defer)
 };
 static uint64_t rec_value = 0, destroy_gen = 1, total_bytes = 1 << 20;
-static void destroy_gen_bump(const Texture*) {}   // (vk_texture.cpp: the gone ring's generation, which the caches read)
-static void defer_note_done(Texture&, bool) {}   // (vk_texture.cpp: the deferral's age)
 static void logf(const char*, ...) {}
 static void full_barrier(VkCommandBuffer, const char* = nullptr) {}
 static void destroy_buffer(VkBuffer, VmaAllocation) {}
 static uint64_t pool_cap() { return 256ull << 20; }
 static std::set<VkImage> freed, pooled;
 static void destroy_image(VkImage i, VmaAllocation) { if (i) freed.insert(i); }
+// (vk_vma.cpp: the image handed to the reaper's thread, which destroys it; here at once)
+static void destroy_image_later(VkImage i, VmaAllocation, std::vector<VkImageView>, VkBuffer, VmaAllocation,
+                                std::vector<VkDeviceMemory>) { if (i) freed.insert(i); }
+static std::atomic<uint64_t> dead_pooled_n{0};   // (vk_texture.cpp: the render targets' images on their way to the pool)
 struct { bool in_pass = false; } compact;
 
 namespace {
 /* DEAD */
 std::deque<Dead> dead;
 void pool_put(Dead& d) { pooled.insert(d.image); }
+std::mutex pool_mu;   // (the pool's lock: destroy_later counts one alive fewer under it)
+void pool_live_add(uint64_t, int) {}
 /* READBACK */
 /* FLUSH */
 bool flush_record(Flush& f, VkCommandBuffer = VK_NULL_HANDLE) { f.buf = &a_buffer; return f.ok = true; }
 bool flush_finish(Flush& f, bool gpu_ok) { f.buf = VK_NULL_HANDLE; return f.ok && gpu_ok; }
 /* FLUSH_TEXTURES */
+/* GONE */
 /* DESTROY_LATER */
 void dead_list(uint64_t completed) {
 /* DEAD_LOOP */
@@ -141,7 +150,7 @@ int main(int argc, char** argv) {
     flush_textures(batch);
     if (batch[0].ok) { std::printf("FAIL: the stub's precondition: the write-back's wait did not time out\n"); return 1; }
     const uint64_t gen = destroy_gen;
-    destroy_later(t);   // (the eviction, as texture_frame does after the write-backs)
+    destroy_later(t, completed);   // (the eviction, as texture_frame does after the write-backs)
     if (destroy_gen == gen || dead.empty()) {
         std::printf("FAIL: the stub's precondition: destroy_later did not retire the texture (no new destroy generation)\n");
         return 1;
@@ -190,13 +199,16 @@ def main():
     source = (ROOT / "gpu/vk/vk_texture.cpp").read_text(encoding="utf-8")
     wait = block(source, "bool readback_submit_wait()")
     frame = block(source, "void texture_frame(uint64_t completed)")
-    fixture = (FIXTURE.replace("/* DEAD */", block(source, "struct Dead {") + ";")
+    # (gone_note, which destroy_later calls since the handle tables' stale log: the real one, with its log)
+    gone = source[source.index("constexpr uint32_t kGoneLog"):source.index("void gone_note(uint32_t id) {")] + \
+        block(source, "void gone_note(uint32_t id) {")
+    fixture = (FIXTURE.replace("/* GONE */", gone).replace("/* DEAD */", block(source, "struct Dead {") + ";")
                .replace("/* READBACK */", between(source, "// (a command buffer of its own for the read-backs", wait) + wait)
                .replace("/* FLUSH */", block(source, "struct Flush {") + ";")
                .replace("/* FLUSH_TEXTURES */", block(source, "void flush_textures(std::vector<Flush>& fs)"))
-               .replace("/* DESTROY_LATER */", block(source, "void destroy_later(Texture& tex)"))
+               .replace("/* DESTROY_LATER */", block(source, "void destroy_later(Texture& tex, uint64_t completed)"))
                .replace("/* DEAD_LOOP */", block(frame, "    for (auto it = dead.begin(); it != dead.end();)")))
-    with tempfile.TemporaryDirectory(prefix="hookshot-readback-source-") as temp:
+    with tempfile.TemporaryDirectory(prefix="longshot-readback-source-") as temp:
         cpp, exe = Path(temp) / "fixture.cpp", Path(temp) / "fixture.exe"
         cpp.write_text(fixture, encoding="utf-8")
         subprocess.run([a.cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers",

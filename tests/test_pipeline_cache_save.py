@@ -38,7 +38,7 @@ class PipelineCacheSaveTests(unittest.TestCase):
         compiler = COMPILER or shutil.which('clang++') or shutil.which('g++')
         if not compiler:
             raise AssertionError('a C++20 compiler is required')
-        cls.temporary = tempfile.TemporaryDirectory(prefix='hookshot-pipeline-save-')
+        cls.temporary = tempfile.TemporaryDirectory(prefix='longshot-pipeline-save-')
         cls.addClassCleanup(cls.temporary.cleanup)
         cls.directory = Path(cls.temporary.name).resolve()
         if not cls.directory.is_relative_to(Path(tempfile.gettempdir()).resolve()):
@@ -125,7 +125,7 @@ class PipelineCacheSaveTests(unittest.TestCase):
         self.check_case('between-busy')
 
     def test_file_not_read_still_lets_play_go(self):
-        # The file not read (pcache_load.h): nothing of the cache's own fetched or written, at the ordinary save
+        # The file not read (issue 388, pcache_load.h): nothing of the cache's own fetched or written, at the ordinary save
         # or a forced one, while the play part still runs at each, past the same threshold.
         self.check_case('no-save')
 

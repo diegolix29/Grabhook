@@ -1,9 +1,9 @@
 """The profiling mode (HOS_PROFILE=1, host/profiling.c), without the game: the packed sample format written by
-hos_sample_write (cut out of profiling.c and compiled with a stub) reads back through scripts/samples.py as the plain
-format's lines, and scripts/profile_report.py reads a made-up profile folder (presents, frame trace, packed samples, events,
+hos_sample_write (cut out of profiling.c and compiled with a stub) reads back through scripts/profiling/samples.py as the
+plain format's lines, and scripts/perf.py report reads a made-up profile folder (presents, frame trace, packed samples, events,
 cpu.csv, a log) into a report that names the stutter, the main thread's hot function and the long wait for a virtual core.
-Then the source checks: the switch is read after hookshot_env.txt in both mains, the old HOS_RECORD_STUTTERS says what took
-its place (its GONE row in gpu/vk/switches.def), both samplers write through hos_sample_write and start the mode, the renderer's frame trace goes into the folder
+Then the source checks: the switch is read after longshot_env.txt in both mains, the old HOS_RECORD_STUTTERS says what took
+its place, both samplers write through hos_sample_write and start the mode, the renderer's frame trace goes into the folder
 with the host's clock, and a long wait for a virtual core is an event.
 
 python -I -B tests/test_profiling_mode.py
@@ -13,6 +13,7 @@ import gzip
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -22,15 +23,15 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(ROOT / "scripts"))
 from srccut import between, block  # noqa: E402
-import samples  # noqa: E402
+from profiling import samples  # noqa: E402
 
 PLAIN = [
     "# t0_ns 1000000000",
-    "0 sead::MainThread|hookshot+10;hookshot+20",
-    "0 Presentation_Thread|libc.so.6+5;hookshot+30",
-    "2 sead::MainThread|hookshot+10;hookshot+20",
-    "2 Presentation_Thread|libc.so.6+5;hookshot+40",
-    "4 sead::MainThread|hookshot+10;hookshot+20",
+    "0 sead::MainThread|longshot+10;longshot+20",
+    "0 Presentation_Thread|libc.so.6+5;longshot+30",
+    "2 sead::MainThread|longshot+10;longshot+20",
+    "2 Presentation_Thread|libc.so.6+5;longshot+40",
+    "4 sead::MainThread|longshot+10;longshot+20",
 ]
 
 DRIVER = r'''
@@ -112,8 +113,8 @@ def report():
         lines, stacks = ["# t0_ns %d" % t0], {}
         for ms in range(18, int((at - t0) / 1e6), 2):   # (from the first present, the run's 0 s)
             in_slow = frames[40][2] - 120e6 <= t0 + ms * 1e6 <= frames[40][2]
-            for th, st in (("sead::MainThread", "libc.so.6+5;hookshot+99" if in_slow else "hookshot+10;hookshot+20"),
-                           ("ARes_Loading_0", "hookshot+77" if in_slow else "libc.so.6+5;hookshot+99")):
+            for th, st in (("sead::MainThread", "libc.so.6+5;longshot+99" if in_slow else "longshot+10;longshot+20"),
+                           ("ARes_Loading_0", "longshot+77" if in_slow else "libc.so.6+5;longshot+99")):
                 if st not in stacks:
                     stacks[st] = len(stacks) + 1
                     lines.append("s %d %s" % (stacks[st], st))
@@ -131,9 +132,9 @@ def report():
                                         encoding="utf-8")
         (d / "game.log").write_text("[hos host] prof: threads in 5 s: sead::MainThread 60%; ARes_Loading_0 12%;\n",
                                     encoding="utf-8")
-        out = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "scripts/profile_report.py"), str(d), "--maps", str(t)],
+        out = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "scripts/perf.py"), "report", str(d), "--maps", str(t)],
                              capture_output=True, text=True, encoding="utf-8")
-        need(out.returncode == 0, "profile_report.py failed:\n" + out.stdout + out.stderr)
+        need(out.returncode == 0, "perf.py report failed:\n" + out.stdout + out.stderr)
         rep = (d / "report.md").read_text(encoding="utf-8")
         need("**Frames:** 60 in" in rep or "**Frames:** 59 in" in rep, "the frame count is not in the report")
         need("1 frames of 50 ms or more" in rep, "the stutter is not counted")
@@ -141,7 +142,7 @@ def report():
         need("pipe_wait_ms 90.0" in rep, "the stutter's trace columns are not named")
         need("ARes_LoadingN running 100 %" in rep, "what ran in the stutter is not named")
         need("**Virtual core:** 80.0 ms wait" in rep, "the long wait for a virtual core is not put in its stutter")
-        need("`hookshot+10`" in rep or "`hookshot+20`" in rep, "the main thread's hot code is not listed")
+        need("`longshot+10`" in rep or "`longshot+20`" in rep, "the main thread's hot code is not listed")
         need(str(d) not in rep and t not in rep, "the report names this PC's folders")
         load = json.loads((d / "load.json").read_text(encoding="utf-8"))
         need(abs(load["window_cores"] - 2.0) < 0.01, "load.json's cores are not cpu.csv's: %r" % load)
@@ -164,15 +165,16 @@ def report():
         main = scope["profiles"][names.index("sead::MainThread")]
         need(abs(sum(main["weights"]) - 2.0 * len([l for l in lines if l.split("|")[0].endswith("sead::MainThread")])) < 0.01,
              "speedscope's weights are not the samples at 2 ms each")
-        need("hookshot+10" in frames, "speedscope.json does not name the main thread's frames")
+        need("longshot+10" in frames, "speedscope.json does not name the main thread's frames")
 
 
 def sources():
     main = (ROOT / "host/hos_main.c").read_text(encoding="utf-8")
-    need(main.count("    load_hookshot_env();\n    hos_profiling_env();") == 2, "HOS_PROFILE=1 is not read after hookshot_env.txt "
-         "in both mains")
-    table = (ROOT / "gpu/vk/switches.def").read_text(encoding="utf-8")   # (a removed HOS_ switch is a GONE row there)
-    need(any(l.startswith("GONE(HOS_RECORD_STUTTERS,") and "HOS_PROFILE=1" in l for l in table.splitlines()),
+    # (in both mains: the environment the builder gives is finished, longshot_env.txt's lines in it, build_core::game_env)
+    need(len(re.findall(r"\n    hos_profiling_env\(\);", main)) == 2, "HOS_PROFILE=1 is not read in both mains")
+    # (a switch done with is a GONE row of the switches' table, #1309: what a run that still sets it is told)
+    gone = (ROOT / "gpu/vk/switches.def").read_text(encoding="utf-8")
+    need(re.search(r'^GONE\(HOS_RECORD_STUTTERS, "[^"]*", "[^"]*HOS_PROFILE=1', gone, re.M),
          "HOS_RECORD_STUTTERS does not name what took its place")
     need("record_stutters_env" not in main, "HOS_RECORD_STUTTERS is still read")
     prof = (ROOT / "host/profiling.c").read_text(encoding="utf-8")
@@ -194,8 +196,16 @@ def sources():
     threads = (ROOT / "host/hos_thread.c").read_text(encoding="utf-8")
     need('hos_profiling_event("vcore_wait' in block(threads, "static void vc_long_wait(HosThread *t, int64_t waited, int how, unsigned m)"),
          "a long wait for a virtual core is not an event")
-    for script in ("crit.py", "hotlist.py", "vkprof.py", "chain.py", "cpu_report.py"):
-        need("samples.lines(" in (ROOT / "scripts" / script).read_text(encoding="utf-8"), script + " does not read packed samples")
+    # (every reader of a sample file goes through samples.py, whose readers read the packed format too through
+    # samples.lines: none opens one itself)
+    for module, reader in (("analyses.py", "samples.records("), ("chain.py", "samples.lines("), ("cpu.py", "samples.records("),
+                           ("report.py", "samples.timed("), ("trace.py", "samples.timed(")):
+        need(reader in (ROOT / "scripts/profiling" / module).read_text(encoding="utf-8"),
+             module + " does not read packed samples")
+    sample_reader = (ROOT / "scripts/profiling/samples.py").read_text(encoding="utf-8")
+    for name in ("records", "timed"):
+        body = sample_reader.split("def %s(path):" % name, 1)[-1].split("\ndef ", 1)[0]
+        need("for line in lines(path):" in body, "samples.%s does not read packed samples" % name)
 
 
 if __name__ == "__main__":

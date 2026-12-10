@@ -70,7 +70,7 @@ FIXTURE = r'''#define _CRT_SECURE_NO_WARNINGS
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "hookshot_env.h"   /* (env_on: the switches' one rule) */
+#include "longshot_env.h"   /* (env_on: the switches' one rule) */
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL:%d %s\n", __LINE__, #x); exit(1); } } while (0)
 typedef struct { int held; } SRWLOCK;
 typedef struct { int x; } CONDITION_VARIABLE;
@@ -440,7 +440,7 @@ def main():
         # wait_until: a finite wait sleeps in steps below INFINITE (0xFFFFFFFF ms is INFINITE on Windows)
         r = subprocess.run([str(build(tmp, "wait", WAIT_FIXTURE))], capture_output=True, text=True)
         check(r.returncode == 0, "wait_until: not as expected\n%s" % r.stderr)
-        clamp = "(DWORD)(ms < 0x7FFFFFFF ? ms : 0x7FFFFFFF)"   # (hookshot: steps of 0x7FFFFFFF ms, below INFINITE)
+        clamp = "ms >= INFINITE ? INFINITE - 1 : (DWORD)ms"
         check(clamp in wait, "wait_until no longer has the line the broken variant 'no-clamp' changes")
         r = subprocess.run([str(build(tmp, "wait-no-clamp", WAIT_FIXTURE, **{"@UNTIL@": wait.replace(clamp, "(DWORD)ms")}))],
                            capture_output=True, text=True)

@@ -1,11 +1,12 @@
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <map>
+#include <mutex>
 #include <new>
 #include <random>
 #include <set>
@@ -22,13 +23,13 @@ void operator delete(void* p, size_t) noexcept { std::free(p); }
 
 struct TableRun { uint64_t first, count, address; };
 std::vector<TableRun> table_pending;
+std::mutex table_flushed_mu;   // (memory_table_flush keeps the last submissions' runs for RX_VK_GP_TABLE's cover)
+std::deque<std::vector<TableRun>> table_flushed;
 bool table_defer;
 using VkCommandBuffer = int;
 int guest_pages_buffer = 11;
 VkCommandBuffer upload_command_buffer() { return 17; }
 struct GprofSpan { GprofSpan(int, const char*) {} int items = 0; uint64_t bytes = 0; };
-static uint64_t* guest_pages = nullptr;   // (the CPU's table: main's out-of-memory guard writes it at once)
-static void logf(const char*, ...) {}
 constexpr uint64_t untouched = UINT64_MAX;
 static std::vector<uint64_t> actual(180000, untouched);
 static size_t last_end;

@@ -7,34 +7,38 @@
 
 namespace mkwvk::target_overlap {
 
-/// The spans of a render target's storage [lo, hi), last used at frame `last_used`, that newer render targets have drawn
-/// over, merged: one from another start covers its share, one written before the last use covers nothing, and the ones over
-/// its two ends are added up. With a view of a part of it excluded, every candidate over its start clips to `lo` and every
-/// one over its end to `hi`, so each side keeps only its longest: the sum differs from one over the whole span only when one
-/// newer target covers the head and another the tail (each under an eighth, together an eighth or more). The candidates
-/// come in start order (vk_texture.cpp's by_start).
-struct DrawnOver {
-    uint64_t bytes = 0;   // (the spans closed so far)
-    uint64_t start = 0, end = 0;   // (the one being grown)
-    bool open = false;
+/// What newer render targets drew over of a render target's storage [lo, hi), last used at frame `last_used`, added up. One
+/// counts when it starts elsewhere (the same start is drawn_over's own case), is not inside it (a view of a part of it) and
+/// was written after its last use; its part inside [lo, hi) is merged with the others', so an overlap counts once. Judged one
+/// by one (an eighth each), a target two others had covered between them, one its head and one its tail, was kept (first
+/// seen in Hookshot-old's 7bba12ad: its target images grew to 3-4 GB, VRAM at the driver's limit). add() takes them in start
+/// order (vk_texture.cpp's by_start): their parts' starts never go back then, and one pass merges them
+struct ShiftedOver {
+    uint64_t lo, hi, last_used;
+    uint64_t done = 0, run_lo = 0, run_hi = 0;   // (the parts merged and closed, and the one being grown)
 
-    /// Adds what another render target [olo, ohi), last written at `o_written`, has drawn over of [lo, hi)
-    void add(uint64_t lo, uint64_t hi, uint64_t last_used, uint64_t olo, uint64_t ohi, uint64_t o_written) {
-        if (hi <= lo || ohi <= olo || o_written <= last_used) return;
-        if (olo == lo) return;   // (drawn_over's own case)
-        if (olo >= lo && ohi <= hi) return;   // (a view of a part of it, not a new target: 5bfa6aa, PR #899)
+    void add(uint64_t olo, uint64_t ohi, uint64_t o_written) {
+        if (hi <= lo || ohi <= olo || olo == lo || o_written <= last_used) return;
+        if (olo >= lo && ohi <= hi) return;
         const uint64_t a = std::max(lo, olo), b = std::min(hi, ohi);
         if (b <= a) return;
-        if (open && a <= end) {
-            end = std::max(end, b);
-            return;
+        if (a <= run_hi) {
+            run_hi = std::max(run_hi, b);
+        } else {
+            done += run_hi - run_lo;
+            run_lo = a, run_hi = b;
         }
-        if (open) bytes += end - start;
-        start = a, end = b, open = true;
     }
 
     /// Whether they cover an eighth of it or more: its texels there are gone from that memory on the console too
-    bool an_eighth(uint64_t size) const { return size && (bytes + (open ? end - start : 0)) * 8 >= size; }
+    bool an_eighth() const { return hi > lo && (done + run_hi - run_lo) * 8 >= hi - lo; }
+
+    /// Whether they cover seven eighths of it or more: a target of several layers (the game's 3072 x 3072 x 3 shadow cascades,
+    /// made again a few KB along in their heap), one of whose layers drawn over would leave the others' texels where they were
+    bool most() const { return hi > lo && (done + run_hi - run_lo) * 8 >= (hi - lo) * 7; }
+
+    /// What lets a target go: an eighth for one of one layer, seven eighths for one of several
+    bool gone(bool layered) const { return layered ? most() : an_eighth(); }
 };
 
 } // namespace mkwvk::target_overlap

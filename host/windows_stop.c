@@ -1,7 +1,7 @@
 /* Windowless Windows stop requests. No renderer, save or log work runs on a console handler thread.
    The hidden top-level window is never shown: unlike HWND_MESSAGE, it receives enumerated/broadcast messages.
    Only OS-ending events arm a deadline. After explicit close work, this route skips DLL detach: ExitProcess
-   would kill the watchdog before detach, where a driver can hang. See docs/development.md. */
+   would kill the watchdog before detach, where a driver can hang. See docs/dev/developing.md, "Stopping a run". */
 #ifdef _WIN32
 #include <windows.h>
 
@@ -9,6 +9,7 @@ void hos_log(const char *fmt, ...);
 void hos_log_flush(void);
 void rx_close_asked(void);
 void hos_close_finish(void);
+void hos_vi_present_trace_end(void);
 
 enum { STOP_WAIT_MS = 4000, STOP_TIMEOUT_EXIT = 124 };
 enum { STOP_CTRL_C = 1, STOP_CTRL_BREAK, STOP_CONSOLE_CLOSE, STOP_LOGOFF, STOP_SHUTDOWN, STOP_WINDOW, STOP_SESSION };
@@ -85,8 +86,9 @@ static DWORD WINAPI stop_worker(void *unused) {
     hos_log_flush();
     rx_close_asked();
     hos_close_finish();
+    hos_vi_present_trace_end();
     /* ExitProcess ends the monitor before DLL detach. Only this explicit windowless event route bypasses
-       detach, after the close hooks and log flush returned; the window/restart and control exits stay unchanged. */
+       detach, after the close hooks, log flush and present-trace drain returned. */
     TerminateProcess(GetCurrentProcess(), 0);
     return 0;
 }
@@ -96,9 +98,9 @@ static DWORD WINAPI stop_messages(void *unused) {
     WNDCLASSW wc = {0};
     wc.lpfnWndProc = stop_window;
     wc.hInstance = GetModuleHandleW(NULL);
-    wc.lpszClassName = L"HookshotHeadlessStop";
+    wc.lpszClassName = L"LongshotHeadlessStop";
     if (!RegisterClassW(&wc) || !CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName,
-            L"Hookshot windowless stop", WS_OVERLAPPED, 0, 0, 0, 0, NULL, NULL, wc.hInstance, NULL)) {
+            L"Longshot windowless stop", WS_OVERLAPPED, 0, 0, 0, 0, NULL, NULL, wc.hInstance, NULL)) {
         hos_log("stop: hidden window unavailable (error %lu); use the control bridge", (unsigned long)GetLastError());
     }
     /* CREATE_NEW_PROCESS_GROUP can leave Ctrl+C ignored by inheritance. Opt this process back in. */

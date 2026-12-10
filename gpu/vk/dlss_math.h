@@ -1,4 +1,4 @@
-/* (hookshot) NVIDIA DLSS's camera math, as plain functions: the jitter's sequence (host/rx_backend.c, in C) and the motion
+/* (longshot) NVIDIA DLSS's camera math, as plain functions: the jitter's sequence (host/rx_backend.c, in C) and the motion
    vectors' reprojection (gpu/vk/vk_dlss.cpp). No Vulkan, no NGX: tests/test_dlss_math.cpp checks them. */
 #pragma once
 
@@ -26,7 +26,7 @@ static inline void dlss_jitter_pixels(unsigned frame, int phases, float out[2]) 
     out[1] = dlss_halton(i, 3) - 0.5f;
 }
 
-/* The frame's jitter for a projection matrix p (row major, as the game fills its views' uniform buffers: nx2/oot_jitter.py),
+/* The frame's jitter for a projection matrix p (row major, as the game fills its views' uniform buffers: the hook sites jitter.view*),
    in clip space (what p[0][2] and p[1][2] get) into out, for a scene of w x h pixels; 0 (none) when p is not one of the
    picture's: not perspective (its w row is not 0 0 -1 0: a shadow map's, the HUD's) or not of 16:9 or the window's ratio
    wide (0: 16:9 only), or when there is no scene size (DLSS not drawing) */
@@ -87,54 +87,39 @@ inline bool reprojection(const float* current, const float* previous, float out[
     return true;
 }
 
-/// (hookshot) The camera of a perspective view-projection m (row major, clip = m * position): its position, the point clip x, y
-/// and w are all 0 at (rows 0, 1 and 3 of m, solved for x, y, z), and the direction it looks, the w row's first three (w is
-/// the distance in front of the camera). A jitter adds a multiple of the w row to rows 0 and 1, so it moves neither. False for
-/// a matrix that has no such point (not a perspective one, or not finite)
-inline bool camera_pose(const float m[16], double pos[3], double fwd[3]) {
-    for (int i = 0; i < 16; i++)
-        if (!std::isfinite(m[i])) return false;
-    const int rows[3] = {0, 1, 3};
-    double a[3][4];
-    for (int r = 0; r < 3; r++)
-        for (int c = 0; c < 4; c++) a[r][c] = c < 3 ? m[rows[r] * 4 + c] : -m[rows[r] * 4 + 3];
-    for (int c = 0; c < 3; c++) {   // (Gauss-Jordan with partial pivoting)
-        int p = c;
-        for (int r = c + 1; r < 3; r++)
-            if (std::fabs(a[r][c]) > std::fabs(a[p][c])) p = r;
-        if (std::fabs(a[p][c]) < 1e-12) return false;
-        if (p != c)
-            for (int k = 0; k < 4; k++) std::swap(a[p][k], a[c][k]);
-        const double inv = 1.0 / a[c][c];
-        for (int k = 0; k < 4; k++) a[c][k] *= inv;
-        for (int r = 0; r < 3; r++) {
-            if (r == c || a[r][c] == 0.0) continue;
-            const double f = a[r][c];
-            for (int k = 0; k < 4; k++) a[r][k] -= f * a[c][k];
-        }
+/// A camera cut: this frame's picture shows little of what the frame before's did (a cutscene's next shot, another
+/// place), so the history and the motion of the frame before mean nothing for it. reproject: this frame's clip space
+/// to the frame before's (reprojection); projection: this frame's (row major), for the depths. 75 points across the screen
+/// (x and y at -0.8 to 0.8), at 2, 8 and 32 units from the camera (metres in this game), are taken back to the frame
+/// before: a point was seen there when it was on that screen and its distance then was within 1.25 times its distance now.
+/// Fewer than 15 seen (a fifth) is a cut. In the game a cutscene's next shot leaves 0 to 5 seen, and the camera's quick
+/// swing behind Link 25 to 36 a frame, for several frames: 15 is between them. A cut is also a turn of more than about 65
+/// degrees in a frame (the game's 45-degree field of view) or a jump of about 8 metres along the view; a run, a ride, the
+/// hookshot's pull, a turn of 45 degrees in a frame or an orbit of 60 degrees around Link is not. false when the
+/// projection is not a perspective one with the w row 0 0 -1 0 (the scene's). seen: how many were (when not null)
+inline bool camera_cut(const float reproject[16], const float projection[16], int* seen = nullptr) {
+    if (seen) *seen = 0;
+    if (projection[12] != 0.0f || projection[13] != 0.0f || projection[14] != -1.0f || projection[15] != 0.0f)
+        return false;
+    static constexpr float place[5] = {-0.8f, -0.4f, 0.0f, 0.4f, 0.8f}, distance[3] = {2.0f, 8.0f, 32.0f};
+    int n = 0, all = 0;
+    for (const float d : distance) {
+        // (a point at distance d: w = d, so its depth in clip space over w; x and y are taken as they are, any offset of
+        // the projection's centre being a part of where the point is on the screen)
+        const float z = -projection[10] + projection[11] / d;
+        for (const float y : place)
+            for (const float x : place) {
+                all++;
+                float b[4];   // (the point in the frame before's clip space, over this frame's w: b[3] = then's / now's)
+                for (int r = 0; r < 4; r++)
+                    b[r] = reproject[r * 4] * x + reproject[r * 4 + 1] * y + reproject[r * 4 + 2] * z + reproject[r * 4 + 3];
+                if (!(b[3] > 0.8f && b[3] < 1.25f)) continue;   // (behind it, or much nearer or further then)
+                const float bx = b[0] / b[3], by = b[1] / b[3];
+                if (bx >= -1.0f && bx <= 1.0f && by >= -1.0f && by <= 1.0f) n++;
+            }
     }
-    const double len = std::sqrt((double)m[12] * m[12] + (double)m[13] * m[13] + (double)m[14] * m[14]);
-    if (!(len > 1e-12)) return false;
-    for (int i = 0; i < 3; i++) pos[i] = a[i][3], fwd[i] = m[12 + i] / len;
-    return std::isfinite(pos[0]) && std::isfinite(pos[1]) && std::isfinite(pos[2]);
-}
-
-/// (hookshot) A camera cut between two frames' view-projections, ms apart: a move over 5 (the game's units, metres) or a turn over
-/// 30 degrees with a move over 0.5, per 60 Hz frame (scaled by the time between them, a quarter to four frames). Play moves
-/// the camera about 0.05 m and 0.08 degrees a frame and a quick swing round Link 11-18 degrees and 0.9-1.4 m; an area load or
-/// a spawn moves it 5 to 180 m at once. *move and *turn: what was measured (0 when either matrix has no camera)
-inline bool camera_cut(const float previous[16], const float current[16], double ms, double* move, double* turn) {
-    double p0[3], f0[3], p1[3], f1[3];
-    *move = *turn = 0;
-    if (!camera_pose(previous, p0, f0) || !camera_pose(current, p1, f1)) return false;
-    const double dx = p1[0] - p0[0], dy = p1[1] - p0[1], dz = p1[2] - p0[2];
-    *move = std::sqrt(dx * dx + dy * dy + dz * dz);
-    double dot = f0[0] * f1[0] + f0[1] * f1[1] + f0[2] * f1[2];
-    dot = dot > 1 ? 1 : dot < -1 ? -1 : dot;
-    *turn = std::acos(dot) * (180.0 / 3.14159265358979323846);
-    double k = ms / (1000.0 / 60);
-    k = k < 0.25 ? 0.25 : k > 4 ? 4 : k;
-    return *move > 5.0 * k || (*turn > 30.0 * k && *move > 0.5 * k);
+    if (seen) *seen = n;
+    return 5 * n < all;
 }
 
 /// A view-projection's jitter taken off (row major): a jitter moves clip x and y by jitter * w, so jitter times the w row

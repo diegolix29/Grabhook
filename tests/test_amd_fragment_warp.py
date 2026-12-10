@@ -38,8 +38,8 @@ def main():
     for needle, why in (
         ("p.warp64 = f.subgroup_max > 32;",
          "an unpinned stage's maximum subgroup width is not told to the translator"),
-        ("p.frag_shuffle_fallback = f.driver_id == VK_DRIVER_ID_AMD_PROPRIETARY || f.driver_id == VK_DRIVER_ID_MESA_RADV;",
-         "AMD's proprietary driver or RADV keeps native fragment-stage shuffles"),
+        ("p.frag_shuffle_fallback = f.driver_id == VK_DRIVER_ID_AMD_PROPRIETARY;",
+         "AMD's proprietary driver keeps native fragment-stage shuffles"),
     ):
         if needle not in policy:
             raise SystemExit(why)
@@ -56,7 +56,7 @@ def main():
         ("p.max_subgroup_size = p.warp_size_potentially_larger_than_guest ? dev.subgroup_max : 32",
          "the broadcast fallbacks do not walk the host's upper lanes"),
         ("p.has_broken_spirv_fragment_shuffle = dev.policy.frag_shuffle_fallback;",
-         "the fragment-stage shuffle fallback is not read from the device policy"),
+         "AMD's proprietary driver keeps native fragment-stage shuffles"),
     ):
         if needle not in profile:
             raise SystemExit(why)

@@ -18,8 +18,8 @@
 #include <stdlib.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#ifndef HOOKSHOT_ENV_H   /* (env_on: the switches' one rule) */
-#include "../gpu/vk/compat/hookshot_env.h"
+#ifndef LONGSHOT_ENV_H   /* (env_on: the switches' one rule) */
+#include "../gpu/vk/compat/longshot_env.h"
 #endif
 
 void hos_system_event_init(uint64_t key, int autoclear);
@@ -126,40 +126,33 @@ static uint64_t va_alloc(uint64_t size, uint64_t align) {
     return va;
 }
 
-/* (mkw-recomp) The memory pools one by one, as {guest start, size} pairs (at most max; the count is returned), and a
-   number that changes with them: the Vulkan back end imports each pool as host memory (gpu/vk/vk_memory.cpp) */
-int hos_gpu_pools(uint64_t (*out)[2], int max) {
-    LOCK();
-    int n = 0;
-    for (int i = 0; i < nmaps && n < max; i++)
-        if (maps[i].va == maps[i].guest) out[n][0] = maps[i].guest, out[n][1] = maps[i].size, n++;
-    UNLOCK();
-    return n;
-}
 uint32_t hos_gpu_maps_generation(void) { return (uint32_t)__atomic_load_n(&maps_generation, __ATOMIC_ACQUIRE); }
 
 /* The native NVN layer's memory pools (GPU address = guest address): mapped here only for the renderer's change
    tracking (hos_gpu_ptr resolves native addresses itself) */
-/* (and, for the change tracking, a list of their own counted by range: in the GPU mappings, keyed by start, a pool made
-   over another's memory replaced its entry or dropped the ones inside it, and the old pool's finalize then removed the
-   new one's. The CPU's writes to such a pool were never collected again: MK World's font cache kept the glyphs it had
-   first, the menus lost letters. The mappings stay as they were for the pools' imports, hos_gpu_pools) */
-typedef struct { uint64_t lo, hi; int n; } Tracked;
+/* (and, for the change tracking and the pools' imports, a list of their own counted by range, by start and then end:
+   in the GPU mappings, keyed by start, a pool made over another's memory replaced its entry or dropped the ones
+   starting inside it, and the old pool's finalize then removed the new one's. The CPU's writes to such a pool were never
+   collected again: MK World's font cache kept the glyphs it had first, the menus lost letters. The pools' imports,
+   which hos_gpu_pools listed from the mappings, lost the same pools: a binding in one found no pool to import) */
+typedef struct { uint64_t guest, size; int n; } Tracked;
 static Tracked *tracked;
 static int ntracked, captracked;
+/* the index of the first range not below [guest, guest + size), by start and then size */
+static int tracked_at(uint64_t guest, uint64_t size) {
+    int a = 0, b = ntracked;
+    while (a < b) {
+        const int m = a + (b - a) / 2;
+        if (tracked[m].guest < guest || (tracked[m].guest == guest && tracked[m].size < size)) a = m + 1;
+        else b = m;
+    }
+    return a;
+}
 void hos_gpu_track(uint64_t guest, uint64_t size, int on) {
-    const uint64_t lo = guest & ~0xFFFULL, hi = (guest + size + 0xFFF) & ~0xFFFULL;
     LOCK();
     if (on) map_add(guest, size, guest);
     else map_remove(guest);
-    /* (hookshot) kept sorted by (lo, hi): found by bisection, and hos_gpu_guest_ranges merges it without sorting */
-    int l = 0, r = ntracked;
-    while (l < r) {
-        const int m = (l + r) / 2;
-        if (tracked[m].lo < lo || (tracked[m].lo == lo && tracked[m].hi < hi)) l = m + 1;
-        else r = m;
-    }
-    const int i = l, found = i < ntracked && tracked[i].lo == lo && tracked[i].hi == hi;
+    const int i = tracked_at(guest, size), found = i < ntracked && tracked[i].guest == guest && tracked[i].size == size;
     if (on) {
         if (found) tracked[i].n++;
         else {
@@ -168,7 +161,7 @@ void hos_gpu_track(uint64_t guest, uint64_t size, int on) {
                 tracked = (Tracked *)realloc(tracked, (size_t)captracked * sizeof *tracked);
             }
             memmove(&tracked[i + 1], &tracked[i], (size_t)(ntracked - i) * sizeof *tracked);
-            tracked[i] = (Tracked){lo, hi, 1};
+            tracked[i] = (Tracked){guest, size, 1};
             ntracked++;
         }
     } else if (found && --tracked[i].n <= 0) {
@@ -180,40 +173,16 @@ void hos_gpu_track(uint64_t guest, uint64_t size, int on) {
     UNLOCK();
 }
 
-/* (Hookshot, 2026-11-14) The native NVN pools live now, {guest start, end} each (at most max; the count is returned): the
-   counted list above, which a pool made over an older one's memory does not lose at the older one's finalize, as the GPU
-   mappings' list does (hos_gpu_pools). The Vulkan back end's capture (RX_VK_CAP_ONLY_GPU) clips its imports to these */
-__declspec(dllexport) int hos_gpu_live_pools(uint64_t (*out)[2], int max) {
+/* (mkw-recomp) The memory pools one by one, as {guest start, size} pairs in address order, each range once however
+   many pools share it (at most max, the lowest; the count is returned), and a number that changes with them
+   (hos_gpu_maps_generation): the Vulkan back end imports the pools' memory as host memory (gpu/vk/vk_memory.cpp).
+   (longshot) The counted list keeps the original extents: capture checks each pool's size before page rounding. */
+int hos_gpu_pools(uint64_t (*out)[2], int max) {
     LOCK();
     int n = 0;
-    for (int i = 0; i < ntracked && n < max; i++) out[n][0] = tracked[i].lo, out[n][1] = tracked[i].hi, n++;
+    for (int i = 0; i < ntracked && n < max; i++) out[n][0] = tracked[i].guest, out[n][1] = tracked[i].size, n++;
     UNLOCK();
     return n;
-}
-
-/* (Hookshot, 2026-11-14) The Vulkan back end's release of a mirror holding left-out write-backs (gpu/vk/vk_memory.cpp,
-   lazy_apply): n bytes of GPU results into guest memory at guest (within one page), only if the range lies in a native NVN
-   pool that is live now and the soft write watch has no CPU write of the page since its last collection. Under the lock
-   nvnMemoryPoolFinalize's untrack takes (hos_gpu_track), so a pool cannot be finalized and its memory handed back to the
-   game between the check and the copy. 1: written; 0: no live pool there (finalized: the game's memory again); 2: the CPU
-   wrote the page since (its bytes are newer). The write is not marked: it is the GPU's, as a write-back's copy is. */
-void hos_noaccess_write(int begin);   /* (hos_memsplit.c) */
-__declspec(dllexport) int hos_gpu_write_live(uint64_t guest, const void *src, uint64_t n) {
-    if (!n || (guest >> 12) != ((guest + n - 1) >> 12)) return 0;
-    hos_noaccess_write(1);
-    LOCK();
-    int live = 0;
-    for (int i = 0; i < ntracked && !live; i++) live = guest >= tracked[i].lo && guest + n <= tracked[i].hi;
-    int r = 0;
-    if (live) {
-#if defined(A64_WRITE_TRACK) && !defined(__EMSCRIPTEN__)
-        if (__atomic_load_n(&a64_dirty[(uint32_t)guest >> 12], __ATOMIC_ACQUIRE)) r = 2;
-#endif
-        if (!r) memcpy(GP(guest), src, (size_t)n), r = 1;
-    }
-    UNLOCK();
-    hos_noaccess_write(0);
-    return r;
 }
 
 /* The guest memory the GPU can reach (every mapping's guest range, merged, page aligned), for the renderer's change
@@ -234,34 +203,15 @@ int hos_gpu_guest_ranges(uint64_t (*out)[2], int max) {
             capmerged = nall + 64;
             merged = (uint64_t (*)[2])realloc(merged, (size_t)capmerged * sizeof *merged);
         }
-        /* (hookshot) the GPU mappings come sorted by VA, which is their guest order when each maps its own address (the
-           native NVN pools): the tracked pools alone are sorted, then the two lists merged. A qsort of all of them ran
-           on the game's main thread at every submit after a pool came or went (OoT's change every frame): qsort and its
-           comparator were the main thread's busiest host code when it ran alone. Other mappings: qsort as before */
-        static uint64_t (*side)[2];
-        static int capside;
-        if (capside < nall) {
-            capside = nall + 64;
-            side = (uint64_t (*)[2])realloc(side, (size_t)capside * sizeof *side);
-        }
-        int sorted = 1;
         for (int i = 0; i < nmaps; i++) {
-            side[i][0] = maps[i].guest & ~0xFFFULL;
-            side[i][1] = (maps[i].guest + maps[i].size + 0xFFF) & ~0xFFFULL;
-            if (i && side[i][0] < side[i - 1][0]) sorted = 0;
+            merged[i][0] = maps[i].guest & ~0xFFFULL;
+            merged[i][1] = (maps[i].guest + maps[i].size + 0xFFF) & ~0xFFFULL;
         }
-        for (int i = 0; i < ntracked; i++) side[nmaps + i][0] = tracked[i].lo, side[nmaps + i][1] = tracked[i].hi;
-        if (sorted) {   /* (the tracked pools are kept sorted: hos_gpu_track) */
-            int a = 0, b = nmaps, k = 0;
-            while (a < nmaps || b < nall) {
-                const int take_a = b >= nall || (a < nmaps && side[a][0] <= side[b][0]);
-                const int from = take_a ? a++ : b++;
-                merged[k][0] = side[from][0], merged[k][1] = side[from][1], k++;
-            }
-        } else {
-            memcpy(merged, side, (size_t)nall * sizeof *merged);
-            qsort(merged, (size_t)nall, sizeof *merged, cmp_range);
+        for (int i = 0; i < ntracked; i++) {
+            merged[nmaps + i][0] = tracked[i].guest & ~0xFFFULL;
+            merged[nmaps + i][1] = (tracked[i].guest + tracked[i].size + 0xFFF) & ~0xFFFULL;
         }
+        qsort(merged, (size_t)nall, sizeof *merged, cmp_range);
         nmerged = 0;
         /* ranges less than 16 MB apart are one: a GetWriteWatch call costs about what 16 MB of range does, and
            TOTK maps ~4000 pieces */
@@ -537,7 +487,7 @@ static uint32_t ioctl_gpu(int fd, uint32_t group, uint32_t nr, uint64_t p, uint6
         return NV_OK;
     case 0x18: case 0x1A: {   /* ALLOC_GPFIFO_EX(2) {u32 entries, jobs, flags; NvFence out; reserved} */
         LOCK();
-        if (!fds[fd].syncpt) {   /* (hookshot: ids are used again after the last one; they index syncpt[] and syncpt_max[]) */
+        if (!fds[fd].syncpt) {   /* (longshot: ids are used again after the last one; they index syncpt[] and syncpt_max[]) */
             fds[fd].syncpt = next_syncpt++;
             if (next_syncpt >= SYNCPTS) next_syncpt = 24;
         }
@@ -553,7 +503,7 @@ static uint32_t ioctl_gpu(int fd, uint32_t group, uint32_t nr, uint64_t p, uint6
         uint32_t n = G32(p + 8), flags = G32(p + 12);
         uint64_t entries = in2 && in2size >= (uint64_t)n * 8 ? in2 : p + 24;   /* Ioctl2: inline; else after it */
         (void)size;
-        if (!hos_guest_range(entries, (uint64_t)n * 8)) return NV_BAD_PARAMETER;   /* (hookshot) */
+        if (!hos_guest_range(entries, (uint64_t)n * 8)) return NV_BAD_PARAMETER;   /* (longshot) */
         int sp = fds[fd].syncpt;
         /* add_increment (bit 1): the kernel appends two sync point increments after the work (suyu's
            BuildIncrementCommandList): the fence is the value they reach */
@@ -674,7 +624,7 @@ static uint32_t ioctl(Ctx *c, int fd, uint32_t cmd, uint64_t buf, uint64_t x2, u
     uint32_t nr = cmd & 0xFF, group = (cmd >> 8) & 0xFF;
     uint64_t size = (cmd >> 16) & 0x3FFF;
     uint32_t r;
-    /* (hookshot) the argument buffers lie in guest memory (the handlers read fixed fields up to 0x100 past the start) */
+    /* (longshot) the argument buffers lie in guest memory (the handlers read fixed fields up to 0x100 past the start) */
     if (!hos_guest_range(buf, size + 0x100) || (x2 && !hos_guest_range(x2, x2size))) return NV_BAD_PARAMETER;
     switch (fds[fd].type) {
     case DEV_NVMAP: r = ioctl_nvmap(nr, buf); break;

@@ -14,7 +14,7 @@ extension asked for only when wanted, only that feature on, the profile and the 
 global-address fallback are checked in the source. Whether it is wanted (native_fadd_wanted, vk_main.cpp) is compiled
 alone against a table: unset, NVIDIA's driver, and Intel's Windows driver on the Meteor Lake and Arrow Lake iGPUs (PCI
 device 0x7Dxx) from driver 101.9175 on, Battlemage (Arc B-series, 0xE2xx) from 101.9154 on, the Panther Lake iGPUs
-(0xB0xx) from 101.9150 on and the Lunar Lake iGPUs (0x64xx) from 101.8991 on, the families and drivers it was run on (Panther Lake's loop lost the adds
+(0xB0xx) from 101.9150 on and the Lunar Lake iGPUs (0x64xx) from 101.8991 on, the families and drivers it was run on (Longshot issue 618: Panther Lake's loop lost the adds
 of the game's exposure, a milky white haze) (not Intel's other GPUs, older drivers, RADV,
 AMD's, Mesa's Intel driver or NVK); set, RX_VK_NATIVE_FADD by #2042's rule on any driver, so =on is on and =off, =false,
 =no and empty are off. Nothing runs on a GPU.
@@ -25,13 +25,21 @@ import argparse
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 
-RUN_ALL_ARGS = ["--cxx", "{cxx}", "--headers", "{spirv_headers}", "--spirv-val", "{spirv_val}", "--vulkan-headers", "{vulkan_headers}"]
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # (python -I leaves this folder off the path)
+import check_libs  # noqa: E402
+
+RUN_ALL_ARGS = ["--cxx", "{cxx}", "--headers", "{spirv_headers}", "--spirv-val", "{spirv_val}", "--vulkan-headers", "{vulkan_headers}",
+                "--lib", "{lib:sirit}"]
 # (spirv-val: SPIRV-Tools comes with the Linux runner's packages, not on Windows)
 RUN_ALL_SKIP = {"windows": "needs spirv-val: checked on Linux"}
 
 ROOT = Path(__file__).resolve().parents[1]
+# (a headers folder the compiler searches anyway, /usr/include: no -isystem for it, which would put it before the C++
+# library's own and break <cstdlib>'s #include_next <stdlib.h>)
+SYSTEM_INCLUDES = (Path("/usr/include"), Path("/usr/local/include"))
 VK = ROOT / "gpu" / "vk"
 SPIRV = VK / "eden" / "shader_recompiler" / "backend" / "spirv"
 
@@ -192,11 +200,13 @@ def check_source():
         raise SystemExit("FAIL: EmitContext has no native_f32_add")
     main_cpp = (VK / "vk_main.cpp").read_text(encoding="utf-8")
     device = cut(main_cpp, "bool create_device() {", "vk_main.cpp")
+    if "#ifdef _WIN32\n    constexpr bool fadd_windows = true;\n#else\n    constexpr bool fadd_windows = false;\n#endif" not in device:
+        raise SystemExit("FAIL: create_device does not pass the platform to native_fadd_wanted")
     for piece, why in (
         ("if (fadd_wanted) optional(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME, atomic_float);",
          "VK_EXT_shader_atomic_float is not asked for, or is asked for where the native add is not wanted"),
-        ('getenv("RX_VK_NATIVE_FADD")', "RX_VK_NATIVE_FADD is not read"),
-        ("const bool fadd_wanted = native_fadd_wanted(fadd_env, fadd_driver.driverID, dev.props.deviceID, dev.props.driverVersion);",
+        ("setting_choice(settings_start().native_float_add)", "the native_float_add setting (RX_VK_NATIVE_FADD) is not read"),
+        ("const bool fadd_wanted = native_fadd_wanted(fadd_env, fadd_driver.driverID, dev.props.deviceID, dev.props.driverVersion, fadd_windows);",
          "the native add is not decided by native_fadd_wanted from the switch, the driver, the GPU and its driver's version"),
         # (the driver is asked once, at the function's start, for the mesh mode too: the order is checked below)
         ("        p2.pNext = &fadd_driver;\n        vkGetPhysicalDeviceProperties2(dev.physical, &p2);\n    }\n",
@@ -222,7 +232,8 @@ def check_source():
     # (the program cache's stamp: program_cache_stamp, vk_progcache.cpp, hashes translator_stamp's, which says what the
     # translator is told; it was disk_stamp's before #2323)
     progcache = (VK / "vk_progcache.cpp").read_text(encoding="utf-8")
-    if "translator_stamp()" not in cut(progcache, "uint64_t program_cache_stamp() {", "vk_progcache.cpp"):
+    if "program_cache_stamp_of(kProgramCacheFormat)" not in cut(progcache, "uint64_t program_cache_stamp() {", "vk_progcache.cpp") or \
+            "translator_stamp()" not in cut(progcache, "uint64_t program_cache_stamp_of(uint32_t format) {", "vk_progcache.cpp"):
         raise SystemExit("FAIL: the program cache's stamp no longer holds translator_stamp's: update this check")
     stamp = shader[shader.index("uint64_t translator_stamp() {"):]
     if "profile().support_float32_atomic_add" not in stamp[:stamp.index("return h;")]:
@@ -232,14 +243,14 @@ def check_source():
 # RX_VK_NATIVE_FADD's value (None: unset), the driver (VkDriverId: the Vulkan specification's numbers), the GPU (PCI
 # device), its driver's version (Intel's Windows encoding: 101.9175 is 101 << 14 | 9175), and whether the float add is then
 # asked to be the GPU's own: unset, NVIDIA's driver and Intel's Windows driver on 0x7Dxx from 101.9175, on 0xE2xx
-# (Battlemage) from 101.9154, on 0xB0xx (Panther Lake: the Arc B390, 0xB080) from 101.9150 and on 0x64xx
+# (Battlemage) from 101.9154, on 0xB0xx (Panther Lake: the Arc B390, 0xB080, issue 618) from 101.9150 and on 0x64xx
 # (Lunar Lake: the Arc 140V, 0x64A0) from 101.8991; set, #2042's rule
-# (hookshot_env.h env_value_off) whatever the driver
+# (longshot_env.h env_value_off) whatever the driver
 DRIVERS = {"AMD_PROPRIETARY": 1, "MESA_RADV": 3, "NVIDIA_PROPRIETARY": 4, "INTEL_PROPRIETARY_WINDOWS": 5,
            "INTEL_OPEN_SOURCE_MESA": 6, "MESA_NVK": 24}
 MEASURED = 101 << 14 | 9175
 BMG_MEASURED = 101 << 14 | 9154   # (Battlemage: the driver a B580 was run on)
-PTL, PTL_MEASURED = 0xB080, 101 << 14 | 9150   # (Panther Lake: the Arc B390 and its driver)
+PTL, PTL_MEASURED = 0xB080, 101 << 14 | 9150   # (Panther Lake: the Arc B390 and its driver, issue 618)
 LNL_MEASURED = 101 << 14 | 8991   # (Lunar Lake: the Arc 140V's driver)
 MTL, ARL, LNL, IRIS_XE, ARC_A770, BMG, BMG_B570 = 0x7D55, 0x7D51, 0x64A0, 0x9A49, 0x56A0, 0xE20B, 0xE20C
 INTEL_WIN = "INTEL_PROPRIETARY_WINDOWS"
@@ -257,6 +268,8 @@ SWITCH_CASES = ([(None, "NVIDIA_PROPRIETARY", 0x2684, 0, 1)] +
                  (None, INTEL_WIN, LNL, LNL_MEASURED - 1, 0), (None, INTEL_WIN, MTL, LNL_MEASURED, 0),
                  (None, INTEL_WIN, PTL, LNL_MEASURED, 0), (None, "INTEL_OPEN_SOURCE_MESA", LNL, LNL_MEASURED, 0),
                  ("0", INTEL_WIN, LNL, LNL_MEASURED, 0)] +
+                [(None, "AMD_PROPRIETARY", 0x1114, 0x8001a0, 1), (None, "AMD_PROPRIETARY", 0x1114, 0x80019f, 0),
+                 (None, "AMD_PROPRIETARY", 0x7550, 0x8001a0, 0), ("0", "AMD_PROPRIETARY", 0x1114, 0x8001a0, 0)] +
                 [(None, d, MTL, MEASURED, 0) for d in DRIVERS if d not in ("NVIDIA_PROPRIETARY", INTEL_WIN)] +
                 [(v, d, 0, 0, 1) for v in ("1", "on", "yes", "true", "2") for d in ("MESA_RADV", "NVIDIA_PROPRIETARY")] +
                 [(v, "AMD_PROPRIETARY", 0, 0, 1) for v in ("1", "on")] + [("1", "INTEL_OPEN_SOURCE_MESA", MTL, 0, 1)] +
@@ -278,10 +291,15 @@ int main(int argc, char** argv) {
         const char* v = strcmp(argv[i], "-unset") ? argv[i] : nullptr;
         const VkDriverId driver = static_cast<VkDriverId>(atoi(argv[i + 1]));
         const uint32_t device = (uint32_t)strtoul(argv[i + 2], nullptr, 0), version = (uint32_t)strtoul(argv[i + 3], nullptr, 0);
-        const bool got = native_fadd_wanted(v, driver, device, version);
+        const bool got = native_fadd_wanted(v, driver, device, version, true);
         if (got != (atoi(argv[i + 4]) != 0)) {
             printf("FAIL: RX_VK_NATIVE_FADD=[%s], driver %d, device 0x%04x, version %u.%u: %s\n", v ? v : "(unset)",
                    static_cast<int>(driver), device, version >> 14, version & 0x3fff, got ? "native" : "the loop");
+            return 1;
+        }
+        if (!v && driver == VK_DRIVER_ID_AMD_PROPRIETARY && device == 0x1114 &&
+            native_fadd_wanted(v, driver, device, version, false)) {
+            puts("FAIL: AMD proprietary Linux driver defaults to native float add");
             return 1;
         }
     }
@@ -295,14 +313,14 @@ def check_switch(cxx, tmp, vulkan_headers):
     wanted = cut(main_cpp, "static bool native_fadd_wanted(", "vk_main.cpp")
     # (the list itself is device_policy.h's, asked by the function cut here: the two are compiled together, with the Vulkan
     # headers' own driver numbers, which DRIVERS must be)
-    if "policy_rule::native_fadd_listed(driver, device, version)" not in wanted:
+    if "policy_rule::native_fadd_listed(driver, device, version, windows)" not in wanted:
         raise SystemExit("FAIL: native_fadd_wanted no longer asks device_policy.h's list (a second copy of it?)")
     cpp, exe = tmp / "switch.cpp", tmp / "switch"
     drivers = " && ".join("VK_DRIVER_ID_%s == %d" % kv for kv in DRIVERS.items())
     cpp.write_text(SWITCH_FIXTURE.replace("@@DRIVERS@@", drivers).replace("@@WANTED@@", wanted), encoding="utf-8")
     # (-isystem: the renderer's headers are not this check's to warn about)
-    headers = ["-isystem", str(VK)] + (["-isystem", str(vulkan_headers)] if vulkan_headers else [])
-    r = subprocess.run([cxx, "-std=c++20", "-include", str(VK / "compat" / "hookshot_env.h"), "-Wall", "-Wextra", "-Werror",
+    headers = ["-isystem", str(VK)] + (["-isystem", str(vulkan_headers)] if vulkan_headers and Path(vulkan_headers).resolve() not in SYSTEM_INCLUDES else [])
+    r = subprocess.run([cxx, "-std=c++20", "-include", str(VK / "compat" / "longshot_env.h"), "-Wall", "-Wextra", "-Werror",
                         *headers, str(cpp), "-o", str(exe)], capture_output=True, text=True, timeout=120)
     if r.returncode:
         print(r.stdout + r.stderr)
@@ -325,6 +343,7 @@ def check_switch(cxx, tmp, vulkan_headers):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--headers", type=Path, required=True)
+    parser.add_argument("--lib", help="libsirit.a (tests/check_libs.py; built here when not given)")
     parser.add_argument("--cxx", default="g++")
     parser.add_argument("--spirv-val", default="spirv-val")
     # (for native_fadd_wanted, compiled with device_policy.h's list; without it, the compiler's own include path)
@@ -357,7 +376,7 @@ def main():
         cpp.write_text(fixture, encoding="utf-8")
         r = subprocess.run([args.cxx, "-std=c++20", "-O1", "-I" + str(sirit / "include"), "-I" + str(sirit / "src"),
                             "-I" + str(args.headers), "-I" + str(VK / "eden"), "-I" + str(VK / "compat"), str(cpp),
-                            *map(str, sorted((sirit / "src").rglob("*.cpp"))), "-o", str(exe)],
+                            *check_libs.inputs("sirit", args.cxx, args.headers, given=args.lib), "-o", str(exe)],
                            capture_output=True, text=True, timeout=600)
         if r.returncode:
             print(r.stdout + r.stderr)

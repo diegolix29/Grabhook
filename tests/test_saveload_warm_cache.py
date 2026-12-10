@@ -7,10 +7,14 @@ Checks the behaviors behind save-load warm-cache stalls and skipped 3D draws (no
   - Create-time indexing: when !precompile_wanted() && programs_load_at_create() && !program_cache_kept_keys().empty(),
     pipeline_cache_play() runs the lightweight index-only path (start_note_refs, notes/state open, computes_plan,
     programs_index) with zero compilation; and programs_frames_note() / load_wait_note() never poison
-    hookshot_load_start.txt when !precompile_wanted().
+    longshot_load_start.txt when !precompile_wanted().
   - No cache probe: a pipeline state new to play goes to the background build as on `main`, with no non-compiling ask of
     the caches first (that probe is left to its own change); a noted state the loader yielded to first use is still asked
     of its cache once, as on `main`.
+  - A pipeline made ahead and let go undrawn (pipelines_undrawn_tick_at, tests/test_undrawn_pipelines.py): its draw makes
+    its program's modules again where they went, asks its cache, and never counts it as a load the caches lacked.
+  - The record of drawn pipelines (longshot_pipelines_drawn.bin, tests/test_pipelines_drawn.py): a key's first draw this
+    session is written once, however its pipeline is made; a later draw is not, and a lit variant's never.
 
 python -I -B tests/test_saveload_warm_cache.py [--cxx g++] [--source-dir .]
 """
@@ -24,6 +28,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # (python -I leaves the check's own folder off the path)
 from srccut import block   # noqa: E402
+from area_settings import SETTINGS_CXX   # noqa: E402
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
@@ -48,8 +53,13 @@ FIXTURE = r"""
 #include <utility>
 #include <vector>
 
-#include "compat/hookshot_env.h"
+#include "compat/longshot_env.h"
+#include "pipe_fast.h"
 #include "quick_pipe.h"
+#include "setting_text.h"   // (setting_number, setting_choice: the settings as the old switches' text)
+using mkwvk::setting_choice;
+using mkwvk::setting_number;
+@SETTINGS_CXX@
 
 #define PROF_EXACT() ((void)0)
 #define FINE_N(a, b) ((void)0)
@@ -60,11 +70,9 @@ using VkPipeline = void*;
 using VkPipelineCache = void*;
 using VkPrimitiveTopology = int;
 
-template <class K, class V>
-using FlatMap = std::unordered_map<K, V>;
-
 struct {
     struct { bool pipelineCreationCacheControl = true; } vk13;
+    bool eds3_blend = true, eds3_polygon = true, eds3_clamp = true, eds3_a2c = true;
 } dev;
 
 struct PipeEntry {
@@ -77,7 +85,21 @@ struct Program {
     uint64_t key = 0;
     uint64_t variant = 0;
     bool fallback = false;
+    bool rt_gi = false;       // (a Ray tracing row's lit variant, vk_rt_lit.cpp: none here)
+    uint8_t rt_refl = 0;
     bool modules_dropped = false;
+    bool mesh = false;
+    struct StageStub {
+        uint32_t vk_stage = 0;
+        struct {
+            struct {
+                bool Generic(size_t) const { return false; }
+            } loads{};
+            bool stores_frag_color[8]{};
+            uint8_t frag_color_components[8]{};
+        } info{};
+    };
+    std::vector<StageStub> stages{};
 };
 
 struct NvnState {
@@ -127,6 +149,13 @@ struct ComputePlan {
 };
 
 static thread_local PipeFast pipe_fast[2]{};
+static thread_local int pipe_fast_mode = 0;
+static inline mkwvk::pipe_fast::StateT<PipeEntry>& pipe_fast_tls() {
+    static thread_local mkwvk::pipe_fast::StateT<PipeEntry> st;
+    return st;
+}
+static inline void pipe_fast_check_record(mkwvk::pipe_fast::StateT<PipeEntry>&, const Program&, const Targets&, uint8_t,
+                                          uint64_t, uint64_t, PipeEntry*, PipeEntry*, bool) {}
 static thread_local bool ask_start_first = false;
 thread_local bool gate_busy = false;
 static thread_local bool slow_full_build = false;
@@ -149,6 +178,8 @@ static std::unordered_map<uint64_t, std::unique_ptr<PipeEntry>> pipelines;
 static std::mutex kept_ready_mu;
 static std::unordered_map<uint64_t, VkPipeline> kept_ready;
 static std::atomic<size_t> kept_ready_n{0};
+[[maybe_unused]] static std::unordered_set<uint64_t> kept_released;
+[[maybe_unused]] static std::atomic<int64_t> kept_rebuilt{0}, kept_rebuilt_cold{0};
 
 std::mutex note_mu, state_mu;
 FILE* note_file = nullptr;
@@ -183,10 +214,10 @@ static ComputePlan stub_compute_plan;
 
 int stub_build_calls = 0;
 static int stub_build_probe_calls = 0;
-static int stub_build_probe_ask_start_first = 0;
+[[maybe_unused]] static int stub_build_probe_ask_start_first = 0;
 static int stub_jobs_pushed = 0;
-static int stub_predicted_use_calls = 0;
-static int stub_predicted_use_how = 0;
+[[maybe_unused]] static int stub_predicted_use_calls = 0;
+[[maybe_unused]] static int stub_predicted_use_how = 0;
 int64_t st_link_us = 0, st_links = 0;
 static int fake_pipe_token = 1;
 
@@ -228,6 +259,7 @@ inline void play_cache_begin() {
     stub_pcache_ready_at_play_begin = (pcache != nullptr);
 }
 inline void programs_play_begin() { ++stub_programs_play_begin_calls; }
+inline void programs_start_measure(bool) {}
 
 #ifdef __linux__
 inline bool prepare_left_workers() { return true; }
@@ -236,7 +268,7 @@ inline bool read_meminfo(uint64_t*, uint64_t*, uint64_t*, uint64_t*, bool*) { re
 inline uint64_t avail_reserve(const char*) { return 0; }
 inline uint64_t commit_reserve(const char*) { return 0; }
 inline uint64_t shortfall(uint64_t, uint64_t, uint64_t, uint64_t, bool) { return 0; }
-inline bool should_drop_modules(uint64_t, uint64_t, const char*, const char*) { return false; }
+inline bool should_drop_modules(uint64_t, uint64_t, const char*, const char*, bool = false) { return false; }
 }
 inline size_t program_cache_drop_modules() { return 0; }
 #if defined(__GLIBC__)
@@ -258,11 +290,18 @@ inline uint64_t pipeline_key(const Program& p, const NvnState&, const Targets&, 
 inline bool pipeline_note(uint64_t, const Program&, const NvnState&, const Targets&, VkPrimitiveTopology, const uint8_t*) {
     return stub_fresh_note;
 }
+static std::vector<uint64_t> stub_drawn;   // (pipeline_drawn's keys, in order)
+inline void pipeline_drawn(uint64_t key) { stub_drawn.push_back(key); }
 inline bool predicted_key(uint64_t) { return stub_predicted; }
 inline void predicted_use(int how) { ++stub_predicted_use_calls; stub_predicted_use_how = how; }
 inline bool gpl_wanted() { return stub_gpl; }
 inline bool program_modules_dropped(const Program& p) { return p.modules_dropped; }
-inline bool program_cache_complete_graphics(const Program&) { return true; }
+static int stub_complete_calls = 0;
+inline bool program_cache_complete_graphics(const Program& p) {   // (the modules made again: build_graphics can use them)
+    ++stub_complete_calls;
+    const_cast<Program&>(p).modules_dropped = false;
+    return true;
+}
 inline VkPipeline gpl_link(const Program&, const NvnState&, const Targets&, VkPrimitiveTopology, uint64_t[2]) { return nullptr; }
 inline void gpl_build_cold(const Program&, const NvnState&, const Targets&, VkPrimitiveTopology, int, uint64_t) {}
 inline uint64_t texture_frame_no() { return stub_frame_no; }
@@ -291,6 +330,7 @@ inline VkPipeline build_graphics(const Program& p, const NvnState&, const Target
 inline void jobs_push(std::function<void()>, bool = false, std::atomic<bool>* = nullptr, std::function<void()> = {}) {
     ++stub_jobs_pushed;
 }
+inline void jobs_push_late(std::function<void()>, std::atomic<bool>* = nullptr, std::function<void()> = {}) { std::abort(); }
 
 // ---- Production blocks cut from gpu/vk/vk_draw.cpp ----
 #include "graphics_pipeline.inc"
@@ -310,15 +350,23 @@ inline Waits waits_verdict(double long_ms, bool struck_before) {
     return Waits::kFine;
 }
 inline bool caches_lacked(long long n) { return n > kNotInCacheMost; }
+constexpr uint64_t kShortRamMb = 1536;
+inline bool ram_short(uint64_t avail_mb) { return avail_mb < kShortRamMb; }
+enum class Marker { kLacked };
+inline bool marker_counts(Marker, uint32_t) { return true; }
 inline bool strike_write(const std::string&, double) { ++stub_strike_writes; return true; }
 inline bool marker_write(const std::string&, double, double) { ++stub_marker_writes; return true; }
 inline bool marker_write_lacked(const std::string&, long long) { ++stub_lacked_writes; return true; }
 } // namespace load_default
 
-static std::string load_fallback_path() { return "hookshot_load_start.txt"; }
+static std::string load_fallback_path() { return "longshot_load_start.txt"; }
+static uint32_t ram_total_mb() { return 16384; }
 static std::atomic<bool> struck_last_session{false};
-static std::atomic<int64_t> wait_worst_ns{0}, wait_long_ns{0};
-static std::atomic<bool> wait_marked{false}, wait_struck{false};
+static uint64_t sampled_load_ram_mb() { return UINT64_MAX; }   // (there is no RAM sample: every long wait counts)
+static std::atomic<int64_t> wait_worst_ns{0}, wait_long_ns{0}, wait_short_ns{0}, wait_unfiltered_ns{0};
+static std::atomic<bool> wait_struck{false};
+static std::mutex marker_mu;
+static bool wait_marked = false, lacked_marked = false;
 
 #include "load_wait_note.inc"
 #include "programs_frames_note.inc"
@@ -463,12 +511,12 @@ int main() {
     CHECK(stub_pcache_init_calls == 1 && stub_pcache_ready_at_play_begin);
     CHECK(stub_programs_index_calls == 0);
 
-    // 4. Safety-net guard: RX_VK_PRECOMPILE=0 (!precompile_wanted) must NOT poison hookshot_load_start.txt or strike.
+    // 4. Safety-net guard: RX_VK_PRECOMPILE=0 (!precompile_wanted) must NOT poison longshot_load_start.txt or strike.
     stub_precompile_wanted = false;
     stub_load_at_create = true;
     census.load_pipes_cold = 500;
     census.load_computes_cold = 50;
-    wait_worst_ns = 0; wait_long_ns = 0; wait_marked = false; wait_struck = false;
+    wait_worst_ns = 0; wait_long_ns = 0; wait_marked = false; lacked_marked = false; wait_struck = false;
     stub_marker_writes = 0; stub_strike_writes = 0; stub_lacked_writes = 0;
     programs_frames_note();
     load_wait_note(3000LL * 1000000LL);
@@ -510,6 +558,73 @@ int main() {
     CHECK(e2 && !e2->ready.load());
     CHECK(stub_build_probe_calls == 1 && census.load_pipes_cold.load() == 1 && stub_jobs_pushed == 1);
 
+    // 6b. A noted state whose pipeline was made ahead and let go undrawn (pipelines_undrawn_tick_at), its program's modules
+    //     let go too since (load_work): the modules made again on this thread, the pipeline made from its cache at once, and
+    //     not counted as one the caches lacked at a load (programs_frames_note would write the start marker from that).
+    reset_pipe_counters();
+    stub_probe_hits = true;
+    stub_complete_calls = 0;
+    Program p2b{0x17, 1, false, false};
+    p2b.modules_dropped = true;
+    const uint64_t k2b = pipeline_key(p2b, s, at, 3);
+    kept_ready[k2b] = nullptr;
+    kept_released.insert(k2b);
+    kept_ready_n.store(kept_ready.size(), std::memory_order_release);
+    PipeEntry* e2b = graphics_pipeline(p2b, s, at, 3, types);
+    CHECK(e2b && e2b->ready.load() && e2b->pipeline.load() != nullptr);
+    CHECK(stub_complete_calls == 1 && stub_build_probe_calls == 1 && stub_jobs_pushed == 0);
+    CHECK(census.load_pipes_cold.load() == 0 && !kept_released.count(k2b));
+    //     ... and one whose cache has it no more goes to the background build, still not counted as a load's.
+    reset_pipe_counters();
+    stub_probe_hits = false;
+    Program p2c{0x18, 1, false, false};
+    const uint64_t k2c = pipeline_key(p2c, s, at, 3);
+    kept_ready[k2c] = nullptr;
+    kept_released.insert(k2c);
+    kept_ready_n.store(kept_ready.size(), std::memory_order_release);
+    PipeEntry* e2c = graphics_pipeline(p2c, s, at, 3, types);
+    CHECK(e2c && !e2c->ready.load() && stub_jobs_pushed == 1);
+    CHECK(census.load_pipes_cold.load() == 0);
+
+    // 7. RX_VK_PIPE_FAST=1 fast L1 path: creates once and hits L1 on repeat without re-probing or pushing jobs.
+    reset_pipe_counters();
+    pipe_fast_mode = 1;
+    Program p3{0x22, 1, false, false};
+    PipeEntry* e3a = graphics_pipeline(p3, s, at, 3, types);
+    PipeEntry* e3b = graphics_pipeline(p3, s, at, 3, types);
+    CHECK(e3a && e3a == e3b && stub_jobs_pushed == 1);
+
+    // 8. A key's first draw this session is written in the record of drawn pipelines (pipeline_drawn), once, whichever way
+    //    it is made (new, kept ready, deferred, let go); a later draw of it is not; a lit variant's (not in the notes) never.
+    pipe_fast_mode = 0;
+    reset_pipe_counters();
+    const size_t drawn_before = stub_drawn.size();
+    CHECK(std::count(stub_drawn.begin(), stub_drawn.end(), k2b) == 1);   // (6b: one let go, drawn)
+    CHECK(std::count(stub_drawn.begin(), stub_drawn.end(), k2) == 1);    // (6: one deferred, drawn)
+    Program p4{0x31, 1, false, false};
+    const uint64_t k4 = pipeline_key(p4, s, at, 3);
+    kept_ready[k4] = reinterpret_cast<VkPipeline>(static_cast<uintptr_t>(0x4444));   // (made ahead: kept ready)
+    kept_ready_n.store(kept_ready.size(), std::memory_order_release);
+    PipeEntry* e4 = graphics_pipeline(p4, s, at, 3, types);
+    PipeEntry* e4b = graphics_pipeline(p4, s, at, 3, types);
+    CHECK(e4 && e4 == e4b && e4->ready.load());
+    Program p5{0x32, 1, false, false};
+    const uint64_t k5 = pipeline_key(p5, s, at, 3);
+    graphics_pipeline(p5, s, at, 3, types);   // (new to play: the background build)
+    graphics_pipeline(p5, s, at, 3, types);
+    Program p6{0x33, 1, false, false};
+    p6.rt_gi = true;
+    kept_ready[pipeline_key(p6, s, at, 3)] = reinterpret_cast<VkPipeline>(static_cast<uintptr_t>(0x6666));   // (taken)
+    kept_ready_n.store(kept_ready.size(), std::memory_order_release);
+    CHECK(graphics_pipeline(p6, s, at, 3, types)->ready.load());
+    Program p7{0x34, 1, false, false};
+    p7.rt_refl = 1;
+    kept_ready[pipeline_key(p7, s, at, 3)] = reinterpret_cast<VkPipeline>(static_cast<uintptr_t>(0x7777));   // (taken)
+    kept_ready_n.store(kept_ready.size(), std::memory_order_release);
+    CHECK(graphics_pipeline(p7, s, at, 3, types)->ready.load());
+    CHECK(stub_drawn.size() == drawn_before + 2);
+    CHECK(std::count(stub_drawn.begin(), stub_drawn.end(), k4) == 1 && std::count(stub_drawn.begin(), stub_drawn.end(), k5) == 1);
+
     if (fails) {
         std::fprintf(stderr, "FAIL: %d checks failed\n", fails);
         return 1;
@@ -550,7 +665,7 @@ def main():
         (tmp / "programs_index.inc").write_text(pi_inc + "\n", encoding="utf-8")
         cpp = tmp / "fixture.cpp"
         exe = tmp / ("fixture.exe" if os.name == "nt" else "fixture")
-        cpp.write_text(FIXTURE, encoding="utf-8")
+        cpp.write_text(FIXTURE.replace("@SETTINGS_CXX@", SETTINGS_CXX), encoding="utf-8")
         cmd = [args.cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-pthread",
                "-I", str(tmp), "-I", str(src_root / "gpu/vk"), str(cpp), "-o", str(exe)]
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
@@ -558,7 +673,7 @@ def main():
             sys.stderr.write(res.stdout + res.stderr)
             return 1
         env = {k: v for k, v in os.environ.items()
-               if k not in ("RX_VK_SYNC_PIPELINES", "HOOKSHOT_PREPARE_ONLY", "RX_VK_NO_PROGRAM_CACHE", "RX_VK_NO_STATE_LIST")}
+               if k not in ("RX_VK_SYNC_PIPELINES", "LONGSHOT_PREPARE_ONLY", "RX_VK_NO_PROGRAM_CACHE", "RX_VK_NO_STATE_LIST")}
         if os.name == "nt":
             cxx_dir = str(Path(args.cxx).resolve().parent)
             if Path(cxx_dir).is_dir():

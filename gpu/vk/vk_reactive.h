@@ -1,4 +1,4 @@
-// (hookshot) A reactive mask for the temporal upscalers, NVIDIA DLSS (vk_dlss.cpp) and AMD FSR 3.1 (vk_fsr3.cpp), not yet
+// (longshot) A reactive mask for the temporal upscalers, NVIDIA DLSS (vk_dlss.cpp) and AMD FSR 3.1 (vk_fsr3.cpp), not yet
 // AMD FSR 4 (vk_fsr4.cpp takes none: it runs as it does without RX_VK_REACTIVE): where the scene's transparent draws
 // (water, smoke, fire, glows) changed it. They write no depth and have no motion of their own,
 // so an upscaler takes them for the surface behind and smears or ghosts them; where the mask is set it leans on this frame
@@ -8,9 +8,10 @@
 // scene's colour copied before them (copy_scene); at the upscale, what the scene's target holds now is compared with
 // that copy (shaders/reactive_mask.comp), and the difference is the mask.
 //
-// Off unless RX_VK_REACTIVE=1: which draws are the transparent ones is a guess from their state, and it is not yet checked
-// in the game. RX_VK_REACTIVE_SCALE (1) multiplies the mask, RX_VK_REACTIVE_MAX (0.9) limits it, RX_VK_REACTIVE_DEBUG=1
-// shows it in the picture (magenta where it is set).
+// Off unless RX_VK_REACTIVE=1: which draws are the transparent ones is a guess from their state, and the guess is wrong
+// in at least one place: in Link's house the mask covered the whole picture (RX_VK_REACTIVE_DEBUG, 2026-12-03). With =1
+// DLSS and FSR 3.1 take it, and Snapdragon GSR 2 as its alpha mask. RX_VK_REACTIVE_SCALE (1) multiplies the mask,
+// RX_VK_REACTIVE_MAX (0.9) limits it, RX_VK_REACTIVE_DEBUG=1 shows it in the picture (magenta where it is set).
 #pragma once
 
 #include <cstdint>

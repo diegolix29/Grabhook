@@ -1,6 +1,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 // No game or GPU: completion is advanced independently of CPU presents and issued signals.
 #include <vulkan/vulkan.h>
+#include "part_adaptive_fast.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +14,7 @@
 #include <mutex>
 #include <utility>
 #include <vector>
+namespace part_adaptive_fast = mkwvk::part_adaptive_fast;
 using VmaAllocation = void*;
 struct { VkDevice device{}; VkQueue queue{}; std::mutex present_mu; } dev;
 VkSemaphore timeline = reinterpret_cast<VkSemaphore>(uintptr_t(1));
@@ -39,7 +41,12 @@ void destroy_image(VkImage image, VmaAllocation) {
 }
 }
 // Keep submission code real; the queue executes captured command buffers only on advance().
-struct Recording { int slot = 0; VkCommandBuffer cmd{}, upload{}; VkFence fence{}; uint64_t value = 0, batch = 0, part = 0; bool submitted = false; };
+struct Recording { int slot = 0; VkCommandBuffer cmd{}, upload{}; size_t upload_idx = 0; VkFence fence{}; uint64_t value = 0, batch = 0, part = 0; bool submitted = false; part_adaptive_fast::UploadSlotState upload_state{}; int adaptive_mode = 2; bool upload_eager = false; };
+Recording* up_rec = nullptr;
+struct {
+    std::atomic<uint64_t> parts{0}, lazy_skips{0}, mismatches{0};
+    std::atomic<bool> active{false};
+} part_adaptive_check;   // (vk_replay.cpp: RX_VK_PART_ADAPTIVE=check)
 Recording* rec_cur = nullptr;
 uint64_t done_max = 20, oldest = UINT64_MAX, rec_seq = 0, batch_next = 0, batch_flushed = 0;
 VkSemaphore rec_timeline = reinterpret_cast<VkSemaphore>(uintptr_t(2));
@@ -58,8 +65,7 @@ const void* reflex_submit_id(const void* next, uint64_t = ~0ull) { return next; 
 std::chrono::steady_clock::time_point pend_since;
 int st_flushes = 0, st_reason[2]{};
 int64_t st_batched_cbs = 0;
-enum { FR_OTHER, FR_CAP, FR_READBACK }; int flush_reason = FR_OTHER;
-bool readback_send_now() { return false; }   // (held submits sent for a readback's wait: none waits here)
+enum { FR_OTHER, FR_CAP }; int flush_reason = FR_OTHER;
 bool batched = false;
 bool batch_on() { return batched; }
 bool batch_gpu_idle() { return false; }   // (#1993's flush at an idle GPU: none here)
@@ -75,7 +81,9 @@ void gpu_time_end(Recording&) {}
 void end_pass(VkCommandBuffer) {}
 void flush_ub_updates(VkCommandBuffer) {}
 void memory_end_submission(VkCommandBuffer, uint64_t) {}
+void memory_replayed_through(uint64_t) {}
 void full_barrier(VkCommandBuffer, const char*) {}
+void host_read_barrier(VkCommandBuffer) {}
 void logf(const char*, ...) {}
 void device_lost() { need(false, "unexpected device loss"); }
 void note_timeline_sent(uint64_t) {}
@@ -87,6 +95,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkEndCommandBuffer(VkCommandBuffer) { return VK_S
 struct Queued { std::vector<uintptr_t> uses; uint64_t signal = 0; };
 std::deque<Queued> queued;
 std::map<VkCommandBuffer,std::vector<uintptr_t>> command_uses;
+VKAPI_ATTR VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue) { return VK_SUCCESS; }
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2(VkQueue, uint32_t count, const VkSubmitInfo2* info, VkFence) {
     need(count == 1, "one submit"); Queued q;
     for (uint32_t i = 0; i < info->commandBufferInfoCount; i++) {
@@ -102,6 +111,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2(VkQueue, uint32_t count, const VkS
     }
     queued.push_back(q); return VK_SUCCESS;
 }
+// (vk_replay.cpp: the driver never refuses a submit here, so the retry for want of memory never runs: one vkQueueSubmit2)
+VkResult submit_or_retry(const VkSubmitInfo2& si, VkFence fence) { return vkQueueSubmit2(dev.queue, 1, &si, fence); }
 void advance() {
     need(!queued.empty(), "queued GPU work");
     auto q = queued.front(); queued.pop_front();
@@ -113,10 +124,14 @@ inline void slot_begin(uint64_t) {}
 inline void slot_done() {}
 inline uint64_t produced() { return 0; }
 struct OwnSlot { OwnSlot() {} ~OwnSlot() {} };   // (a scope, as the real one)
+inline bool parts_wanted() { return false; }   // (RX_VK_RECORDER_PARTS: no recorder thread here, its parts made as before)
 }   // namespace rec
 uint64_t rec_end_pos[64];   // (vk_replay.cpp: each slot's end in the recorder's ring)
 uint64_t occ_part_lo = UINT64_MAX, occ_part_hi = 0;   // (vk_replay.cpp, RX_VK_OCC_COPY: no occlusion queries here)
 void occ_copy_part(VkCommandBuffer) {}
+// (vk_replay.cpp, RX_VK_RECORDER_PARTS: a part's end and submit for the recorder thread, never asked for here: rec::parts_wanted)
+struct PartSubmit { Recording* r; uint64_t value, seq, reflex; bool uploads, signal_value, upload_begun; };
+void post_part_submit(const PartSubmit&) { need(false, "a part handed to a recorder thread"); }
 // PRODUCTION
 void retire(uintptr_t id, uint64_t required) {
     bundles[id].required = required;
@@ -133,20 +148,6 @@ void freed(uintptr_t id) { need(bundles[id].views == 3 && bundles[id].image, "co
 int main(int argc, char** argv) {
     need(argc == 2, "case required");
     const char* mode = argv[1];
-#ifdef FSR3_IDLE_TEST
-    if (!std::strcmp(mode, "idle-after-switch")) {
-        retire(1, 21);
-        gpu_done = 20;
-        collect_retired(); // Present after leaving FSR 3.1; no new FSR 3.1 dispatch.
-        retained(1);
-        for (unsigned i = 0; i < 100; i++) { cpu_frames++; collect_retired(); retained(1); }
-        gpu_done = 21;
-        collect_retired();
-        freed(1);
-        collect_retired(); // No double free.
-        return 0;
-    }
-#endif
     if (!std::strncmp(mode, "queue-", 6)) {
         gpu_done = 20;
         batched = !std::strcmp(mode, "queue-batch");

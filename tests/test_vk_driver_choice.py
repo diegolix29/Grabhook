@@ -1,11 +1,11 @@
 """The Vulkan back end leaves the choice of Vulkan drivers to the system's loader (gpu/vk/vk_main.cpp load_global), no game
 or GPU required.
 
-A low-VRAM change had load_global set VK_ICD_FILENAMES to the first nv*\\nv-vk64.json in Windows' DriverStore (here only
-with RX_VK_NVIDIA_ICD=1, now gone). That variable makes the loader use that one driver file and ignore every other
-driver. DriverStore keeps the packages of NVIDIA drivers that are no longer in use (an older version, a card that has
-been replaced), and the first one found is often not the driver in use. On those PCs Vulkan listed no GPU at all, on
-NVIDIA and AMD cards alike: "vk: no Vulkan 1.3 GPU", a black window, while vulkaninfo listed the GPUs.
+Since 8e3dfde6 (#637), load_global set VK_ICD_FILENAMES to the first nv*\\nv-vk64.json in Windows' DriverStore. That
+variable makes the loader use that one driver file and ignore every other driver. DriverStore keeps the packages of
+NVIDIA drivers that are no longer in use (an older version, a card that has been replaced), and the first one found is
+often not the driver in use. On those PCs Vulkan listed no GPU at all, on NVIDIA and AMD cards alike: "vk: no Vulkan 1.3
+GPU", a black window (Longshot #821, #1312, v3.0.0-rc.6), while vulkaninfo listed the GPUs.
 
 The check cuts load_global out of vk_main.cpp, compiles its Windows branch with stand-ins for the Win32 calls (a
 DriverStore holding an old NVIDIA package), runs it, and checks that none of the loader's driver variables (VK_ICD_FILENAMES,
@@ -90,6 +90,8 @@ typedef PFN_vkVoidFunction (*PFN_vkGetInstanceProcAddr)(void*, const char*);
 typedef PFN_vkVoidFunction PFN_vkCreateInstance;
 #define VKX_GLOBAL(X) X(vkCreateInstance)
 static void fake_create_instance(void) {}
+// (NVIDIA Streamline's loader, vk_dlssg.cpp: not in this build, vulkan-1.dll is loaded as without it)
+namespace mkwvk { static PFN_vkGetInstanceProcAddr dlssg_load() { return nullptr; } }
 static PFN_vkVoidFunction fake_gipa(void*, const char* name) {
     return std::strcmp(name, "vkCreateInstance") ? nullptr : fake_create_instance;
 }

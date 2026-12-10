@@ -21,6 +21,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: python -I leaves this folder off the path)
 from srccut import between  # noqa: E402
+from area_settings import SETTINGS_CXX  # noqa: E402
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
@@ -54,7 +55,8 @@ enum VkShaderFloatControlsIndependence {
     VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL = 1,
     VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE = 2,
 };
-constexpr uint32_t VK_DRIVER_ID_AMD_PROPRIETARY = 1;
+constexpr uint32_t VK_DRIVER_ID_AMD_PROPRIETARY = 1, VK_DRIVER_ID_MESA_RADV = 3;
+#define VK_MAKE_VERSION(major, minor, patch) ((((uint32_t)(major)) << 22U) | (((uint32_t)(minor)) << 12U) | ((uint32_t)(patch)))
 struct {
     uint32_t sg32_stages = 0, subgroup_size = 32, subgroup_max = 32, driver_id = 0, max_workgroup_subgroups = 32;
     VkShaderStageFlags subgroup_stages = 0;
@@ -70,11 +72,10 @@ struct {
         bool shaderStorageImageArrayNonUniformIndexing = true, shaderUniformTexelBufferArrayNonUniformIndexing = true,
              shaderStorageTexelBufferArrayNonUniformIndexing = true;
         VkBool32 shaderBufferInt64Atomics{};
-        VkBool32 shaderInt8 = 1;   // (Hookshot's make_profile: 8- and 16-bit integers where the device has them)
     } vk12;
-    struct { VkBool32 shaderInt16 = 1; } features;
     bool float_atomic_add = false;
-    struct { struct { uint64_t minStorageBufferOffsetAlignment = 16; } limits; } props;
+    // (driverVersion: make_profile's RADV mesh workaround, need_mesh_num_workgroups, reads it)
+    struct { uint32_t driverVersion = 0; struct { uint64_t minStorageBufferOffsetAlignment = 16; } limits; } props;
     struct { bool gather_offset = false, warp64 = false, frag_shuffle_fallback = false; } policy;
 } dev;
 '''
@@ -127,10 +128,10 @@ def main():
     args = parser.parse_args()
     shader = (VK / "vk_shader.cpp").read_text(encoding="utf-8")
     internal = (VK / "vk_internal.h").read_text(encoding="utf-8")
-    fixture = (FIXTURE + between(internal, "inline bool pins_32(" if "inline bool pins_32(" in internal else "inline uint64_t storage_binding_align()", "/// A range of guest memory")
+    fixture = (FIXTURE + SETTINGS_CXX + between(internal, "inline bool pins_32(" if "inline bool pins_32(" in internal else "inline uint64_t storage_binding_align()", "/// A range of guest memory")
                + between(shader, "Shader::Profile make_profile(", "Shader::HostTranslateInfo host_info()")
                + between(shader, "const Shader::Profile& profile()", "/// The profile of a graphics stage") + CASES)
-    with tempfile.TemporaryDirectory(prefix="hookshot-profile-caps-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="longshot-profile-caps-") as tmp:
         cpp, exe = Path(tmp) / "fixture.cpp", Path(tmp) / "fixture.exe"
         cpp.write_text(fixture, encoding="utf-8")
         subprocess.run([args.cxx, "-std=c++20", "-I", str(VK / "eden"), "-I", str(ROOT / "gpu/third_party/suyu"),

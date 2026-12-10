@@ -7,9 +7,10 @@ import tempfile
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: python -I leaves this folder off the path)
 from srccut import block   # noqa: E402
+from area_settings import SETTINGS_CXX   # noqa: E402
 
-# (env_on, the switches' rule, before the code cut out of the sources: gpu/vk/compat/hookshot_env.h)
-ENV_ON_H = str(Path(__file__).resolve().parents[1] / "gpu" / "vk" / "compat" / "hookshot_env.h")
+# (env_on, the switches' rule, before the code cut out of the sources: gpu/vk/compat/longshot_env.h)
+ENV_ON_H = str(Path(__file__).resolve().parents[1] / "gpu" / "vk" / "compat" / "longshot_env.h")
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}", "--headers", "{vulkan_headers}"]
 
@@ -26,7 +27,7 @@ def main():
     a = p.parse_args()
     draw = (a.source / 'gpu/vk/vk_draw.cpp').read_text(encoding='utf-8')
     fixture = (ROOT / 'tests/recording_admission_test.cpp').read_text(encoding='utf-8')
-    record = block(draw, 'struct RecordingRes {') + ';'
+    record = block(draw, "struct SimTurfSample {") + ";" + '\n' + block(draw, 'struct RecordingRes {') + ';'
     assert 'std::vector<Stream> streams;' in record and 'std::vector<VkDescriptorPool> extra;' in record
     record = record.replace('std::vector<Stream> streams;', 'FaultVector<Stream> streams;')
     record = record.replace('std::vector<VkDescriptorPool> extra;', 'FaultVector<VkDescriptorPool> extra;')
@@ -52,7 +53,7 @@ def main():
         cases = [a.case]
     with tempfile.TemporaryDirectory(prefix='recording-admission-') as tmp:
         cpp, exe = Path(tmp) / 'fixture.cpp', Path(tmp) / 'fixture.exe'
-        cpp.write_text(fixture, encoding='utf-8')
+        cpp.write_text(SETTINGS_CXX + fixture, encoding='utf-8')
         flags = ['-fsanitize=address,undefined', '-fno-sanitize-recover=all'] if a.sanitize else []
         subprocess.run([a.cxx, '-std=c++20', '-include', ENV_ON_H, '-include', str(ROOT / 'gpu' / 'vk' / 'flat_map.h'), '-O1', '-pthread', '-Wall', '-Wextra', '-Werror', '-Wno-missing-field-initializers', *flags,
                         '-I' + str(a.headers), str(cpp), '-o', str(exe)], check=True)

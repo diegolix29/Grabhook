@@ -1,5 +1,5 @@
 /* (linux) The Win32 calls of host/posix/windows.h, on POSIX. Built into the executable and, on its own, into
-   hookshot_vk.so (each its own copy, -Bsymbolic: the executable exports nothing of it). */
+   longshot_vk.so (each its own copy, -Bsymbolic: the executable exports nothing of it). */
 #define _GNU_SOURCE
 #include <windows.h>
 #include <mmsystem.h>
@@ -12,15 +12,16 @@
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <limits.h>
+#include <link.h>
 #include <linux/futex.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
-#include <sys/uio.h>
 #include <ucontext.h>
 
-/* the guest window (third_party/a64-kit/rt/a64.h A64_HOST_BASE, host/hos.h HOS_GUEST_SPACE): one mapping, all of it
+/* the guest window (builder/rt/a64.h A64_HOST_BASE, host/hos.h HOS_GUEST_SPACE): one mapping, all of it
    readable and writable, which VirtualQuery reports as committed without asking the kernel */
 #define GUEST_LO 0x100000000000ULL
 #define GUEST_HI (GUEST_LO + (1ULL << 39))
@@ -89,19 +90,18 @@ static struct timespec rel_ms(DWORD ms) {
     struct timespec ts = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000L};
     return ts;
 }
-void WakeConditionVariable(CONDITION_VARIABLE *cv) {
+/* A sleeper registers under its associated lock before releasing that lock.
+   The sequence handles a wake between the unlock and entering the kernel. */
+static void cv_wake(CONDITION_VARIABLE *cv, int count) {
+    if (!__atomic_load_n(&cv->waiters, __ATOMIC_SEQ_CST)) return;
     __atomic_add_fetch(&cv->seq, 1, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&cv->waiters, __ATOMIC_SEQ_CST))
-        futex(&cv->seq, FUTEX_WAKE_PRIVATE, 1, NULL);
+    futex(&cv->seq, FUTEX_WAKE_PRIVATE, count, NULL);
 }
-void WakeAllConditionVariable(CONDITION_VARIABLE *cv) {
-    __atomic_add_fetch(&cv->seq, 1, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&cv->waiters, __ATOMIC_SEQ_CST))
-        futex(&cv->seq, FUTEX_WAKE_PRIVATE, INT_MAX, NULL);
-}
+void WakeConditionVariable(CONDITION_VARIABLE *cv) { cv_wake(cv, 1); }
+void WakeAllConditionVariable(CONDITION_VARIABLE *cv) { cv_wake(cv, INT_MAX); }
 static BOOL cv_wait(CONDITION_VARIABLE *cv, DWORD ms, void (*unlock)(void *), void (*relock)(void *, ULONG), void *l, ULONG flags) {
-    const uint32_t seq = __atomic_load_n(&cv->seq, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&cv->waiters, 1, __ATOMIC_SEQ_CST);
+    const uint32_t seq = __atomic_load_n(&cv->seq, __ATOMIC_SEQ_CST);
     unlock(l);
     struct timespec ts = rel_ms(ms);
     const long r = futex(&cv->seq, FUTEX_WAIT_PRIVATE, seq, ms == INFINITE ? NULL : &ts);
@@ -143,6 +143,17 @@ BOOL WaitOnAddress(volatile void *addr, void *compare, SIZE_T size, DWORD ms) {
 }
 void WakeByAddressSingle(void *addr) { futex((volatile uint32_t *)((uintptr_t)addr & ~(uintptr_t)3), FUTEX_WAKE_PRIVATE, INT_MAX, NULL); }
 void WakeByAddressAll(void *addr) { futex((volatile uint32_t *)((uintptr_t)addr & ~(uintptr_t)3), FUTEX_WAKE_PRIVATE, INT_MAX, NULL); }
+
+/* A guest atomic word needs the kernel's 32-bit comparison, with no plain read by the caller. */
+int hos_posix_wait_atomic32(volatile uint32_t *word, uint32_t expected, DWORD ms) {
+    struct timespec ts = rel_ms(ms);
+    const long r = futex(word, FUTEX_WAIT_PRIVATE, expected, ms == INFINITE ? NULL : &ts);
+    return r == 0 || errno == EAGAIN || errno == EINTR;
+}
+
+void hos_posix_wake_atomic32(volatile uint32_t *word, int all) {
+    futex(word, FUTEX_WAKE_PRIVATE, all ? INT_MAX : 1, NULL);
+}
 
 /* ---- time ---- */
 void Sleep(DWORD ms) {
@@ -194,8 +205,8 @@ static void thread_unref(HThread *t) {
         free(t);
     }
 }
-/* (NULL when calloc is refused: CreateThread then fails as Windows' does, rather than write through NULL; the out-of-memory notice
-   thread is started after a host allocation kept failing, when this one may be refused too) */
+/* (NULL when calloc is refused: CreateThread then fails as Windows' does, rather than write through NULL; the out-of-memory
+   notice's thread is started after a host allocation kept failing, when this one may be refused too) */
 static HThread *thread_new(void) {
     HThread *t = (HThread *)calloc(1, sizeof *t);
     if (!t) return NULL;
@@ -207,7 +218,7 @@ static HThread *thread_new(void) {
    only the threads'. Read from the asking thread each time, it was that thread's own mask, which shrank once hos_thread_pin
    pinned it off the reserved core: the Presentation Thread's pin, asked for from a game thread kept off that core, then
    saw no reserved core in the "process" mask and kept the Presentation Thread off it too, against render_thread_on_reserved
-   (host/hos_thread.c; Ryzen 9 9950X3D, 2026-11-09). Taken once, before main, when no thread is pinned yet.
+   (host/hos_thread.c). Taken once, before main, when no thread is pinned yet.
    Also applied when a thread first registers here (CreateThread's thread_entry, or a std::thread in thread_self on its
    first GetCurrentThread call in SetThreadDescription / SetThreadPriority), so a thread made inside a pinned replay
    (ReplayPin in gpu/vk/vk_replay.cpp) starts with the process's affinity as on Windows rather than inheriting the pin.
@@ -272,13 +283,57 @@ static void *thread_entry(void *p) {
     HThread *t = (HThread *)p;
     self_thread = t;
     t->tid = (pid_t)syscall(SYS_gettid);
-    /* (hookshot: unless its maker has pinned it by its handle already, hos_thread_start's hos_thread_pin right after
+    /* (longshot: unless its maker has pinned it by its handle already, hos_thread_start's hos_thread_pin right after
        CreateThread: the reset coming second would have put a game thread back on the reserved core) */
     pthread_mutex_lock(&t->mu);
     if (!t->pinned) apply_process_affinity(t->th);
     pthread_mutex_unlock(&t->mu);
+#if defined(__x86_64__)
+    /* (the default MXCSR, as a Windows thread starts: pthread_create passes its maker's on, and a game thread's may
+       flush (FTZ and DAZ) by its FPCR.FZ: hos_thread.c's a64_fpn_mxcsr) */
+    __builtin_ia32_ldmxcsr(0x1F80);
+#endif
     thread_finish(t->fn(t->arg));
     return NULL;
+}
+/* Round a stack request up to a page multiple; 0 when it cannot be represented (a request that large is no stack). */
+static SIZE_T stack_round(SIZE_T n) {
+    const SIZE_T page = 0xFFFF;
+    return n > (SIZE_T)-1 - page ? 0 : (n + page) & ~page;
+}
+/* The executable's static TLS block: glibc keeps it at the top of every thread's stack, so a stack that cannot hold the block
+   plus a guard page and a rest stack is either refused (pthread_create answers EINVAL: HOS_AB's 64 KiB thread never started on
+   the Deck, whose host binary's block is 0x00f1f0 = 61,936 bytes, while the same request starts in a small program) or, on a
+   glibc that takes it, leaves a few KiB of usable stack. This is a floor, not the whole of glibc's reservation: a library
+   loaded at startup brings its own block, so a refused creation is retried larger below. Read from the phdrs, once. */
+static int tls_of_main(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    if (info->dlpi_name && info->dlpi_name[0]) return 0;   /* (a library's, not the executable's) */
+    SIZE_T *out = (SIZE_T *)data;
+    for (int i = 0; i < info->dlpi_phnum; i++)
+        if (info->dlpi_phdr[i].p_type == PT_TLS) *out += (SIZE_T)info->dlpi_phdr[i].p_memsz;
+    return 1;
+}
+static SIZE_T static_tls;
+static pthread_once_t static_tls_once = PTHREAD_ONCE_INIT;
+static void static_tls_read(void) { dl_iterate_phdr(tls_of_main, &static_tls); }
+static SIZE_T static_tls_size(void) {
+    pthread_once(&static_tls_once, static_tls_read);
+    return static_tls;
+}
+/* The size a CreateThread request becomes: the executable's static TLS block plus 64 KiB when the request is smaller (glibc
+   puts that block on the thread's stack, and a glibc that accepts the small size leaves a few KiB usable), the request itself
+   when it is already bigger, the executable's 8 MB when none is asked, and 0 when it could not be a stack at all. */
+static SIZE_T stack_want(SIZE_T stack) {
+    if (!stack) return 8u << 20;
+    const SIZE_T want = stack_round(stack);
+    if (!want) return 0;
+    const SIZE_T tls = static_tls_size();
+    if (tls >= (SIZE_T)-1 - (64u << 10)) return want;
+    const SIZE_T floor = tls + (64u << 10);
+    if (floor <= want) return want;
+    const SIZE_T grown = stack_round(floor);
+    return grown ? grown : want;
 }
 HANDLE CreateThread(void *attr, SIZE_T stack, LPTHREAD_START_ROUTINE fn, void *arg, DWORD flags, DWORD *id) {
     (void)attr;
@@ -290,11 +345,24 @@ HANDLE CreateThread(void *attr, SIZE_T stack, LPTHREAD_START_ROUTINE fn, void *a
     t->fn = fn, t->arg = arg, t->refs = 2;   /* (the handle's and the thread's own) */
     pthread_attr_t a;
     pthread_attr_init(&a);
-    /* (Windows' default is the executable's: 8 MB here, as hookshot.exe's /stack; guest threads ask 64 MB) */
-    pthread_attr_setstacksize(&a, stack ? (stack + 0xFFFF) & ~(SIZE_T)0xFFFF : (8u << 20));
+    /* (Windows' default is the executable's: 8 MB here, as longshot-game.exe's /stack; guest threads ask 64 MB) */
+    SIZE_T want = stack_want(stack);
+    if (!want) {
+        pthread_attr_destroy(&a);
+        free(t);
+        last_error = ERROR_INVALID_PARAMETER;
+        return NULL;
+    }
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     if (flags & CREATE_SUSPENDED) fprintf(stderr, "[win32] CreateThread: CREATE_SUSPENDED is not supported: started at once\n");
-    const int r = pthread_create(&t->th, &a, thread_entry, t);
+    int r;
+    for (;;) {   /* (glibc's reservation also counts a startup library's TLS block, which the floor above cannot see) */
+        r = pthread_attr_setstacksize(&a, want) ? EINVAL : pthread_create(&t->th, &a, thread_entry, t);
+        if (r != EINVAL || !stack || want >= (64u << 20)) break;
+        const SIZE_T next = stack_round(want * 2 > (64u << 20) ? (64u << 20) : want * 2);
+        if (!next) break;
+        want = next;
+    }
     pthread_attr_destroy(&a);
     if (r) {
         free(t);
@@ -316,18 +384,6 @@ DWORD GetThreadId(HANDLE h) {
     return (DWORD)t->tid;
 }
 DWORD GetProcessId(HANDLE p) { (void)p; return (DWORD)getpid(); }
-/* (host/hl_stream.c's page check) the kernel copies, so a page that is not mapped fails with EFAULT instead of faulting */
-BOOL ReadProcessMemory(HANDLE p, LPCVOID from, void *to, SIZE_T n, SIZE_T *got) {
-    (void)p;
-    struct iovec local = {to, n}, remote = {(void *)from, n};
-    const ssize_t r = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
-    if (got) *got = r > 0 ? (SIZE_T)r : 0;
-    if (r != (ssize_t)n) {
-        last_error = error_of(r < 0 ? errno : EFAULT);
-        return FALSE;
-    }
-    return TRUE;
-}
 HANDLE OpenThread(DWORD access, BOOL inherit, DWORD id) {
     (void)access, (void)inherit, (void)id;
     last_error = ERROR_NOT_SUPPORTED;
@@ -432,7 +488,7 @@ HRESULT SetThreadDescription(HANDLE h, PCWSTR name) {
     snprintf(shortname, sizeof shortname, "%s", t->name);   /* (the kernel keeps 15 characters) */
     pthread_setname_np(t->th, shortname);
 #ifdef TRACY_ENABLE
-    if (pthread_equal(t->th, pthread_self())) HT_THREAD_NAME(t->name);   /* (HOOKSHOT_TRACY: the whole name) */
+    if (pthread_equal(t->th, pthread_self())) HT_THREAD_NAME(t->name);   /* (LONGSHOT_TRACY: the whole name) */
 #endif
     return S_OK;
 }
@@ -475,8 +531,13 @@ void ExitThread(DWORD code) {
     thread_finish(code);
     pthread_exit(NULL);
 }
+__attribute__((weak)) void hos_log_close(void);   /* (host/hos_thread.c; absent from a check that links this file alone) */
 void ExitProcess(UINT code) {
-    /* (at once, as Windows ends the other threads first: exit() would run static destructors under running threads) */
+    /* (at once, as Windows ends the other threads first: exit() would run static destructors under running threads. The
+       log's queued lines first, the queue closed so no thread's line is left in it: _exit runs no atexit. On Windows
+       ExitProcess writes no queue: the host's ways out flush it before calling it (hos_close_finish, svcExitProcess), and
+       the CRT's atexit does on a return from main or exit()) */
+    if (hos_log_close) hos_log_close();
     fflush(NULL);
     _exit((int)code);
 }
@@ -1032,9 +1093,39 @@ DWORD GetFileAttributesA(LPCSTR name) {
         return INVALID_FILE_ATTRIBUTES;
     }
     DWORD at = S_ISDIR(st.st_mode) ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
-    struct stat link;   /* (hookshot: a symbolic link is marked as Windows marks one, a reparse point; find_next too) */
+    struct stat link;   /* (longshot: a symbolic link is marked as Windows marks one, a reparse point; find_next too) */
     if (lstat(path, &link) == 0 && S_ISLNK(link.st_mode)) at |= FILE_ATTRIBUTE_REPARSE_POINT;
     return at;
+}
+/* (save path checks must see a dangling link too; other callers keep their existing attribute results) */
+DWORD hos_posix_save_attributes(LPCSTR name) {
+    DWORD at = GetFileAttributesA(name);
+    if (at != INVALID_FILE_ATTRIBUTES) return at;
+    char path[PATH_MAX];
+    slashes(path, sizeof path, name);
+    struct stat st;
+    if (lstat(path, &st) == 0 && S_ISLNK(st.st_mode)) return FILE_ATTRIBUTE_REPARSE_POINT;
+    return INVALID_FILE_ATTRIBUTES;
+}
+/* (only save walks need read and close errors; the game's directory calls keep their usual path) */
+BOOL hos_posix_save_walk(LPCSTR name, int (*visit)(void *, const char *, DWORD), void *arg) {
+    char path[PATH_MAX];
+    slashes(path, sizeof path, name);
+    DIR *dir = opendir(path);
+    if (!dir) return fail_errno();
+    BOOL ok = TRUE;
+    struct dirent *e;
+    while ((errno = 0, e = readdir(dir)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char full[PATH_MAX];
+        if (!e->d_name[0] || strchr(e->d_name, '/') || strchr(e->d_name, '\\') ||
+            snprintf(full, sizeof full, "%s/%s", path, e->d_name) >= (int)sizeof full) { ok = FALSE; break; }
+        DWORD at = hos_posix_save_attributes(full);
+        if (at == INVALID_FILE_ATTRIBUTES || !visit(arg, e->d_name, at)) { ok = FALSE; break; }
+    }
+    if (ok && errno) ok = fail_errno();
+    if (closedir(dir)) ok = fail_errno();
+    return ok;
 }
 BOOL CreateDirectoryA(LPCSTR name, void *attr) {
     (void)attr;
@@ -1053,6 +1144,32 @@ BOOL DeleteFileA(LPCSTR name) {
     char path[PATH_MAX];
     slashes(path, sizeof path, name);
     return unlink(path) == 0 ? TRUE : fail_errno();
+}
+/* (the save owner keeps this descriptor until process exit; a busy save still mounts in place) */
+int hos_posix_save_owner(LPCSTR name, int *busy) {
+    char path[PATH_MAX];
+    slashes(path, sizeof path, name);
+    *busy = 0;
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        *busy = errno == EWOULDBLOCK || errno == EAGAIN;
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+/* (save journals need directory entries on disk too, before relying on a flushed file's name) */
+BOOL hos_posix_sync_directory(LPCSTR name) {
+    char path[PATH_MAX];
+    slashes(path, sizeof path, name);
+    const int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return fail_errno();
+    int result = fsync(fd);
+    const int why = errno;
+    if (close(fd) && !result) return fail_errno();
+    if (result) { errno = why; return fail_errno(); }
+    return TRUE;
 }
 BOOL MoveFileExA(LPCSTR from, LPCSTR to, DWORD flags) {
     char a[PATH_MAX], b[PATH_MAX];
@@ -1095,7 +1212,7 @@ static BOOL find_next(HFind *f, WIN32_FIND_DATAA *fd) {
         } else {
             fd->dwFileAttributes = e->d_type == DT_DIR ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
         }
-        struct stat link;   /* (hookshot: a symbolic link is marked as Windows marks one, a reparse point) */
+        struct stat link;   /* (longshot: a symbolic link is marked as Windows marks one, a reparse point) */
         if (lstat(full, &link) == 0 && S_ISLNK(link.st_mode)) fd->dwFileAttributes |= FILE_ATTRIBUTE_REPARSE_POINT;
         return TRUE;
     }
@@ -1158,7 +1275,11 @@ BOOL CloseHandle(HANDLE h) {
         return TRUE;
     }
     case H_TIMER: o->type = 0; free(o); return TRUE;
-    case H_FILE: close(((HFile *)h)->fd); o->type = 0; free(o); return TRUE;
+    case H_FILE: {
+        const int result = close(((HFile *)h)->fd);
+        o->type = 0; free(o);
+        return result == 0 ? TRUE : fail_errno();
+    }
     case H_FIND: return FindClose(h);
     }
     last_error = ERROR_INVALID_HANDLE;
@@ -1213,7 +1334,9 @@ static void on_signal(int sig, siginfo_t *si, void *uctx) {
        (the legacy CRASH log's read/write interpretation stays unchanged). */
     rec.ExceptionInformation[13] = (ULONG_PTR)sig;
     rec.ExceptionInformation[14] = (ULONG_PTR)(intptr_t)si->si_code;
-    if (unhandled && unhandled(&ep) == EXCEPTION_CONTINUE_EXECUTION) {
+    /* (once: SetUnhandledExceptionFilter publishes it under handlers_mu, which a signal handler cannot take) */
+    const LPTOP_LEVEL_EXCEPTION_FILTER filter = __atomic_load_n(&unhandled, __ATOMIC_ACQUIRE);
+    if (filter && filter(&ep) == EXCEPTION_CONTINUE_EXECUTION) {
         context_to(uc, &ctx);
         return;
     }
@@ -1274,8 +1397,7 @@ ULONG RemoveVectoredExceptionHandler(void *h) {
 LPTOP_LEVEL_EXCEPTION_FILTER SetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_FILTER f) {
     pthread_mutex_lock(&handlers_mu);
     install_signals();
-    LPTOP_LEVEL_EXCEPTION_FILTER old = unhandled;
-    unhandled = f;
+    LPTOP_LEVEL_EXCEPTION_FILTER old = __atomic_exchange_n(&unhandled, f, __ATOMIC_ACQ_REL);
     pthread_mutex_unlock(&handlers_mu);
     return old;
 }
@@ -1284,16 +1406,18 @@ LPTOP_LEVEL_EXCEPTION_FILTER SetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_F
 static volatile uint8_t no_keys[256];
 static volatile uint8_t *keys_table(void) {
     static volatile uint8_t *keys;
-    if (!keys) {
+    volatile uint8_t *table = __atomic_load_n(&keys, __ATOMIC_ACQUIRE);
+    if (!table) {
         volatile uint8_t *k = (volatile uint8_t *)dlsym(RTLD_DEFAULT, "hos_posix_keys");
-        keys = k ? k : no_keys;
+        table = k ? k : no_keys;
+        __atomic_store_n(&keys, table, __ATOMIC_RELEASE);
     }
-    return keys;
+    return table;
 }
-SHORT GetAsyncKeyState(int vk) { return keys_table()[vk & 255] ? (SHORT)0x8000 : 0; }
+SHORT GetAsyncKeyState(int vk) { return __atomic_load_n(&keys_table()[vk & 255], __ATOMIC_RELAXED) ? (SHORT)0x8000 : 0; }
 SHORT GetKeyState(int vk) { return GetAsyncKeyState(vk); }
-static volatile int *window_state(void) {   /* [0] focused, [1] screen width, [2] screen height, [3] fullscreen */
-    static volatile int none[4];
+static volatile int *window_state(void) {   /* [0] focused, [1] screen width, [2] screen height, [3] fullscreen, [4] a pop-out focused */
+    static volatile int none[5];
     static volatile int *s;
     if (!s) {
         volatile int *k = (volatile int *)dlsym(RTLD_DEFAULT, "hos_posix_window");
@@ -1306,7 +1430,23 @@ int GetSystemMetrics(int index) {
     if (index == SM_CYSCREEN) return window_state()[2];
     return 0;
 }
-HWND GetForegroundWindow(void) { return window_state()[0] ? (HWND)(uintptr_t)1 : NULL; }
+/* (the focus, set on the window's thread, display_sdl.c, read on the game's: an atomic load; the game window's or one of
+   its pop-out windows', both the process's own as on Windows) */
+HWND GetForegroundWindow(void) {
+    return __atomic_load_n(&window_state()[0], __ATOMIC_ACQUIRE) || __atomic_load_n(&window_state()[4], __ATOMIC_ACQUIRE)
+               ? (HWND)(uintptr_t)1 : NULL;
+}
+/* (longshot) whether a key the control bridge pushed is held now (display_sdl.c's hos_posix_bridge_held): game_host.c's
+   hos_input_taken counts the game's window as in front then, so a scripted run's keys reach what reads held keys */
+int hos_bridge_key_held(void) {
+    static volatile int none;
+    static volatile int *held;
+    if (!held) {
+        volatile int *h = (volatile int *)dlsym(RTLD_DEFAULT, "hos_posix_bridge_held");
+        held = h ? h : &none;
+    }
+    return __atomic_load_n(held, __ATOMIC_ACQUIRE) != 0;
+}
 BOOL PostMessageA(HWND w, UINT msg, WPARAM wp, LPARAM lp) {   /* (to the window's thread: display_sdl.c) */
     (void)w;
     typedef void (*PostFn)(uint32_t, uintptr_t, intptr_t);
@@ -1324,20 +1464,26 @@ DWORD GetWindowThreadProcessId(HWND w, DWORD *pid) {
     if (pid) *pid = w ? (DWORD)getpid() : 0;
     return w ? GetCurrentThreadId() : 0;
 }
+/* (longshot) game/crates/longshot-game/src/builder_link.rs: the builder shows it (1 shown, 0 not, -1 no builder); weak, as
+   the Vulkan back end has this file without the game side */
+int game_builder_message_box(const char *title, const char *text) __attribute__((weak));
 int MessageBoxA(HWND w, LPCSTR text, LPCSTR caption, UINT type) {
     (void)w, (void)type;
-    fprintf(stderr, "%s: %s\n", caption ? caption : "Hookshot", text ? text : "");
+    fprintf(stderr, "%s: %s\n", caption ? caption : "Longshot", text ? text : "");
+    /* (the builder's, when one serves the game: the sandboxed game runs no program, and SDL's box on Wayland is zenity's) */
+    if (game_builder_message_box && game_builder_message_box(caption ? caption : "Longshot", text ? text : "") >= 0)
+        return 1;
     typedef int (*ShowFn)(uint32_t, const char *, const char *, void *);   /* (SDL3's and SDL2's alike; its result unread) */
     void *sdl = dlopen("libSDL3.so.0", RTLD_NOW | RTLD_NOLOAD);
     if (!sdl) sdl = dlopen("libSDL2-2.0.so.0", RTLD_NOW | RTLD_NOLOAD);
     ShowFn show = sdl ? (ShowFn)dlsym(sdl, "SDL_ShowSimpleMessageBox") : NULL;
-    if (show) show(0x10, caption ? caption : "Hookshot", text ? text : "", NULL);
+    if (show) show(0x10, caption ? caption : "Longshot", text ? text : "", NULL);
     return 1;
 }
 
 /* ---- waveOut on SDL's audio (host/hos_sdl.c): a callback takes the written blocks in order and marks them done ---- */
 /* (the executable's: this file is in the Vulkan back end too, which plays no sound and has no hos_sdl.c) */
-void *hos_sdl_audio_open(unsigned device, int freq, int channels, int s16, void (*pull)(void *user, uint8_t *out, int len), void *user)
+void *hos_sdl_audio_open(unsigned device, int freq, int channels, int s16, int frames, void (*pull)(void *user, uint8_t *out, int len), void *user)
     __attribute__((weak));
 void hos_sdl_audio_close(void *audio) __attribute__((weak));
 int hos_sdl_audio_alive(void *audio) __attribute__((weak));
@@ -1372,7 +1518,7 @@ MMRESULT waveOutOpen(HWAVEOUT *out, UINT device, const WAVEFORMATEX *f, DWORD_PT
     WaveOut *w = (WaveOut *)calloc(1, sizeof *w);
     if (!w) return MMSYSERR_ERROR;
     if (pthread_mutex_init(&w->mu, NULL)) { free(w); return MMSYSERR_ERROR; }
-    w->audio = hos_sdl_audio_open(device, (int)f->nSamplesPerSec, (int)f->nChannels, f->wBitsPerSample == 16, wave_pull, w);
+    w->audio = hos_sdl_audio_open(device, (int)f->nSamplesPerSec, (int)f->nChannels, f->wBitsPerSample == 16, 0, wave_pull, w);
     if (!w->audio) {
         pthread_mutex_destroy(&w->mu);
         free(w);
@@ -1412,108 +1558,13 @@ MMRESULT waveOutReset(HWAVEOUT hw) {
     pthread_mutex_unlock(&w->mu);
     return 0;
 }
-/* (the device closed first, so wave_pull has stopped: a reset only emptied the queue, and the device stayed open. Opened
-   again after a stall, the default output then refused a second open and the sound stayed off) */
 MMRESULT waveOutClose(HWAVEOUT hw) {
     WaveOut *w = (WaveOut *)hw;
     if (!w) return MMSYSERR_ERROR;
-    /* (closing synchronizes the callbacks before their queue and user data go: holding mu here would deadlock) */
-    if (hos_sdl_audio_close) hos_sdl_audio_close(w->audio);
+    /* Closing synchronizes callbacks before their queue/userdata are destroyed. Holding mu would deadlock. */
+    hos_sdl_audio_close(w->audio);
     waveOutReset(hw);
     pthread_mutex_destroy(&w->mu);
     free(w);
     return MMSYSERR_NOERROR;
-}
-
-/* ---- (Hookshot) the performance overlay's, the capture pre-copy's and the replay trace's calls ---- */
-BOOL SetWaitableTimer(HANDLE t, const LARGE_INTEGER *due, LONG period, void *fn, void *arg, BOOL resume) {
-    (void)resume;
-    return SetWaitableTimerEx(t, due, period, fn, arg, NULL, 0);
-}
-HANDLE CreateEventW(void *attr, BOOL manual, BOOL initial, LPCWSTR name) { (void)name; return CreateEventA(attr, manual, initial, NULL); }
-static void filetime_100ns(FILETIME *ft, uint64_t t) { ft->dwLowDateTime = (DWORD)t, ft->dwHighDateTime = (DWORD)(t >> 32); }
-BOOL GetSystemTimes(FILETIME *idle, FILETIME *kernel, FILETIME *user) {
-    FILE *f = fopen("/proc/stat", "r");
-    unsigned long long us = 0, ni = 0, sy = 0, id = 0, io = 0, irq = 0, sirq = 0, st = 0;
-    const int n = f ? fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &us, &ni, &sy, &id, &io, &irq, &sirq, &st) : 0;
-    if (f) fclose(f);
-    if (n < 4) { last_error = ERROR_NOT_SUPPORTED; return FALSE; }
-    const uint64_t tick = 10000000ULL / (uint64_t)sysconf(_SC_CLK_TCK);   /* (100 ns units a clock tick) */
-    if (idle) filetime_100ns(idle, (id + io) * tick);
-    if (kernel) filetime_100ns(kernel, (sy + irq + sirq + id + io) * tick);
-    if (user) filetime_100ns(user, (us + ni) * tick);
-    return TRUE;
-}
-BOOL GetProcessTimes(HANDLE p, FILETIME *create, FILETIME *exit_, FILETIME *kernel, FILETIME *user) {
-    if (p != GetCurrentProcess()) { last_error = ERROR_INVALID_HANDLE; return FALSE; }
-    struct rusage ru;
-    if (getrusage(RUSAGE_SELF, &ru)) { last_error = ERROR_NOT_SUPPORTED; return FALSE; }
-    if (kernel) filetime_100ns(kernel, (uint64_t)ru.ru_stime.tv_sec * 10000000ULL + (uint64_t)ru.ru_stime.tv_usec * 10);
-    if (user) filetime_100ns(user, (uint64_t)ru.ru_utime.tv_sec * 10000000ULL + (uint64_t)ru.ru_utime.tv_usec * 10);
-    if (exit_) filetime_100ns(exit_, 0);
-    if (create) {
-        /* (the start time, field 22 of /proc/self/stat, is in clock ticks since boot: now minus the process's age) */
-        char buf[1024];
-        unsigned long long start = 0;
-        FILE *f = fopen("/proc/self/stat", "r");
-        const size_t got = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
-        if (f) fclose(f);
-        buf[got] = 0;
-        const char *q = strrchr(buf, ')');   /* (the name may hold spaces: the fields after it) */
-        for (int field = 2; q && *q && field < 22; q++)
-            if (*q == ' ') field++;
-        if (q) start = strtoull(q, NULL, 10);
-        struct timespec up;
-        clock_gettime(CLOCK_BOOTTIME, &up);
-        const int64_t age_ns = (int64_t)up.tv_sec * 1000000000LL + up.tv_nsec - (int64_t)(start * (1000000000ULL / (uint64_t)sysconf(_SC_CLK_TCK)));
-        FILETIME now;
-        GetSystemTimeAsFileTime(&now);
-        const uint64_t t = ((uint64_t)now.dwHighDateTime << 32 | now.dwLowDateTime) - (uint64_t)(age_ns > 0 ? age_ns / 100 : 0);
-        filetime_100ns(create, t);
-    }
-    return TRUE;
-}
-BOOL GlobalMemoryStatusEx(MEMORYSTATUSEX *ms) {
-    FILE *f = fopen("/proc/meminfo", "r");
-    if (!f) { last_error = ERROR_NOT_SUPPORTED; return FALSE; }
-    unsigned long long total = 0, avail = 0, swap_total = 0, swap_free = 0, v;
-    char key[64];
-    while (fscanf(f, "%63s %llu kB\n", key, &v) == 2) {
-        if (!strcmp(key, "MemTotal:")) total = v;
-        else if (!strcmp(key, "MemAvailable:")) avail = v;
-        else if (!strcmp(key, "SwapTotal:")) swap_total = v;
-        else if (!strcmp(key, "SwapFree:")) swap_free = v;
-    }
-    fclose(f);
-    if (!total) { last_error = ERROR_NOT_SUPPORTED; return FALSE; }
-    const DWORD len = ms->dwLength;
-    memset(ms, 0, sizeof *ms);
-    ms->dwLength = len;
-    ms->ullTotalPhys = total << 10, ms->ullAvailPhys = avail << 10;
-    ms->ullTotalPageFile = (total + swap_total) << 10, ms->ullAvailPageFile = (avail + swap_free) << 10;
-    ms->dwMemoryLoad = (DWORD)(100 - avail * 100 / total);
-    ms->ullTotalVirtual = ms->ullAvailVirtual = 1ULL << 47;
-    return TRUE;
-}
-LSTATUS RegGetValueA(HKEY key, LPCSTR sub, LPCSTR value, DWORD flags, DWORD *type, void *data, DWORD *size) {
-    (void)sub, (void)flags;
-    if (key != HKEY_LOCAL_MACHINE || !value || strcmp(value, "ProcessorNameString") || !size) return ERROR_FILE_NOT_FOUND;
-    FILE *f = fopen("/proc/cpuinfo", "r");
-    char line[512];
-    const char *name = NULL;
-    while (f && fgets(line, sizeof line, f))
-        if (!strncmp(line, "model name", 10) && (name = strchr(line, ':'))) {
-            name++;
-            while (*name == ' ' || *name == '\t') name++;
-            line[strcspn(line, "\n")] = 0;
-            break;
-        }
-    if (f) fclose(f);
-    if (!name) return ERROR_FILE_NOT_FOUND;
-    const DWORD need = (DWORD)strlen(name) + 1;
-    if (type) *type = 1;   /* (REG_SZ) */
-    if (!data || *size < need) { *size = need; return data ? 234L : ERROR_SUCCESS; }   /* (ERROR_MORE_DATA) */
-    memcpy(data, name, need);
-    *size = need;
-    return ERROR_SUCCESS;
 }

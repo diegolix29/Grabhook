@@ -33,8 +33,15 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import sys
 
-RUN_ALL_ARGS = ["--cxx", "{cxx}", "--headers", "{spirv_headers}", "--spirv-val", "{spirv_val}"]
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # (python -I leaves this folder off the path)
+from area_settings import SETTINGS_CXX  # noqa: E402
+import check_libs  # noqa: E402
+import fixture_build  # noqa: E402
+
+RUN_ALL_ARGS = ["--cxx", "{cxx}", "--headers", "{spirv_headers}", "--spirv-val", "{spirv_val}",
+                "--lib", "{lib:recompiler}"]
 # (spirv-val: SPIRV-Tools comes with the Linux runner's packages, not on Windows)
 RUN_ALL_SKIP = {"windows": "needs spirv-val: checked on Linux"}
 
@@ -81,22 +88,13 @@ def profile_cut(tree):
     stamp = section(shader, 'uint64_t translator_stamp() {', '    return h;\n}', 'vk_shader.cpp translator_stamp')
     word = section(stamp, STAMP_START, STAMP_END, 'translator_stamp') if STAMP_START in stamp else ''
     return ('// (cut out of %s by tests/test_nonuniform_image_arrays.py)\n' % tree
+            + SETTINGS_CXX   # (settings_start(): make_profile's settings, all Auto as the switches were unset)
             + section(internal, 'inline uint64_t storage_binding_align()', '/// A range of guest memory', 'vk_internal.h')
             + section(shader, 'Shader::Profile make_profile(', 'Shader::HostTranslateInfo host_info()', 'vk_shader.cpp')
             + 'const Shader::Profile* current_profile = nullptr;\n'
             + 'const Shader::Profile& profile() { return *current_profile; }\n'
             + '#define STAMP_SECTION %d\n' % bool(word)
             + 'template <class Add> void stamp_section(Add&& add) {\n    (void)add;\n' + word + '}\n')
-
-
-def build_fixture(cxx, flags, sources, exe, jobs):
-    """One object a source, jobs at once, then linked"""
-    (exe.parent / 'obj').mkdir()
-    objs = [exe.parent / 'obj' / ('%03d.o' % i) for i in range(len(sources))]
-    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
-        list(pool.map(lambda job: subprocess.run([cxx, *flags, '-c', str(job[0]), '-o', str(job[1])], check=True),
-                      zip(sources, objs)))
-    subprocess.run([cxx, *map(str, objs), '-o', str(exe)], check=True)
 
 
 def emit(args, tree, folder):
@@ -106,17 +104,16 @@ def emit(args, tree, folder):
     cut = folder / 'cut'
     cut.mkdir()
     (cut / 'nonuniform_profile.inc').write_text(profile_cut(tree), encoding='utf-8')
-    sources = sorted({p for directory in ('eden/shader_recompiler/backend/spirv',
-                      'eden/shader_recompiler/frontend/ir', 'eden/shader_recompiler/ir_opt', 'sirit/src')
-                      for p in (vk / directory).rglob('*.cpp')})
-    flags = ['-std=c++20', '-include', str(vk / 'compat' / 'hookshot_env.h'), '-O1', '-D_CRT_SECURE_NO_WARNINGS',
+    flags = ['-std=c++20', '-include', str(vk / 'compat' / 'longshot_env.h'), '-O1', '-D_CRT_SECURE_NO_WARNINGS',
              '-DVK_NO_PROTOTYPES', '-DMKWVK_INCLUDES=2']
     for header in ('algorithm', 'cstdio', 'cstdlib', 'cstring', 'functional', 'string', 'vector'):
         flags += ['-include', header]
     flags += ['-I' + str(p) for p in (cut, vk / 'compat', tree / 'gpu/compat', vk / 'eden',
               tree / 'gpu/third_party/suyu', vk / 'sirit/include', vk / 'sirit/src', args.headers)]
     exe = folder / 'fixture.exe'
-    build_fixture(args.cxx, flags, [ROOT / 'tests/nonuniform_image_arrays_ir.cpp', *sources], exe, args.jobs)
+    lib = check_libs.inputs('recompiler', args.cxx, args.headers, given=args.lib, tree=tree)
+    fixture_build.build_fixture(args.cxx, flags, [ROOT / 'tests/nonuniform_image_arrays_ir.cpp'], exe, libs=lib,
+                                jobs_=args.jobs)
     modules = folder / 'modules'
     env = {k: v for k, v in os.environ.items() if not k.startswith('RX_VK_')}   # (make_profile's test switches unset)
     run = subprocess.run([str(exe), str(modules)], check=True, capture_output=True, text=True, env=env)
@@ -241,10 +238,13 @@ def check_device(tree):
     main = (tree / 'gpu/vk/vk_main.cpp').read_text(encoding='utf-8')
     device = section(main, 'bool create_device() {', 'vkCreateDevice(dev.physical, &ci', 'vk_main.cpp create_device')
     failures = []
-    for text in ('f.pNext = &f11, f11.pNext = &f12', 'vkGetPhysicalDeviceFeatures2(dev.physical, &f);', 'dev.vk12 = f12;',
-                 'ci.pNext = &f;'):
+    for text in ('f.pNext = &f11, f11.pNext = &f12', 'vkGetPhysicalDeviceFeatures2(dev.physical, &f);', 'dev.vk12 = f12;'):
         if text not in device:
             failures.append('create_device: no %r before vkCreateDevice' % text)
+    # (the chain vkCreateDevice takes starts at f: directly, or through the chain Intel XeSS's features are added to, which
+    # keeps the renderer's structures, vk_xess.cpp xess_device_features)
+    if 'ci.pNext = &f;' not in device and not ('void* chain = &f;' in device and 'ci.pNext = chain;' in device):
+        failures.append("create_device: no 'ci.pNext = &f;' (or the chain from &f) before vkCreateDevice")
     if re.search(r'\.shader(StorageImage|UniformTexelBuffer|StorageTexelBuffer)ArrayNonUniformIndexing\s*=[^=]', main):
         failures.append('vk_main.cpp switches a nonuniform indexing feature off')
     return failures
@@ -258,7 +258,9 @@ def main():
     parser.add_argument('--tree', type=Path, default=ROOT, help='the checkout whose profile and back end are tested')
     parser.add_argument('--base-tree', type=Path, help='a checkout whose modules must be the same where no feature applies')
     parser.add_argument('--keep', type=Path, help='a folder to copy the modules to')
-    parser.add_argument('--jobs', type=int, default=os.cpu_count() or 2, help='compilers at once')
+    parser.add_argument('--jobs', type=int, default=fixture_build.jobs(), help='compilers at once')
+    parser.add_argument('--lib', help='librecompiler.a for this checkout (tests/check_libs.py; built here when not '
+                        'given, and for another --tree)')
     args = parser.parse_args()
     tree = args.tree.resolve()
     with tempfile.TemporaryDirectory(prefix='nonuniform-arrays-') as temp:

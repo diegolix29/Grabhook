@@ -1,4 +1,4 @@
-// (hookshot) A queue submit the driver refused for want of memory, tried again after memory is given back, not dropped.
+// (longshot, #1879) A queue submit the driver refused for want of memory, tried again after memory is given back, not dropped.
 // vkQueueSubmit2 that returns VK_ERROR_OUT_OF_DEVICE_MEMORY or VK_ERROR_OUT_OF_HOST_MEMORY leaves the command buffers, the fence
 // and the semaphores as they were (the Vulkan spec's rule for a failed submit), so the same submit may be made again. Before
 // this, the replay logged it and went on without it: the frame's work never ran, its timeline value came with the next

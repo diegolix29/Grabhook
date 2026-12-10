@@ -1,8 +1,8 @@
-"""(hookshot) The A/B within one run (host/hos_ab.c, HOS_AB) and its summary (scripts/ab_summary.py), game-free.
+"""(longshot) The A/B within one run (host/hos_ab.c, HOS_AB) and its summary (scripts/perf.py ab), game-free.
 
 The real host/hos_ab.c is compiled over a stub hos.h (the real one's A/B declarations, a clock the fixture moves, the log kept
 in memory) and a stub windows.h (no thread is started: the fixture calls hos_ab_tick at the times it chooses), with the wired
-reader cut from its source (hos_thread.c's os_yield: HOS_OS_YIELD).
+reader cut from its source (rx_backend.c's collect_in: HOS_COLLECT_WIDE).
 It checks:
 - the parser: HOS_AB=<switch>=<value>[,<seconds>[,<warm-up seconds>]], the defaults (3 s, 20 s), and bad values (no =, a
   name in lower case or too long, a value that is no whole number such as check, a period of 0 or over an hour, a negative
@@ -14,17 +14,20 @@ It checks:
 - the cheap path: with no A/B and in the warm-up, hos_ab_value answers the normal value without looking at a name (the table
   of names seen stays empty); during the A/B both sides look the name up alike, and only the named switch moves (40 names
   that share the table's slots, copies of the name at other addresses);
-- the wired switch flips with the side: HOS_OS_YIELD (1 and 0), both ways round (the switch set in the environment and
+- the wired switch flips with the side: HOS_COLLECT_WIDE (1 and 0), both ways round (the switch set in the environment and
   an A/B value of 1);
 - the host's sums: frames of 16 ms on side 0 and 18 ms on side 1 give exactly those means and +12.50 %, transitions counted
   apart, the end line written once, and its note when no reader named the switch.
 Then broken variants of host/hos_ab.c must fail: the warm-up ignored, the sides swapped, no settle time after a flip, a frame
 across a flip not a transition, the name not checked, a period of 0 accepted, a value that is no number accepted.
 
-The places of the calls (hos_ab_start before the game's threads, hos_ab_present in rx_nvn_present, hos_ab_end in
-hos_close_finish, hos_ab_frame last in vk_host) and the list of wired switches are read from the source.
+The wiring's safety under flips, with the existing check of that switch run while hos_ab_value flips at every call:
+tests/test_collect_wide.py's 400 rounds of random marks and ranges (every walk's pages, their order and the marks left those
+of a plain walk, the 256-mark step and the 32-mark one taking turns).
+The places of the calls (hos_ab_start before the game's threads, hos_ab_present before each renderer dispatch, hos_ab_end in
+hos_close_finish, vk_host's ab_frame hos_ab_frame) and the list of wired switches are read from the source.
 
-scripts/ab_summary.py on made-up traces: known means per side (16 and 18 ms), the warm-up's and the transitions' frames (50 and
+scripts/perf.py ab (scripts/profiling/ab.py) on made-up traces: known means per side (16 and 18 ms), the warm-up's and the transitions' frames (50 and
 100 ms) left out, a last period cut short left out and one more for the same side at both ends, two files together, and a
 steady drift that moves both sides alike giving no difference. Its broken variants (transitions kept, sides swapped, the
 warm-up counted, the cut-short period kept, the parity trim gone) must fail.
@@ -41,6 +44,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # (python -I leaves the check's own folder off the path)
+from vk_host_members import host_sets, host_table  # noqa: E402
 
 RUN_ALL_ARGS = ["--cc", "clang"]
 
@@ -112,7 +118,7 @@ FIXTURE = r"""#define _CRT_SECURE_NO_WARNINGS
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "hookshot_env.h"
+#include "longshot_env.h"
 #include "hos.h"
 #include "hos_ab.c"
 
@@ -135,8 +141,11 @@ int64_t hos_now_ns(void) { return fake_now; }
 void hos_host_thread_register_self(const char *name) { (void)name; }
 
 /* ---- the wired readers, cut from their sources */
-/* (hookshot: HOS_OS_YIELD, host/hos_thread.c; the wide walk of the write marks it was shown with upstream is gone here) */
-@OS_YIELD@
+static int collect_wide(void) {
+@COLLECT_WIDE@
+    return wide;
+}
+
 #define T0 5000000000LL
 #define S(x) ((int64_t)((x) * 1e9 + 0.5))
 static void ab_reset(void) {
@@ -158,12 +167,12 @@ static int expected_side(double s, double warm, double period) {
 static void parser(void) {
     step = "the parser";
     AbPlan p;
-    CHECK(ab_parse("HOS_OS_YIELD=0", &p) && !strcmp(p.name, "HOS_OS_YIELD") && p.value == 0);
+    CHECK(ab_parse("HOS_COLLECT_WIDE=0", &p) && !strcmp(p.name, "HOS_COLLECT_WIDE") && p.value == 0);
     CHECK(p.period == S(3) && p.warm == S(20));
     CHECK(ab_parse("HOS_X2_Y=-2,2.5,0", &p) && p.value == -2 && p.period == S(2.5) && p.warm == 0);
     CHECK(ab_parse("HOS_X1=0,1,5", &p) && p.value == 0 && p.period == S(1) && p.warm == S(5));
     static const char *const bad[] = {
-        "HOS_OS_YIELD", "=1", "hos_x=1", "HOS-X=1", "1HOS=1", "HOS_X=", "HOS_X=check", "HOS_X=1.5", "HOS_X=1 ", "HOS_X=0x10",
+        "HOS_COLLECT_WIDE", "=1", "hos_x=1", "HOS-X=1", "1HOS=1", "HOS_X=", "HOS_X=check", "HOS_X=1.5", "HOS_X=1 ", "HOS_X=0x10",
         "HOS_X=99999999999", "HOS_X=1,", "HOS_X=1,0", "HOS_X=1,0.5", "HOS_X=1,3601", "HOS_X=1,abc", "HOS_X=1,nan", "HOS_X=1,3,-1",
         "HOS_X=1,3,", "HOS_X=1,3,20,4", "HOS_X=1,,20",
         "HOS_A_NAME_FAR_TOO_LONG_FOR_ANY_SWITCH_OF_THIS_BUILD_AT_ALL_REALLY_X=1"};
@@ -182,7 +191,7 @@ static void parser(void) {
 static void schedule(void) {
     step = "the schedule";
     ab_reset();
-    CHECK(hos_ab_setup("HOS_OS_YIELD=0,3,20", T0) && strstr(logbuf, "HOS_OS_YIELD alternates every 3.0 s"));
+    CHECK(hos_ab_setup("HOS_COLLECT_WIDE=0,3,20", T0) && strstr(logbuf, "HOS_COLLECT_WIDE alternates every 3.0 s"));
     CHECK(hos_ab_side() == -1);
     fake_now = T0;
     CHECK(hos_ab_tick(T0) == T0 + S(20));
@@ -197,7 +206,7 @@ static void schedule(void) {
     CHECK(threads_started == 0);   /* (only hos_ab_start starts one) */
     /* (another plan: 1.5 s periods, no warm-up) */
     ab_reset();
-    CHECK(hos_ab_setup("HOS_OS_YIELD=0,1.5,0", T0));
+    CHECK(hos_ab_setup("HOS_COLLECT_WIDE=0,1.5,0", T0));
     for (int ms = 0; ms <= 20000; ms += 10) {
         at(ms / 1000.0);
         CHECK(hos_ab_side() == expected_side(ms / 1000.0, 0, 1.5));
@@ -207,7 +216,7 @@ static void schedule(void) {
 static void frames(void) {
     step = "hos_ab_frame";
     ab_reset();
-    CHECK(hos_ab_setup("HOS_OS_YIELD=0,3,20", T0));
+    CHECK(hos_ab_setup("HOS_COLLECT_WIDE=0,3,20", T0));
     CHECK(hos_ab_frame(T0 + S(5), T0 + S(5.016)) == -1);            /* (the warm-up) */
     CHECK(hos_ab_frame(T0 + S(19.99), T0 + S(20.006)) == 2);         /* (across the warm-up's end) */
     CHECK(hos_ab_frame(T0 + S(20.1), T0 + S(20.116)) == 2);          /* (the first 0.3 s) */
@@ -225,31 +234,31 @@ static void values(void) {
     step = "hos_ab_value";
     ab_reset();
     /* (no A/B: the normal value, no name looked at) */
-    for (int i = 0; i < 1000; i++) CHECK(hos_ab_value("HOS_OS_YIELD", 0) == 0 && hos_ab_value("HOS_OS_YIELD", 5) == 5);
+    for (int i = 0; i < 1000; i++) CHECK(hos_ab_value("HOS_COLLECT_WIDE", 0) == 0 && hos_ab_value("HOS_COLLECT_WIDE", 5) == 5);
     CHECK(!seen_any() && !ab_read);
-    CHECK(hos_ab_setup("HOS_OS_YIELD=7,3,20", T0));
+    CHECK(hos_ab_setup("HOS_COLLECT_WIDE=7,3,20", T0));
     at(10);   /* (the warm-up: the same) */
-    for (int i = 0; i < 1000; i++) CHECK(hos_ab_value("HOS_OS_YIELD", 0) == 0);
+    for (int i = 0; i < 1000; i++) CHECK(hos_ab_value("HOS_COLLECT_WIDE", 0) == 0);
     CHECK(!seen_any() && !ab_read);
     at(21);   /* (side 0: the name looked up as on side 1, the normal value) */
-    CHECK(hos_ab_value("HOS_OS_YIELD", 0) == 0 && seen_any() && ab_read);
+    CHECK(hos_ab_value("HOS_COLLECT_WIDE", 0) == 0 && seen_any() && ab_read);
     CHECK(hos_ab_value("HOS_OTHER", 3) == 3);
     at(24);   /* (side 1) */
-    CHECK(hos_ab_value("HOS_OS_YIELD", 0) == 7 && hos_ab_value("HOS_OTHER", 3) == 3);
+    CHECK(hos_ab_value("HOS_COLLECT_WIDE", 0) == 7 && hos_ab_value("HOS_OTHER", 3) == 3);
     static char copy[32], other[32];   /* (the name at other addresses; a name's text never changes at its address) */
-    strcpy(copy, "HOS_OS_YIELD");
+    strcpy(copy, "HOS_COLLECT_WIDE");
     CHECK(hos_ab_value(copy, 0) == 7);
-    strcpy(other, "HOS_OS_YIELD2");
+    strcpy(other, "HOS_COLLECT_WIDE2");
     CHECK(hos_ab_value(other, 0) == 0);
     /* (40 names, 2 of them the switch's, over the 16 slots, asked in turn: each answer right) */
     static char names[40][24];
     for (int i = 0; i < 40; i++)
         if (i % 20) snprintf(names[i], sizeof names[i], "HOS_N%d", i);
-        else strcpy(names[i], "HOS_OS_YIELD");
+        else strcpy(names[i], "HOS_COLLECT_WIDE");
     for (int round = 0; round < 50; round++)
         for (int i = 0; i < 40; i++) CHECK(hos_ab_value(names[(i * 7 + round) % 40], 1) == ((i * 7 + round) % 40 % 20 ? 1 : 7));
     at(27);
-    CHECK(hos_ab_value("HOS_OS_YIELD", 0) == 0);
+    CHECK(hos_ab_value("HOS_COLLECT_WIDE", 0) == 0);
 }
 
 static void wired(const char *mode) {
@@ -257,11 +266,11 @@ static void wired(const char *mode) {
     ab_reset();
     const int inverse = !strcmp(mode, "inverse");
     /* (the normal values, cached by each reader at its first call: before any A/B) */
-    const int yield0 = inverse;   /* (HOS_OS_YIELD unset: 0; the inverse run sets it to 1) */
-    CHECK(os_yield() == yield0);
+    const int wide0 = !inverse;
+    CHECK(collect_wide() == wide0);
     /* (a row a wired switch: its plan, its reader, its two sides) */
     struct { const char *plan; int (*read)(void); int side0, side1; } w[] = {
-        {inverse ? "HOS_OS_YIELD=0" : "HOS_OS_YIELD=1", os_yield, yield0, !yield0},
+        {inverse ? "HOS_COLLECT_WIDE=1" : "HOS_COLLECT_WIDE=0", collect_wide, wide0, !wide0},
     };
     const int nw = (int)(sizeof w / sizeof w[0]);
     for (int k = 0; k < nw; k++) {
@@ -280,7 +289,7 @@ static void wired(const char *mode) {
 static void sums(void) {
     step = "the host's sums";
     ab_reset();
-    CHECK(hos_ab_setup("HOS_OS_YIELD=0,3,20", T0));
+    CHECK(hos_ab_setup("HOS_COLLECT_WIDE=0,3,20", T0));
     for (fake_now = T0; fake_now < T0 + S(50);) {   /* (16 ms frames on side 0 and in the warm-up, 18 ms on side 1) */
         fake_now += ab_side_at(&ab, fake_now) == 1 ? S(0.018) : S(0.016);
         hos_ab_present();
@@ -289,7 +298,7 @@ static void sums(void) {
     char line[768];
     hos_ab_summary(line, sizeof line);
     printf("%s\n", line);
-    CHECK(strstr(line, "ab: HOS_OS_YIELD=0 against its normal value, 3.0 s periods after 20 s: "));
+    CHECK(strstr(line, "ab: HOS_COLLECT_WIDE=0 against its normal value, 3.0 s periods after 20 s: "));
     CHECK(strstr(line, "16.000 ms a frame (62.5 fps)") && strstr(line, "18.000 ms a frame (55.6 fps)"));
     CHECK(strstr(line, "side 1 +12.50 % frame time"));
     CHECK(strstr(line, "was never read during the A/B"));
@@ -297,14 +306,14 @@ static void sums(void) {
     snprintf(want, sizeof want, "%lld frames in transitions", (long long)(ab_frames[2] + ab_frames[3]));
     CHECK(strstr(line, want));
     at(24);
-    CHECK(os_yield() == 0);   /* (a reader named it) */
+    CHECK(collect_wide() == 0);   /* (a reader named it) */
     hos_ab_summary(line, sizeof line);
     CHECK(!strstr(line, "never read"));
     const char *before = logbuf + loglen;
     hos_ab_end();
     hos_ab_end();
-    const char *first = strstr(before, "ab: HOS_OS_YIELD=0 against");
-    CHECK(first && !strstr(first + 1, "ab: HOS_OS_YIELD=0 against"));
+    const char *first = strstr(before, "ab: HOS_COLLECT_WIDE=0 against");
+    CHECK(first && !strstr(first + 1, "ab: HOS_COLLECT_WIDE=0 against"));
 }
 
 int main(int argc, char **argv) {
@@ -334,11 +343,67 @@ BROKEN_C = [
 ]
 # (the switches wired to hos_ab_value, one a line in name order, each with why a flip between two of its reads is safe)
 WIRED = {
+    # (read at each walk of the write marks; the pages found, their order and the marks cleared are the same either way)
+    "HOS_COLLECT_WIDE": "host/rx_backend.c",
     # (read at each barrier sleep and each OR's wake; the game's loop looks at its masks again after a wait or a sleep alike,
     # and a wake skipped while off costs a waiter its 1 ms timeout at most)
-    "HOS_OOT_BARRIER_WAIT": "host/oot_barrier.c",
+    "HOS_GAME_BARRIER_WAIT": "game/crates/game-core/src/fixes/barrier.rs",
+    # (read at each f_808226e0 call's first entry (x9, the row, 0); the host kernel writes the exact same heightfield
+    # tiles and Hi-Z pyramid bits as the lifted loop and keeps no state across calls)
+    "HOS_NATIVE_OCC_RASTER": "game/crates/occ-raster/src/lib.rs",
     # (read at each nn::os::YieldThread; nothing is kept between two yields)
     "HOS_OS_YIELD": "host/hos_thread.c",
+    # (read at each present: the frame's step from its place in the display queue or from the call's time; the 5-frame mean
+    # takes either, and the display queue is kept the same way both)
+    "HOS_STEP_SHOWN": "host/nn_vi.c",
+    # (the renderer's, through MkwVkHost.ab_value: read at each present on the presenter thread; off, the line is let go
+    # (present_pace::due with no period) and starts again from the next present when back on)
+    "RX_VK_PRESENT_PACE": "gpu/vk/vk_replay.cpp",
+    # (read at each recording's start: when off, gpu_buffer_bind skips the 8-entry pool-span cache, tex_desc_memo wipes
+    # on reg_gen changes, and update_ubo_descriptors resolves every slot; flipping between recordings is safe because
+    # gpu_bind_stamp moves on every submission and lazy slot-version checks still catch stale entries)
+    "RX_VK_DESC_SPAN_FAST": "gpu/vk/vk_draw.cpp",
+    # (the renderer's, through MkwVkHost.ab_value: read once per recording at draw_begin_recording(); each recording runs
+    # one way whole: templates, push-constant dedup, pass target serials, and vertex state slice only skip redundant driver
+    # work or redundant checks within a single recording and keep identical GPU state across recordings)
+    "RX_VK_CMD_FAST": "gpu/vk/vk_draw.cpp",
+    # (read at each recording's start: 0 runs legacy draw/bind_descriptors/begin_pass; 1 runs lean inline guards and
+    # O(1) descriptor/pass fast paths; 2 (=check) validates parity against legacy results)
+    "RX_VK_DRAW_OVERHEAD_LEAN": "gpu/vk/vk_draw.cpp",
+    # (read at each recording's start: both ways remember the same words of a full push; =check compares them)
+    "RX_VK_PUSH_WORDS_BULK": "gpu/vk/vk_draw.cpp",
+    # (the renderer's, through MkwVkHost.ab_value: read at each recording's start; each recording converts one way whole, the
+    # ring's y and z words are 1 for every value (filled once, slots at 48 bytes): tests/test_mesh_conv.py flips it between
+    # recordings)
+    "RX_VK_MESH_CONV": "gpu/vk/vk_draw.cpp",
+    # (read at each recording's start: a batch of the mesh fallback's draws is drawn before its recording ends, so each recording
+    # batches or not, whole; the records buffer has the slices' room either way, and a draw alone pushes a shift of 0)
+    "RX_VK_FALLBACK_OVERLAP": "gpu/vk/vk_draw.cpp",
+    # (read at each recording's start: when mode changes, gpu_wrote and gpu_owned migrate cleanly between legacy std::map and
+    # the 2-level B-Trees via sync_from/sync_to, and TexGetMemo hits validate against destroy_gen)
+    "RX_VK_TEX_BTREE_GET_FAST": "gpu/vk/vk_texture.cpp",
+    # (read at each recording's start: flips between adaptive part threshold ramp + lazy upload CB and fixed legacy parts)
+    "RX_VK_PART_ADAPTIVE": "gpu/vk/vk_main.cpp",
+    # (read at each recording's start: when off, graphics_pipeline uses the baseline pipe_fast[2] + pipeline_key;
+    # when on, per-thread EDS3-aware 256x2 MRU L1 cache + 128x2 loads cache + direct compute_pipeline_key, sharing mine)
+    "RX_VK_PIPE_FAST": "gpu/vk/vk_draw.cpp",
+    # (read at each recording's start: when on, hot vkCmd* commands encode compact POD packets with exact-size ring reservation;
+    # when off, the legacy closure encoder runs; the consumer decodes both packet kinds from the ring regardless)
+    "RX_VK_RECORDER_FAST": "gpu/vk/vk_replay.cpp",
+    # (read at each recording's start: when off, sampled texture descriptors resolve directly through handle_hits and
+    # sampler_for; when on, per-thread 2-way memo skips duplicate lookups only within unchanged registration/destroy/sampler
+    # generations)
+    "RX_VK_TEX_DESC_MEMO": "gpu/vk/vk_draw.cpp",
+    # (read live under cpu_words_mu / memory_end_submission / late_fix_reap / shadows_forget_written; cpu_words state is
+    # synchronized across mode 0 <-> 1 <-> 2 transitions under cpu_words_mu and produces identical write-back cuts)
+    "RX_VK_WB_CPU_WORDS_FAST": "gpu/vk/vk_main.cpp",
+    # (read at each recording's start: when off, uniform_range and read-only SSBOs run the legacy
+    # ub_overlay/gpu_buffer_bind paths; when on, inline active-UB envelope bypass,
+    # cached SSBO addr/size reuse, and O(1) 64x2-way L1 ReadSpanTable run)
+    "RX_VK_UBO_SSBO_FAST": "gpu/vk/vk_draw.cpp",
+    # (read at each recording's start: on, a read span's hit adds its pool's heat with a relaxed load and store; off, the
+    # locked add)
+    "RX_VK_SPAN_HEAT_PLAIN": "gpu/vk/vk_draw.cpp",
 }
 
 
@@ -347,30 +412,54 @@ def wiring_checks():
     if "static inline int hos_ab_side(void) { return __atomic_load_n(&hos_ab_side_now, __ATOMIC_RELAXED); }" not in hos:
         fail("host/hos.h: hos_ab_side is not one relaxed load, inline")
     main = (ROOT / "host/hos_main.c").read_text(encoding="utf-8")
-    if not 0 <= main.index("hos_ab_start();") < main.index("hos_display_start();") < main.index('call_guest(c, hos_entry_init_libc0'):
+    if not 0 <= main.index("hos_ab_start();") < main.index("hos_display_start();") < main.index('call_guest(c, im->entry_init_libc0'):
         fail("host/hos_main.c: hos_ab_start is not called before the display and the game's threads start")
     backend = (ROOT / "host/rx_backend.c").read_text(encoding="utf-8")
-    present = block(backend, "void rx_nvn_present(const nvn_tex *t, const int crop[4]) {")
-    if not 0 <= present.index("hos_ab_present();") < present.index("vk->nvn_present(t, crop)"):
-        fail("host/rx_backend.c: rx_nvn_present does not count the frame (hos_ab_present) before the renderer presents")
-    table = re.sub(r"/\*.*?\*/", "", block(backend, "static const MkwVkHost vk_host = {"), flags=re.S)
-    if [v.strip() for v in table.split(",") if v.strip()][-2] != "hos_ab_frame":
-        fail("host/rx_backend.c: vk_host does not end with hos_ab_frame (MkwVkHost.ab_frame, version 34)")
+    present = block(backend, "static void nvn_present_with_generation(")
+    count = present.index("hos_ab_present();")
+    for dispatch in ("vk->nvn_present(t, crop)", "vk->nvn_present_trial(t, crop, generation)", "wgr_nvn_present(t, crop)"):
+        if count >= present.index(dispatch):
+            fail("host/rx_backend.c: the A/B frame count must precede " + dispatch)
+    for entry, generation in (("rx_nvn_present", "0"), ("rx_nvn_present_trial", "generation")):
+        if f"nvn_present_with_generation(t, crop, {generation});" not in block(backend, f"void {entry}("):
+            fail("host/rx_backend.c: " + entry + " does not use the shared present dispatch")
+    wrong = host_sets(host_table(backend), [("ab_frame", "hos_ab_frame"), ("ab_value", "host_ab_value")])
+    if wrong:
+        fail("host/rx_backend.c: vk_host does not set ab_frame to hos_ab_frame (version 34) "
+             "and ab_value to host_ab_value (version 36): %r" % wrong)
+    if "static int host_ab_value(const char *name, int normal) { return hos_ab_value(name, normal); }" not in backend:
+        fail("host/rx_backend.c: host_ab_value is not hos_ab_value")
     api = (ROOT / "gpu/vk/vk_api.h").read_text(encoding="utf-8")
-    if int(re.search(r"#define MKWVK_API_VERSION (\d+)", api).group(1)) < 35 or \
-            "int (*ab_frame)(int64_t from_ns, int64_t to_ns);\n} MkwVkHost;" not in api:
-        fail("gpu/vk/vk_api.h: MkwVkHost does not end with ab_frame at version 34 or later")
+    if int(re.search(r"#define MKWVK_API_VERSION (\d+)", api).group(1)) < 36 or \
+            "int (*ab_frame)(int64_t from_ns, int64_t to_ns);\n" not in api or \
+            ("int (*ab_value)(const char *name, int normal);\n"
+             "    /* Version 41: request a live output preview. */\n"
+             "    int (*output_preview_request)(uint32_t width, uint32_t height);\n") not in api:
+        fail("gpu/vk/vk_api.h: MkwVkHost does not have ab_frame at version 34 and "
+             "ab_value (version 36) before the output preview callback")
     replay = (ROOT / "gpu/vk/vk_replay.cpp").read_text(encoding="utf-8")
-    if "host->version >= 35 && host->ab_frame ? host->ab_frame(l_at, at) : -1" not in replay:
-        fail("gpu/vk/vk_replay.cpp: the frame trace does not ask the host for ab_side (only from a version 34 host)")
-    finish = block((ROOT / "host/hos_relaunch.c").read_text(encoding="utf-8"), "void hos_close_finish(void) {")
+    if "host->ab_frame ? host->ab_frame(l_at, at) : -1" not in replay:
+        fail("gpu/vk/vk_replay.cpp: the frame trace does not ask the host for ab_side")
+    finish = block((ROOT / "host/hos_close.c").read_text(encoding="utf-8"), "void hos_close_finish(void) {")
     if not 0 <= finish.index("hos_ab_end();") < finish.index("hos_log_flush();"):
-        fail("host/hos_relaunch.c: hos_close_finish does not log the A/B's sums before the log's flush")
+        fail("host/hos_close.c: hos_close_finish does not log the A/B's sums before the log's flush")
     # (the wired switches: each one's safety under a flip is argued at its call and run below; a new one is added here)
     found = {}
-    for path in sorted((ROOT / "host").rglob("*.c")):
+    for path in sorted((ROOT / "host").rglob("*.c")) + sorted((ROOT / "game").rglob("*.c")):
         for m in re.finditer(r'hos_ab_value\("([A-Z0-9_]+)"', path.read_text(encoding="utf-8")):
             found.setdefault(m.group(1), []).append(path.relative_to(ROOT).as_posix())
+    for top in ("game/crates", "game/mods"):   # (the game side's readers: host-sys's paths::ab_value, hos_ab_value_at)
+        for path in sorted((ROOT / top).rglob("*.rs")):
+            if path.relative_to(ROOT).as_posix().startswith("game/crates/host-sys/"):
+                continue
+            for m in re.finditer(r'\bab_value\(c"([A-Z0-9_]+)"', path.read_text(encoding="utf-8")):
+                found.setdefault(m.group(1), []).append(path.relative_to(ROOT).as_posix())
+    for path in sorted((ROOT / "gpu/vk").glob("*.cpp")):   # ((longshot) the renderer's readers: through the host's table)
+        text = path.read_text(encoding="utf-8")
+        for m in re.finditer(r'\bab_value\("([A-Z0-9_]+)"', text):
+            found.setdefault(m.group(1), []).append(path.relative_to(ROOT).as_posix())
+            if "host && host->ab_value" not in text:
+                fail("%s: ab_value is asked of no host" % path.relative_to(ROOT).as_posix())
     if {k: v for k, v in found.items()} != {k: [v] for k, v in WIRED.items()}:
         fail("the switches wired to hos_ab_value are %r, not %r (a switch whose value sets something up once may not be)"
              % (found, WIRED))
@@ -380,14 +469,11 @@ def c_fixture(cc, tmp):
     hos = (ROOT / "host/hos.h").read_text(encoding="utf-8")
     decls = between(hos, "extern int hos_ab_side_now;", "void hos_ab_end(void);")
     backend = (ROOT / "host/rx_backend.c").read_text(encoding="utf-8")
-    threads = (ROOT / "host/hos_thread.c").read_text(encoding="utf-8")
-    yield_reader = re.search(r"^static int os_yield\(void\) \{\n.*?^\}\n", threads, re.M | re.S)
-    if not yield_reader:
-        fail("host/hos_thread.c: no os_yield() to cut (HOS_OS_YIELD's reader)")
-    fixture = FIXTURE.replace("@OS_YIELD@", yield_reader.group(0))
+    wide = between(backend, "    static int wide_set = -1;", 'hos_ab_value("HOS_COLLECT_WIDE"')
+    fixture = FIXTURE.replace("@COLLECT_WIDE@", wide)
     source = (ROOT / "host/hos_ab.c").read_text(encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if not k.startswith("HOS_")}
-    runs = (("main", {}), ("inverse", {"HOS_OS_YIELD": "1"}))
+    runs = (("main", {}), ("inverse", {"HOS_COLLECT_WIDE": "0"}))
 
     def build(name, ab_source, broken=False):
         d = Path(tmp) / name
@@ -422,7 +508,45 @@ def c_fixture(cc, tmp):
         print("broken variant %s: caught (%s)" % (what, r.stderr.strip().splitlines()[0]))
 
 
-# ---- scripts/ab_summary.py
+def flips_collect(cc, tmp):
+    """tests/test_collect_wide.py's rounds with hos_ab_value flipping HOS_COLLECT_WIDE at every walk"""
+    t = load("test_collect_wide")
+    src = (ROOT / "host/rx_backend.c").read_text(encoding="utf-8")
+    text = t.fixture(src)
+    stub = re.compile(r"^static int hos_ab_value\(const char \*name, int normal\) \{[^\n]*$", re.M)
+    end = "    return 0;\n}\n"
+    if len(stub.findall(text)) != 1 or not text.endswith(end):
+        fail("tests/test_collect_wide.py's fixture has no hos_ab_value stub or end to change: update the test")
+    # (odd walks the A/B's value 0, even ones the normal 1, through all the rounds; every round's pages, their order and the
+    # marks left must still be a plain walk's. The fixture's own check of the steps taken, after the rounds, runs with no flip)
+    marker = "    word_wide_calls = wide_calls = vector_calls = vector256_calls = 0;\n"
+    if text.count(marker) != 1:
+        fail("tests/test_collect_wide.py's fixture has no single check of the steps taken to run without a flip: update the test")
+    text = text.replace(marker, "    ab_flip = 0;\n" + marker)
+    text = stub.sub(lambda m: "static long ab_calls, ab_old;\nstatic int ab_flip = 1;\nstatic int hos_ab_value(const char *name, int normal) "
+                              "{ (void)name; if (ab_flip && (++ab_calls & 1)) { ab_old++; return 0; } return normal; }", text)
+    text = text[:-len(end)] + "    printf(\"ab: %ld reads, %ld old\\n\", ab_calls, ab_old);\n" + end
+    c, exe = Path(tmp) / "collect_flips.c", Path(tmp) / "collect_flips.exe"
+    c.write_text(text, encoding="utf-8")
+    # (the fixture defines _CRT_SECURE_NO_WARNINGS itself and includes the switches' header; HOS_COLLECT_VECTOR=0 keeps the
+    # word walk, the one HOS_COLLECT_WIDE flips: the vector walk does not read it)
+    subprocess.run([cc, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "gpu/vk/compat"), str(c), "-o", str(exe)],
+                   check=True, timeout=180)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HOS_")}
+    env["HOS_COLLECT_VECTOR"] = "0"
+    r = subprocess.run([str(exe), "1", "0"], env=env, capture_output=True, text=True, timeout=300)
+    m = re.search(r"ab: (\d+) reads, (\d+) old", r.stdout)
+    if r.returncode or not m:
+        fail("the write marks' walk with HOS_COLLECT_WIDE flipping at every walk found other pages or left other marks:\n%s%s"
+             % (r.stdout, r.stderr))
+    reads, old = int(m.group(1)), int(m.group(2))
+    if reads < 1600 or old != (reads + 1) // 2:
+        fail("the walk's flips: %d reads, %d of them the old walk (at least 1600, every other one expected)" % (reads, old))
+    print("write marks' walk flipping between 256 and 32 marks a step at every walk: every walk right (%d reads, %d old)"
+          % (reads, old))
+
+
+# ---- scripts/perf.py ab (scripts/profiling/ab.py)
 BROKEN_PY = [
     ("transitions kept", '        if v in TRANSITION:\n            p["transitions"] += 1\n        else:\n            p["ms"].append(ms)\n',
      '        p["ms"].append(ms)\n'),
@@ -472,16 +596,19 @@ def drifting(path):
 
 
 def summary_checks(tmp):
-    script = (ROOT / "scripts/ab_summary.py").read_text(encoding="utf-8")
+    script = (ROOT / "scripts/profiling/ab.py").read_text(encoding="utf-8")
     a, b = Path(tmp) / "frames.csv", Path(tmp) / "drift.csv"
     made_up(a)
     drifting(b)
+    # (a copy of the tool, whose ab.py each variant replaces)
+    copy = Path(tmp) / "scripts"
+    shutil.copytree(ROOT / "scripts/profiling", copy / "profiling", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copyfile(ROOT / "scripts/perf.py", copy / "perf.py")
 
     def run(text, *args):
-        p = Path(tmp) / "ab_summary_run.py"
-        p.write_text(text, encoding="utf-8")
-        r = subprocess.run([sys.executable, "-I", "-B", str(p), "--json", *map(str, args)], capture_output=True, text=True,
-                           timeout=120)
+        (copy / "profiling" / "ab.py").write_text(text, encoding="utf-8")
+        r = subprocess.run([sys.executable, "-I", "-B", str(copy / "perf.py"), "ab", "--json", *map(str, args)],
+                           capture_output=True, text=True, timeout=120)
         if r.returncode:
             return None, r.stderr
         return json.loads(r.stdout), ""
@@ -518,18 +645,18 @@ def summary_checks(tmp):
 
     bad = check(script)
     if bad:
-        fail("scripts/ab_summary.py:\n  " + "\n  ".join(bad))
-    r = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "scripts/ab_summary.py"), str(a)], capture_output=True, text=True,
-                       timeout=120)
+        fail("scripts/profiling/ab.py:\n  " + "\n  ".join(bad))
+    r = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "scripts/perf.py"), "ab", str(a)], capture_output=True,
+                       text=True, timeout=120)
     if r.returncode or "side 1 is slower" not in r.stdout:
-        fail("scripts/ab_summary.py's text:\n" + r.stdout + r.stderr)
+        fail("scripts/perf.py ab's text:\n" + r.stdout + r.stderr)
     print(r.stdout.rstrip())
     for what, old, new in BROKEN_PY:
         if script.count(old) != 1:
-            fail("scripts/ab_summary.py no longer has the text the broken variant '%s' changes: %r" % (what, old))
+            fail("scripts/profiling/ab.py no longer has the text the broken variant '%s' changes: %r" % (what, old))
         found = check(script.replace(old, new))
         if not found:
-            fail("broken variant of scripts/ab_summary.py '%s' passed" % what)
+            fail("broken variant of scripts/profiling/ab.py '%s' passed" % what)
         print("broken variant %s: caught (%s)" % (what, found[0][:110]))
 
 
@@ -543,9 +670,10 @@ def main():
     wiring_checks()
     with tempfile.TemporaryDirectory(prefix="hos-ab-") as tmp:
         c_fixture(cc, tmp)
+        flips_collect(cc, tmp)
         summary_checks(tmp)
-    print("PASS: the A/B's parser, schedule, frames, cheap path and sums; the wired switch flips with it; "
-          "ab_summary.py's sides, transitions, warm-up, trims and interval")
+    print("PASS: the A/B's parser, schedule, frames, cheap path and sums; the wired switch flips with it and stays right when "
+          "flipped at every call; perf.py ab's sides, transitions, warm-up, trims and interval")
 
 
 if __name__ == "__main__":

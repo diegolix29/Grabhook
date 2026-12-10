@@ -1,7 +1,7 @@
-// (hookshot) Intel XeSS Super Resolution, one of the temporal upscaler's engines (vk_temporal.h; vk_xess.cpp), through XeSS's
+// (longshot) Intel XeSS Super Resolution, one of the temporal upscaler's engines (vk_temporal.h; vk_xess.cpp), through XeSS's
 // Vulkan API. Only Intel's MIT API headers are built in (third_party/xess); Intel's libxess.dll is the player's (put there by
-// hand, or downloaded on their PC by a build with --fetch-xess-runtime: scripts/xess_sdk.py), loaded at run time from
-// RX_VK_XESS_DIR, the executable's folder or the game folder, never shipped with Hookshot. Windows only: Intel makes
+// hand, or downloaded on their PC by a build with --fetch-xess-runtime: scripts/fetch.py xess), loaded at run time from
+// RX_VK_XESS_DIR, the executable's folder or the game folder, never shipped with Longshot. Windows only: Intel makes
 // no XeSS library for Linux, where this says so and the game's own upscaler runs. XeSS Frame Generation and XeLL (Intel's
 // latency reduction) are D3D12 only, so they are not here.
 #pragma once
@@ -16,6 +16,8 @@ struct TemporalEngine;
 
 /// Whether this build can run XeSS at all (Windows: Intel's headers are built in; elsewhere false)
 bool xess_built();
+/// Save XeSS's pipeline cache after its last context init, away from the initialization frame.
+void xess_close();
 /// Why Intel XeSS cannot be chosen here (the Upscaler row says it), XESS_OK when it can or is not known yet.
 /// NOT_BUILT: not Windows (no XeSS library exists there); ENV_OFF: RX_VK_XESS=0; NO_LIBRARY: no libxess.dll where it is looked
 /// for, or one without XeSS's Vulkan entry points; NO_VULKAN: the Vulkan instance or device lacks what XeSS needs (an extension

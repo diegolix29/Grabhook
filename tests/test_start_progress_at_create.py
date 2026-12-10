@@ -1,4 +1,4 @@
-"""The start-up screen through the first start after a preparation (Hookshot #1522). Under RX_VK_LOAD=create that start runs
+"""The start-up screen through the first start after a preparation (Longshot #1522). Under RX_VK_LOAD=create that start runs
 two passes on the bar's one part: precompile_warm (every noted pipeline into the pipeline cache) and then
 precompile_at_create (each mesh fallback program's compute pipelines, then the kept programs' noted pipelines: minutes on an
 integrated GPU, 91 s on a Steam Deck). The warm reported its own total and reached it, and the bar never goes back
@@ -72,12 +72,13 @@ static int remove(const char*) { return 0; }
 struct Path { const char* c_str() const { return ""; } };
 static Path precompile_built_path() { return {}; }
 static bool precompile_covers_notes() { return covered; }
-static bool env_on(const char* name) { return prepare_only && !std::strcmp(name, "HOOKSHOT_PREPARE_ONLY"); }
+static bool env_on(const char* name) { return prepare_only && !std::strcmp(name, "LONGSHOT_PREPARE_ONLY"); }
 static bool notes_lost_by_driver() { return false; }
 struct StartNoteRefs {};   // (vk_draw.cpp: the start's kept references of the notes, let go when the load at create is not run)
 static StartNoteRefs start_note_refs_kept;
 static bool prepare_stopped() { return false; }
 static size_t program_cache_fallback_steps() { return steps_guess; }
+static void pipelines_drawn_open() {}   // (vk_draw.cpp: the record of the keys play draws, opened before play)
 static void precompile_warm(Progress progress) {
     for (size_t d = 0; d <= warm_n; d += 997) if (progress) progress(d, warm_n);
     if (progress) progress(warm_n, warm_n);

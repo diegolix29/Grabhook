@@ -1,7 +1,10 @@
 """Compile the real NGX feature preparation with a recording SDK stand-in.
 
-Creation uses each mode's recommended input size, independently of the larger
-dynamic input-resource range and the current render subrect. No GPU/SDK/game.
+Creation uses the largest render size the feature is given (a fixed Render
+resolution step's, the host dynamic resolution's top under Auto), NGX's
+recommended size where none is named (the game's own dynamic size), within the
+mode's range; another largest size makes the feature again once it has held.
+No GPU/SDK/game.
 API sizing reference: NVIDIA-RTX/Streamline source/plugins/sl.dlss/dlssEntry.cpp.
 """
 import argparse
@@ -23,6 +26,13 @@ def main():
     end = source.index("\nbool start()", begin)
     fixture = (ROOT / "tests/dlss_feature_size_test.cpp").read_text(encoding="utf-8")
     fixture = fixture.replace("/* PREPARE */", source[begin:end])
+    # (the reset paths: release(), and dlss_retry() for a DLSS setting change)
+    rel_begin = source.index("void release() {")
+    rel_end = source.index("\nuint64_t memory()", rel_begin)
+    fixture = fixture.replace("/* RELEASE */", source[rel_begin:rel_end])
+    retry_begin = source.index("void dlss_retry() { st().refusal")
+    retry_end = source.index("\n", retry_begin) + 1
+    fixture = fixture.replace("/* RETRY */", source[retry_begin:retry_end])
     with tempfile.TemporaryDirectory(prefix="dlss-feature-size-") as tmp:
         cpp = Path(tmp) / "test.cpp"
         exe = Path(tmp) / "test"

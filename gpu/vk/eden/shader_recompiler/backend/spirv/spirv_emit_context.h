@@ -6,9 +6,9 @@
 
 #pragma once
 
+#include <unordered_map>
 #include <unordered_set>
 #include <array>
-#include <functional>
 
 #include <sirit/sirit.h>
 #include "common/container/unordered_set.h"
@@ -264,13 +264,15 @@ public:
     std::vector<ImageDefinition> images;
 
     Id workgroup_id{};
+    Id num_workgroups{};
     Id local_invocation_id{};
     Id invocation_id{};
     Id patch_vertices_in{};
     Id sample_id{};
     Id is_helper_invocation{};
     Id subgroup_local_invocation_id{};
-    Id software_matrix_function{};   // (hookshot: emit_spirv_warp.cpp)
+    Id software_matrix_function{};   // (longshot: emit_spirv_warp.cpp)
+    Id wmma16_function{};   // (longshot: emit_spirv_warp.cpp DefineWmma16MatrixFunction)
     Id subgroup_mask_eq{};
     Id subgroup_mask_lt{};
     Id subgroup_mask_le{};
@@ -305,10 +307,10 @@ public:
     u32 rescaling_textures_member_index{};
     u32 rescaling_images_member_index{};
     u32 rescaling_downfactor_member_index{};
-    u32 guest_pages_member_index{};   // (hookshot: GUEST_PAGES_PUSH_OFFSET's member, compute only)
+    u32 guest_pages_member_index{};   // (longshot: GUEST_PAGES_PUSH_OFFSET's member, compute only)
     bool wants_guest_pages{};
     Id probe_log{};   // (EvilOOT, RX_VK_BLOCK_PROBE: the miss log's U32 storage buffer, per-block entry counters at word 128+)
-    u32 mesh_first_member_index{};    // (hookshot: MESH_FIRST_PUSH_OFFSET's member, task programs)
+    u32 mesh_first_member_index{};    // (longshot: MESH_FIRST_PUSH_OFFSET's member, task programs)
     bool wants_mesh_first{};
     Id mesh_first_block_pointer{};    // (a PhysicalStorageBuffer pointer to a block of one u32, and to its member)
     Id mesh_first_member_pointer{};
@@ -337,7 +339,7 @@ public:
     Id decrement_cas_shared{};
     Id decrement_cas_ssbo{};
     Id f32_add_cas{};
-    bool native_f32_add{};   // (hookshot) the float adds are OpAtomicFAddEXT, not f32_add_cas (DefineStorageBuffers)
+    bool native_f32_add{};   // (longshot) the float adds are OpAtomicFAddEXT, not f32_add_cas (DefineStorageBuffers)
     Id f16x2_add_cas{};
     Id f16x2_min_cas{};
     Id f16x2_max_cas{};
@@ -347,7 +349,7 @@ public:
 
     Id write_storage_cas_loop_func{};
 
-    // (hookshot) storage buffer tables (Info::global_tables): one array variable a type, which only the global
+    // (longshot) storage buffer tables (Info::global_tables): one array variable a type, which only the global
     // memory fallbacks use; and those fallbacks for the 32-bit atomics (IAdd SMin UMin SMax UMax And Or Xor Exchange)
     struct GlobalTableVars {
         u32 cbuf_index{};
@@ -356,14 +358,8 @@ public:
         StorageDefinitions vars{};
     };
     std::vector<GlobalTableVars> ssbo_tables;
-    /// (RX_VK_MESH_G3, task and mesh stages) code the first block runs before anything else: the global accesses' buffer ranges, worked out once
-    std::vector<std::function<void()>> entry_emitters;
-    void EmitEntryPrologue() {
-        for (auto& f : entry_emitters) f();
-        entry_emitters.clear();
-    }
     std::array<Id, 9> atomic_global_func_u32{};
-    Id atomic_global_cas_func_u32{};   // (hookshot) (address, comparator, value) -> the old value
+    Id atomic_global_cas_func_u32{};   // (longshot) (address, comparator, value) -> the old value
 
     Id load_global_func_u32{};
     Id load_global_func_u32x2{};
@@ -372,9 +368,7 @@ public:
     Id write_global_func_u32x2{};
     Id write_global_func_u32x4{};
     Id write_global_cas_loop_func{};
-    Id write_global_u8_func{};    // (hookshot) (address, value): the byte written directly
-    Id write_global_u16_func{};   // (hookshot) (address, value): the half written directly
-    Id atomic_global_add_f32_func{};   // (hookshot) (address, value) -> the old value
+    Id atomic_global_add_f32_func{};   // (longshot) (address, value) -> the old value
 
     bool need_input_position_indirect{};
     Id input_position{};
@@ -411,12 +405,12 @@ public:
     Id mesh_attributes{};
     Id mesh_map{};
     Id mesh_primitive_count{};
-    /// (hookshot) a fallback mesh workgroup's slot (task workgroup * threads + its index), read from the task's map in the
+    /// (longshot) a fallback mesh workgroup's slot (task workgroup * threads + its index), read from the task's map in the
     /// entry block (EmitMeshPrologue); invalid without a task program, where the slot is the workgroup id
     Id mesh_fallback_slot{};
-    Id mesh_fallback_epilogue_word{};   ///< (hookshot) the fallback epilogue's loop index, a function variable of the entry block
-    Id mesh_fallback_epilogue_line{};   ///< (hookshot) the Soa records' line, WriteFallbackLines' inner loop index, as above
-    /// (hookshot, mma_layout.h mesh_fallback_global_attributes) the attribute region in a pool slot, not in workgroup memory: the
+    Id mesh_fallback_epilogue_word{};   ///< (longshot) the fallback epilogue's loop index, a function variable of the entry block
+    Id mesh_fallback_epilogue_line{};   ///< (longshot) the Soa records' line, WriteFallbackLines' inner loop index, as above
+    /// (longshot, mma_layout.h mesh_fallback_global_attributes) the attribute region in a pool slot, not in workgroup memory: the
     /// slot's bytes, the function that takes a ticket for it (thread 0, into the workgroup word), and in the entry block the
     /// ticket and the region's device address (EmitMeshPrologue)
     bool mesh_attributes_global{};
@@ -426,7 +420,7 @@ public:
     Id mesh_attribute_ticket{};
     Id mesh_attribute_base{};
     Id mesh_shared_u32{};   ///< pointer type to one workgroup word
-    /// (hookshot, mma_layout.h mesh_fallback_shared_warp) the warp in workgroup memory: the words (a region's entered and
+    /// (longshot, mma_layout.h mesh_fallback_shared_warp) the warp in workgroup memory: the words (a region's entered and
     /// reached lanes, a ballot's lanes and arrivals, a shuffle's values and arrivals), the function that waits for lanes'
     /// bits in a word, this invocation's lane and bit (entry block), the lanes that run the block being emitted and those of
     /// the ifs around it, and the ifs (by their body) with a ballot, vote or shuffle inside (PlanSharedWarp)
@@ -450,7 +444,7 @@ public:
     u32 mesh_map_bytes{};
     u32 mesh_primitive_base{}; ///< first word of the per-primitive groups
     std::vector<MeshLineTarget> mesh_vertex_targets;
-    // (hookshot) a vertex generic output and the components no vertex line writes: they get (0,0,0,1) as in the vertex stage
+    // (longshot) a vertex generic output and the components no vertex line writes: they get (0,0,0,1) as in the vertex stage
     struct MeshDefault {
         Id variable;
         u32 missing;
@@ -458,22 +452,25 @@ public:
     std::vector<MeshDefault> mesh_vertex_defaults;
     std::vector<MeshLineTarget> mesh_primitive_targets;
     std::array<Id, 2> mesh_outputs_marker{};
-    bool mesh_zero_outputs_marker{};   ///< (hookshot) OpStore(zero, zero): OpSetMeshOutputsEXT 0 0 where a branch has no target
+    bool mesh_zero_outputs_marker{};   ///< (longshot) OpStore(zero, zero): OpSetMeshOutputsEXT 0 0 where a branch has no target
     std::array<Id, 4> mesh_tasks_marker{};
 
-    // (hookshot) a GPU without VK_EXT_mesh_shader: Task and Mesh are compute shaders. Their stage buffer outputs go to
+    // (longshot) a GPU without VK_EXT_mesh_shader: Task and Mesh are compute shaders. Their stage buffer outputs go to
     // the payload, map and record buffers, pushed as device addresses; a generated vertex stage reads the records.
     bool mesh_fallback{};
     bool wants_mesh_fallback{};
-    u32 ir_instruction_count{};   ///< (hookshot, global_helper_policy.h) the program's IR instructions, counted before the emission
     Id mesh_fallback_word_ptr{};   ///< PhysicalStorageBuffer pointer to a block of one u32
+    Id mesh_fallback_vec4_ptr{};   ///< (BC-1a) the same for a block of four u32
     u32 mesh_fallback_payload_member_index{};
     u32 mesh_fallback_records_member_index{};
+    u32 mesh_fallback_fit_shift_member_index{};
     u32 mesh_fallback_indirect_input_member_index{};
     /// A pointer to the u32 at a PhysicalStorageBuffer device address
     Id MeshFallbackWord(Id address);
-    /// (hookshot, mma_layout.h mesh_fallback_shared_warp) a pointer to one of the shared warp's counters past the records
+    /// (longshot, mma_layout.h mesh_fallback_shared_warp) a pointer to one of the shared warp's counters past the records
     Id MeshFallbackWarpCounter(u32 counter);
+    /// (longshot #1477 BC-1a) the four words at a device address (the mesh fallback's Packed4 runs of four lines)
+    Id MeshFallbackVec4(Id address);
 
     Id load_const_func_u8{};
     Id load_const_func_u16{};
@@ -489,6 +486,28 @@ public:
     bool uses_nonuniform_storage_image{};
     bool uses_nonuniform_uniform_texel_buffer{};
     bool uses_nonuniform_storage_texel_buffer{};
+
+    // (longshot, AMD RDNA 3/3.5/4) Fused WMMA 16x16x16 N-pair, zero-C, quad-A, and K-chain state.
+    struct Wmma16Step {
+        enum class Kind : u8 { Skip, Single, Pair, PairZeroC, QuadZeroC, PairK2ZeroC };
+        Kind kind{Kind::Single};
+        IR::Inst* m0{};
+        IR::Inst* m1{};
+        IR::Inst* m2{};
+        IR::Inst* m3{};
+        std::vector<IR::Inst*> deferred_extracts;
+    };
+    struct Wmma16FusedState {
+        bool active{};
+        Id pair_fn{};
+        Id pair_zero_c_fn{};
+        Id quad_zero_c_fn{};
+        Id quad_ret_type{};
+        Id pair_k2_zero_c_fn{};
+        std::unordered_map<const IR::Inst*, Wmma16Step> steps;
+        std::unordered_set<const IR::Inst*> skip_insts;
+    };
+    Wmma16FusedState wmma16_fused{};
 
 private:
     void DefineCommonTypes(const Info& info);

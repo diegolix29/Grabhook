@@ -49,23 +49,19 @@ CODE = r"""
 #include <cstring>
 #include <string>
 #include "hos_report_prefixes.h"
-#include "../gpu/vk/compat/hookshot_redact.h"
+#include "hos_crash_record.h"
 %(hos_enum)s
+%(line_cap)s
 struct HosThread { const char* name; };
 HosThread* cur;
 volatile int hos_control_on;
 void hos_control_log(const char*) {}
-static long long log_qpc_now() { return -1; }   // (HOS_LOG_QPC unset: no stamp)
 std::string queued;
 static int log_queue(const char* line) { queued = line; return 1; }
-// (host/log_redact.c's, for a player whose home folder is /home/al)
-static size_t hos_log_redact(char* out, size_t cap, const char* line) {
-    return hookshot_redact_line(out, cap, line, std::strlen(line), "/home/al", "al", 0);
-}
 std::string fatal_reason;
 int fatal_calls;
-static void hos_crash_record_fatal(const uint64_t*, const char* reason) {
-    fatal_reason = reason;
+void hos_crash_record_fatal(const uint64_t*, int reason) {
+    fatal_reason = reason == HOS_CRASH_REASON_DEVICE_LOST ? "device lost" : reason == HOS_CRASH_REASON_VULKAN ? "Vulkan fatal" : "?";
     fatal_calls++;
 }
 %(tag)s
@@ -100,8 +96,9 @@ int main() {
     want(queued, "[hos host] vk: device 1\n", "host: an info line as it was");
     host_line(HOS_LOG_TRACE, "vk: program %%s", "x");
     want(queued, "[hos host] [trace] vk: program x\n", "host: trace after the thread's tag");
-    host_line(HOS_LOG_INFO, "saves: %%s and /run/media/al/SD", "/home/al/Games/Hookshot/user");
-    want(queued, "[hos host] saves: ~/Games/Hookshot/user and /run/media/<user>/SD\n", "host: the line without the user name");
+    host_line(HOS_LOG_INFO, "saves: %%s and /run/media/al/SD", "/home/al/Games/Longshot/user");
+    want(queued, "[hos host] saves: /home/al/Games/Longshot/user and /run/media/al/SD\n",
+         "host: the line raw (the builder takes the user name out as it copies the log, build_core::game_log)");
     HosThread main_thread{"Main"};
     cur = &main_thread;
     host_line(HOS_LOG_DEBUG, "codec: y");
@@ -141,6 +138,7 @@ def main():
     shader = (ROOT / "gpu/vk/vk_shader.cpp").read_text(encoding="utf-8")
     hos_h = (ROOT / "host/hos.h").read_text(encoding="utf-8")
     code = CODE % {"hos_enum": statement(hos_h, "enum { HOS_LOG_ERROR"),
+                   "line_cap": statement(thread, "enum { LOG_LINE_CAP"),
                    "tag": block(thread, "static const char *log_level_tag(int level) {"),
                    "hos_vlog": block(thread, "static void hos_vlog(int level, const char *fmt, va_list ap) {"),
                    "enum": statement(internal, "enum LogLevel"),
@@ -162,10 +160,7 @@ def main():
     catch = catch[:catch.index("st_translate_ns")]
     if "strcmp(e.what(), network_left_out)" not in catch or "!trial && st_left_out++ < kFailNamed) logf_at(log_trace" not in catch:
         raise SystemExit("FAIL: a network left out is not a trace line counted apart")
-    # (Hookshot throws it as LeftOut, which a catch of its own counts apart (st_left_out) and says once; its text is the same
-    # as network_left_out, so the generic catch's comparison still tells it apart where it lands there)
-    if 'throw LeftOut("a network left out on this card");' not in shader or "catch (const LeftOut& e)" not in shader or \
-            'network_left_out[] = "a network left out on this card"' not in shader:
+    if 'throw std::runtime_error(network_left_out);' not in shader:
         raise SystemExit("FAIL: the network left out is not thrown with the text the catch compares")
     print("PASS: a network left out is a trace line, counted apart from failures")
 

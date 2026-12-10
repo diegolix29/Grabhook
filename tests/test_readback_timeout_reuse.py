@@ -46,6 +46,7 @@ FIXTURE = r"""
 #include <unordered_set>
 #include <vector>
 
+#include "sieve_evict.h"
 #include "evict_reason.h"
 
 // ---- a stub Vulkan: only what the code cut out calls ----
@@ -85,6 +86,8 @@ struct VkCommandBufferSubmitInfo { VkStructureType sType; const void* pNext; VkC
 struct VkSubmitInfo2 { VkStructureType sType; const void* pNext; uint32_t flags; uint32_t waitSemaphoreInfoCount;
                        const void* pWaitSemaphoreInfos; uint32_t commandBufferInfoCount;
                        const VkCommandBufferSubmitInfo* pCommandBufferInfos; };
+struct VkSemaphoreSubmitInfo { int unused; };
+static bool memory_sparse_wait(VkSemaphoreSubmitInfo*) { return false; }   // (no sparse binds made here)
 
 static Obj the_pool{1}, the_cmd{2}, the_fence{3}, the_device{4}, the_queue{5}, a_buffer{6};
 struct Dev { VkDevice device = &the_device; VkQueue queue = &the_queue; uint32_t queue_family = 0; std::mutex present_mu; } dev;
@@ -99,12 +102,12 @@ static void call() { if (lost) vk_calls_after_lost++; }
 VkResult vkCreateCommandPool(VkDevice, const VkCommandPoolCreateInfo*, const void*, VkCommandPool* p) { *p = &the_pool; return VK_SUCCESS; }
 VkResult vkAllocateCommandBuffers(VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer* c) { *c = &the_cmd; return VK_SUCCESS; }
 VkResult vkCreateFence(VkDevice, const VkFenceCreateInfo*, const void*, VkFence* f) { *f = &the_fence; return VK_SUCCESS; }
+void vkDestroyCommandPool(VkDevice, VkCommandPool, const void*) {}
 VkResult vkResetCommandPool(VkDevice, VkCommandPool, uint32_t) {
     call();
     if (pending && !lost) violation("vkResetCommandPool with its command buffer still pending on the GPU");
     return VK_SUCCESS;
 }
-void vkDestroyCommandPool(VkDevice, VkCommandPool, const void*) {}   // (readback_begin lets a half-made pool go: not here)
 VkResult vkBeginCommandBuffer(VkCommandBuffer, const VkCommandBufferBeginInfo*) { call(); return VK_SUCCESS; }
 void vkCmdPipelineBarrier2(VkCommandBuffer, const VkDependencyInfo*) {}
 VkResult vkEndCommandBuffer(VkCommandBuffer) { return VK_SUCCESS; }
@@ -136,14 +139,23 @@ struct Texture {
     uint32_t id = 0, width = 64, height = 64, depth = 1, layers = 1;
     int nvn_format = 0x25;
     bool gpu_written = true, released = false, uploaded = true;
+    std::atomic<uint8_t> sieve_visited{0};
 };
+// (texture_frame's: the pass is the budget's, not a sweep, and a texture unused for so many presents is cold)
+static const bool sweep = false;
+static const uint64_t min_unused = 60;
 static uint64_t rec_value = 10, frame_no = 1000;
 static void logf(const char*, ...) {}
 static void full_barrier(VkCommandBuffer, const char* = nullptr) {}
 static void destroy_buffer(VkBuffer, VmaAllocation) {}
 static void watch_tex(const Texture*, const char*) {}
 static bool remade_log_on() { return false; }
-static bool park_texture(const Texture&, uint64_t) { return false; }   // (a drawn texture kept in system memory: none here)
+// (RX_VK_EVICT_WRITEBACK_WAIT=1: the eviction's write-backs waited for in the pass, the path these cases are about; the
+// other path's copies wait for nothing: evict_retire.h, tests/test_evict_retire.py)
+static bool evict_writeback_wait() { return true; }
+static bool retire_room(const Texture&) { return true; }
+static bool retire_record(Texture*, VkCommandBuffer&) { return false; }
+static void host_read_barrier(VkCommandBuffer) {}
 static uint64_t evicted_key(uint64_t gpu, uint32_t, uint32_t, uint32_t) { return gpu; }
 struct Evicted { uint64_t frame; bool rendered; };
 static std::mutex from_memory_mu, evicted_mu;
@@ -151,7 +163,7 @@ static std::unordered_map<uint64_t, uint64_t> evicted_from_memory;
 static std::unordered_map<uint64_t, Evicted> evicted_at;
 static std::unordered_map<const Texture*, uint64_t> remade;
 static std::set<const Texture*> destroyed, written;
-static void destroy_later(Texture& t) { destroyed.insert(&t); }
+static void destroy_later(Texture& t, uint64_t) { destroyed.insert(&t); }
 static void forget_gpu(Texture*) {}
 static std::map<uint64_t, std::unique_ptr<Texture>> textures;
 // (vk_texture.cpp's list of the rendered textures and what takes a texture out of it before the table lets it go)
@@ -181,6 +193,7 @@ void evict_pass(std::vector<Texture*> flush, std::vector<Texture*> other) {
     for (Texture* t : flush) evict.push_back({t, true, false, false});
     for (Texture* t : other) evict.push_back({t, false, false, false});
     std::unordered_set<Texture*> gone;
+    const uint64_t completed = 0;   // (texture_frame's; the destroy_later stub ignores it)
 /* EVICT_TAIL */
 }
 }
@@ -307,7 +320,7 @@ def main():
                .replace("/* FLUSH_TEXTURES */", block(source, "void flush_textures(std::vector<Flush>& fs)"))
                .replace("/* EVICT_STRUCT */", evict_struct)
                .replace("/* EVICT_TAIL */", tail))
-    with tempfile.TemporaryDirectory(prefix="hookshot-readback-timeout-") as temp:
+    with tempfile.TemporaryDirectory(prefix="longshot-readback-timeout-") as temp:
         cpp, exe = Path(temp) / "fixture.cpp", Path(temp) / "fixture.exe"
         cpp.write_text(fixture, encoding="utf-8")
         subprocess.run([a.cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers",

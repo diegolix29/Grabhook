@@ -11,8 +11,8 @@
 #include <direct.h>
 
 #include "vk_dump.h"
-#ifndef HOOKSHOT_ENV_H   // (env_on: the switches' one rule)
-#include "hookshot_env.h"
+#ifndef LONGSHOT_ENV_H   // (env_on: the switches' one rule)
+#include "longshot_env.h"
 #endif
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
 
@@ -30,7 +30,7 @@ struct Item {
     void* map = nullptr;
     uint32_t w = 0, h = 0, src_w = 0, src_h = 0;
     Kind kind = KIND_FLOAT;
-    bool rgb9e5 = false;   // (hookshot, RX_VK_DUMP_9E5: an R11G11B10 image's words read as RGB9E5)
+    bool rgb9e5 = false;   // (longshot, RX_VK_DUMP_9E5: an R11G11B10 image's words read as RGB9E5)
     int depth_bytes = 0;   // (a depth image: copied as it is, w x h = the level's; 2 = D16, 4 = D32F or D24 in 32 bits)
     bool depth_float = false;
     VkFormat format = VK_FORMAT_UNDEFINED;
@@ -349,10 +349,13 @@ void dump_image(VkCommandBuffer cmd, Texture* tex, uint32_t level, uint32_t laye
                            it.buffer_alloc, &it.map))
             return;
         full_barrier(cmd);
+        const VkImageLayout src_layout =
+            !raw_9e5 && is_depth_texture(tex) ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        if (!raw_9e5) texture_transition_layout(cmd, tex, src_layout);
         const VkBufferImageCopy c{0, 0, 0, {(VkImageAspectFlags)(raw_9e5 ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT), level,
                                             std::min(layer, tex->layers - 1), 1}, {0, 0, 0},
                                   {it.w, it.h, 1}};
-        vkCmdCopyImageToBuffer(cmd, tex->image, VK_IMAGE_LAYOUT_GENERAL, it.buffer, 1, &c);
+        vkCmdCopyImageToBuffer(cmd, tex->image, src_layout, it.buffer, 1, &c);
         host_read_barrier(cmd);
         full_barrier(cmd);
         items.push_back(std::move(it));

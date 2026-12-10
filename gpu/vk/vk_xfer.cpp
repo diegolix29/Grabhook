@@ -10,8 +10,8 @@
 #include "vk_draw.h"   // (end_pass: a pass cannot stay open across a transfer)
 #include "vk_texture.h"
 #include "vk_gprof.h"
-#ifndef HOOKSHOT_ENV_H   // (env_on: the switches' one rule)
-#include "hookshot_env.h"
+#ifndef LONGSHOT_ENV_H   // (env_on: the switches' one rule)
+#include "longshot_env.h"
 #endif
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
 
@@ -102,7 +102,7 @@ bool resolve(const nvn_tex* t, const nvn_view* v, bool has_v, const NVNcopyRegio
                  s.tex->astc ? " ASTC" : "", s.tex->skip);
         return false;
     }
-    if (!s.down && view_level(view) >= s.tex->skip + s.tex->levels) {   // (hookshot-amd: a level the image left out at its end)
+    if (!s.down && view_level(view) >= s.tex->skip + s.tex->levels) {   // (longshot-amd: a level the image left out at its end)
         static int logged;
         if (logged++ < 20)
             logf("vk: copy with level %u of texture %#llx %ux%u, %u levels (its last levels left out): skipped",
@@ -117,7 +117,7 @@ bool resolve(const nvn_tex* t, const nvn_view* v, bool has_v, const NVNcopyRegio
     s.x = r.xoffset, s.y = r.yoffset;
     s.w = r.width > 0 ? (uint32_t)r.width : (s.x >= 0 && (uint32_t)s.x < lw ? lw - (uint32_t)s.x : 0);
     s.h = r.height > 0 ? (uint32_t)r.height : (s.y >= 0 && (uint32_t)s.y < lh ? lh - (uint32_t)s.y : 0);
-    // (hookshot: 64-bit, so a layer range near 2^32 does not wrap around past the clamp below)
+    // (longshot: 64-bit, so a layer range near 2^32 does not wrap around past the clamp below)
     const uint64_t first = (uint64_t)view_layer(view) + (uint64_t)std::max(0, r.zoffset);
     const uint32_t count = (uint32_t)std::max(1, r.depth);
     if (s.tex->type == VK_IMAGE_TYPE_3D) {
@@ -159,7 +159,7 @@ bool buffer_side(const NvnState& st, const Sub& s, uint64_t addr, uint64_t& size
         return false;
     }
     // The last row ends at its last block: its trailing stride padding is not accessed by Vulkan.
-    // (hookshot: overflow-checked; the stride is the game's 64-bit value, and a wrapped size checked one row of many)
+    // (longshot: overflow-checked; the stride is the game's 64-bit value, and a wrapped size checked one row of many)
     uint64_t rows = 0, body = 0;
     if (__builtin_mul_overflow((uint64_t)hb * s.layers, (uint64_t)s.d, &rows) || __builtin_mul_overflow(row, rows - 1, &body) ||
         __builtin_add_overflow(body, (uint64_t)wb * s.bpb, &size)) {
@@ -220,7 +220,7 @@ void copy_b2t(VkCommandBuffer cmd, NvnState& st, const nvn_p_copy_bt& p, bool to
                          view_layer(p.has_view ? &p.view : nullptr) + (uint32_t)std::max(0, p.r.zoffset), p.r.xoffset,
                          p.r.yoffset, (uint32_t)std::max(0, p.r.width), (uint32_t)std::max(0, p.r.height), p.buf);
     }
-    {   // (hookshot, RX_VK_LOG_B2T=1) the first 60 copies into textures 960 wide or more: where they read, and what
+    {   // (longshot, RX_VK_LOG_B2T=1) the first 60 copies into textures 960 wide or more: where they read, and what
         static const bool on = env_on("RX_VK_LOG_B2T");
         static std::atomic<int> n{0};
         if (on && to_image && p.tex && p.r.width >= 960 && n.fetch_add(1) < 60) {
@@ -268,10 +268,16 @@ void copy_b2t(VkCommandBuffer cmd, NvnState& st, const nvn_p_copy_bt& p, bool to
     gp.bytes = size;
     full_barrier(cmd);
     if (to_image) {
-        vkCmdCopyBufferToImage(cmd, span.buffer, s.tex->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        const VkImageLayout layout =
+            is_depth_texture(s.tex) ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        texture_transition_layout(cmd, s.tex, layout);
+        vkCmdCopyBufferToImage(cmd, span.buffer, s.tex->image, layout, 1, &c);
         texture_written(s.tex, "a buffer-to-texture copy");
     } else {
-        vkCmdCopyImageToBuffer(cmd, s.tex->image, VK_IMAGE_LAYOUT_GENERAL, span.buffer, 1, &c);
+        const VkImageLayout layout =
+            is_depth_texture(s.tex) ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        texture_transition_layout(cmd, s.tex, layout);
+        vkCmdCopyImageToBuffer(cmd, s.tex->image, layout, span.buffer, 1, &c);
         const uint64_t guest = host->gpu_guest(p.buf);
         if (guest) memory_stamp_gpu(guest, size);   // (textures over that memory are uploaded again)
         texture_gpu_wrote(p.buf, size);           // (and once the copy is done: the stamp came before it ran)
@@ -305,16 +311,25 @@ void copy_t2t(VkCommandBuffer cmd, NvnState& st, const nvn_p_copy_tt& p) {
     }
     s.layers = d.layers = std::min(s.layers, d.layers);
     end_pass(cmd);
+    // (RX_VK_ASTC_BC1, RX_VK_ASTC_BC5: one kept so is made BC3 first where the copy writes it, reads it into another BC image
+    // (BC1 or BC5 blocks are not BC3's), or reads BC5, whose raw blit gives red and green, not its sampled views' gray. BC1
+    // blits into an uncompressed image as it is)
+    const bool d_ready = !d.tex->bc || texture_for_copy(d.tex);
+    const bool s_ready = !s.tex->bc || (!d.tex->bc && !s.tex->image_empty && s.tex->format != VK_FORMAT_BC5_UNORM_BLOCK) ||
+                         texture_for_copy(s.tex);
+    if (!d_ready || !s_ready) {
+        warn(10, "texture copy into or out of a BC-kept ASTC texture it cannot make: skipped");
+        return;
+    }
     GprofSpan gp(cmd, "xfer copy texture->texture (with its barriers)");
     full_barrier(cmd);
     const bool same_size = s.w == d.w && s.h == d.h && s.d == d.d;
-    // (decoded ASTC kept as BC on one side, or as two BC formats (BC1 and BC7 copy no blocks into each other))
-    if (s.tex->bc != d.tex->bc || (s.tex->bc && (!same_size || s.tex->format != d.tex->format))) {
+    if (s.tex->bc != d.tex->bc || (s.tex->bc && !same_size)) {   // (big ASTC kept as BC3 on one side: vk_texture.cpp)
         bool done = false;
         if (d.tex->bc && same_size) {
             done = texture_copy_into_bc(cmd, s.tex, s.level, s.layer, s.x, s.y, d.tex, d.level, d.layer, d.x, d.y, s.w, s.h,
                                         s.layers);
-        } else if (s.tex->bc && !d.tex->bc && s.tex->bc_resized) {   // (hookshot-amd: its texels are not the game's)
+        } else if (s.tex->bc && !d.tex->bc && s.tex->bc_resized) {   // (longshot-amd: its texels are not the game's)
             static int logged;
             if (logged++ < 8)
                 logf("vk: a copy out of resized BC3 texture %#llx left out", (unsigned long long)s.tex->gpu);
@@ -339,12 +354,21 @@ void copy_t2t(VkCommandBuffer cmd, NvnState& st, const nvn_p_copy_tt& p) {
         if (done) texture_written(d.tex, "a copy into a BC texture");
         return;
     }
+    const bool same_depth = s.tex == d.tex && is_depth_texture(s.tex);
+    const VkImageLayout src_layout = same_depth ? VK_IMAGE_LAYOUT_GENERAL
+                                   : is_depth_texture(s.tex) ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                                                             : VK_IMAGE_LAYOUT_GENERAL;
+    const VkImageLayout dst_layout = same_depth ? VK_IMAGE_LAYOUT_GENERAL
+                                   : is_depth_texture(d.tex) ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+                                                             : VK_IMAGE_LAYOUT_GENERAL;
+    texture_transition_layout(cmd, s.tex, src_layout);
+    texture_transition_layout(cmd, d.tex, dst_layout);
     if (s.tex->samples != VK_SAMPLE_COUNT_1_BIT && d.tex->samples == VK_SAMPLE_COUNT_1_BIT && same_size) {
         VkImageResolve rs{layers(s), offset(s), layers(d), offset(d), extent(s)};
-        vkCmdResolveImage(cmd, s.tex->image, VK_IMAGE_LAYOUT_GENERAL, d.tex->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rs);
+        vkCmdResolveImage(cmd, s.tex->image, src_layout, d.tex->image, dst_layout, 1, &rs);
     } else if (same_size && size_compatible(s, d) && s.tex->samples == d.tex->samples) {
         VkImageCopy cp{layers(s), offset(s), layers(d), offset(d), extent(s)};
-        vkCmdCopyImage(cmd, s.tex->image, VK_IMAGE_LAYOUT_GENERAL, d.tex->image, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+        vkCmdCopyImage(cmd, s.tex->image, src_layout, d.tex->image, dst_layout, 1, &cp);
     } else {   // scaled or converting: nearest, or linear when the game asked for it (colour only)
         // (what Vulkan allows a blit: BLIT_SRC/BLIT_DST, one format class on both sides, the same format for depth or
         // stencil, single-sampled images, and linear filtering only where the source format supports it; outside that
@@ -368,7 +392,7 @@ void copy_t2t(VkCommandBuffer cmd, NvnState& st, const nvn_p_copy_tt& p) {
         const bool linear = ((p.flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT) || d.down > s.down) && color &&
                             (tiling_features(s.tex->format) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
                             format_class(s.tex->format) == 0;
-        vkCmdBlitImage(cmd, s.tex->image, VK_IMAGE_LAYOUT_GENERAL, d.tex->image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
+        vkCmdBlitImage(cmd, s.tex->image, src_layout, d.tex->image, dst_layout, 1, &bl,
                        linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
     full_barrier(cmd);
@@ -402,10 +426,15 @@ void clear_tex(VkCommandBuffer cmd, NvnState& st, const nvn_p_clear_tex& p) {
             VkClearDepthStencilValue dv{};
             if (s.tex->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) dv.depth = p.c.f[0];
             if (s.tex->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) dv.stencil = (uint32_t)p.c.u[0];
-            vkCmdClearDepthStencilImage(cmd, s.tex->image, VK_IMAGE_LAYOUT_GENERAL, &dv, 1, &rng);
+            const bool whole_image = s.tex->levels == 1 && s.tex->layers == 1;
+            texture_transition_layout(cmd, s.tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, whole_image);
+            vkCmdClearDepthStencilImage(cmd, s.tex->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &dv, 1, &rng);
         }
     } else {   // (a region: a pass over that level and layer, and vkCmdClearAttachments)
         const nvn_view* v = p.has_view ? &p.view : nullptr;
+        const VkImageLayout att_layout =
+            is_depth_texture(s.tex) ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        texture_transition_layout(cmd, s.tex, att_layout);
         const uint32_t slices = volume ? s.d : s.layers;
         for (uint32_t k = 0; k < slices; k++) {
             const uint32_t slice = (volume ? (uint32_t)s.z : s.layer) + k;
@@ -429,7 +458,7 @@ void clear_tex(VkCommandBuffer cmd, NvnState& st, const nvn_p_clear_tex& p) {
             }
             VkRenderingAttachmentInfo a{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
             a.imageView = attachment.view;
-            a.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            a.imageLayout = att_layout;
             a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
@@ -457,24 +486,6 @@ void clear_tex(VkCommandBuffer cmd, NvnState& st, const nvn_p_clear_tex& p) {
     const bool fresh = !s.tex->gpu_written || s.tex->released || s.tex->only_cleared;
     texture_written(s.tex);
     s.tex->only_cleared = fresh && s.tex->aspect == VK_IMAGE_ASPECT_COLOR_BIT;
-}
-
-// (hookshot: the one-frame black world in Zora's Domain) In the parallel replay's dry pass, in stream order: the destination
-// of a texture-to-texture copy marked as the GPU's (texture_written), as dry_mark_written does for a draw's targets. Segments
-// record out of order, and a later segment that samples this texture before the copy's own segment has recorded it found it
-// never written and uploaded stale guest memory over it, in an upload that runs after the earlier segment's copy: the 1280 x 720
-// scene targets of the frame, black for one frame ("parallel: ... written in segment N, uploaded by the later segment M" in
-// the log counted them). RX_VK_NO_DRY_XFER_MARKS=1: as before
-void dry_mark_copy_target(const nvn_p_copy_tt& p) {
-    static const bool off = env_on("RX_VK_NO_DRY_XFER_MARKS");
-    if (off || !p.dst || !p.dst->gpu) return;
-    const nvn_view* view = p.has_dv ? &p.dv : nullptr;
-    Texture* tex = texture_get(p.dst, false);
-    if (!tex) return;
-    const uint32_t level = view_level(view);
-    // (the cases copy_t2t's resolve refuses, or scales into the first level: not marked, as it would not write)
-    if (level < tex->skip ? tex->bc || tex->type != VK_IMAGE_TYPE_2D : level >= tex->skip + tex->levels) return;
-    texture_written(tex, "the dry pass (a texture copy's destination)");
 }
 
 } // namespace mkwvk

@@ -1,6 +1,6 @@
 """The reserved core is one the process may run on, on every path, and the replay thread's log says where it really runs.
 
-hos_reserved_cpus (host/hos_thread.c) keeps a core for the replay. An earlier fix kept its fallback to the cores whose logical
+hos_reserved_cpus (host/hos_thread.c) keeps a core for the replay. #522 kept its fallback to the cores whose logical
 processors are all in the process's affinity mask (a launcher's, `start /affinity`, Process Lasso's, taskset's), but the
 Windows choice of the last core of the fastest kind (last_fastest_core, its legacy twin) and Linux's hybrid one returned
 before that check: under 0x0FFF of 16 the last core of all, 0xC000, was kept. The replay thread's SetThreadAffinityMask to it
@@ -123,6 +123,9 @@ DWORD_PTR SetThreadAffinityMask(HANDLE, DWORD_PTR mask) {
 DWORD SetThreadIdealProcessor(HANDLE, DWORD) { return 0; }
 static const char* fake_getenv(const char* name) {
     if (!std::strcmp(name, "HOS_RESERVE_CORE")) return M.reserve;
+    // (the cases below check #838's placement of the render thread, which RX_VK_RT_HOME=0 gives on Windows since its default
+    // became 1; the default's placement is tests/test_rt_pin.py's)
+    if (!std::strcmp(name, "RX_VK_RT_HOME")) return "0";
     return nullptr;
 }
 static int env_on(const char* n) { const char* e = fake_getenv(n); return e && std::atoi(e) != 0; }
@@ -155,7 +158,8 @@ namespace lin {
 }
 #define _WIN32 1
 
-// ---- gpu/vk/vk_replay.cpp: the replay thread's placement, ReplayPin ----
+// ---- gpu/vk/vk_replay.cpp: the replay thread's placement (rt_place, with gpu/vk/rt_pin.h), ReplayPin ----
+@RTPIN@
 namespace vk {
 static std::vector<std::string> lines;
 static void logf(const char* fmt, ...) {
@@ -178,6 +182,8 @@ static uint64_t replay_pin_mask() { return reserved_now; }
 thread_local int replay_pin_depth = 0;
 thread_local DWORD_PTR replay_pin_prev = 0;
 @PIN@;
+namespace rt_pin = ::mkwvk::rt_pin;
+@RTPLACE@
 static void place() {
 @PLACE@
 }
@@ -266,7 +272,7 @@ int main() {
     RESERVED(lon, 0xFFF00, 0x80000); // (the efficiency cores alone: the fastest kind the process has)
     eight_smt();
     RESERVED(lon, 0xFFFF, 0xC000);
-    RESERVED(lon, 0x0FFF, 0x0C00);   // (the earlier fallback, as before)
+    RESERVED(lon, 0x0FFF, 0x0C00);   // (#522's fallback, as before)
 
     // (checker) no mask, a mask that cannot be read (0: Windows, a process with threads in several groups; Linux, a process
     // on CPUs >= 64 only) and a failing call: exactly the core the base kept, on every path
@@ -340,10 +346,11 @@ int main() {
 def sources(root):
     hos = (root / 'host/hos_thread.c').read_text(encoding='utf-8')
     replay = (root / 'gpu/vk/vk_replay.cpp').read_text(encoding='utf-8')
-    return hos, replay
+    rt_pin_h = (root / 'gpu/vk/rt_pin.h').read_text(encoding='utf-8')
+    return hos, replay, rt_pin_h
 
 
-def fixture(hos, replay):
+def fixture(hos, replay, rt_pin_h):
     region = between(hos, "/* The last physical core (its logical processors' mask), kept for the Vulkan back end",
                      'void hos_thread_pin(void *h, const char *name) {')
     # (each case asks again: the two choices' once-only caches off)
@@ -353,9 +360,14 @@ def fixture(hos, replay):
                          'update the check with the source' % cached)
     region = region.replace(cached, 'uint64_t mask = ~0ull;')
     place = between(replay, "    // (on the core the host keeps free of the game's threads, hos_reserved_cpus: its last physical one)",
-                    '    // (hookshot, the render thread) A present that comes')
+                    '    // (longshot, the render thread) A present that comes')
     pin = block(replay, 'struct ReplayPin {')
-    return FIXTURE.replace('@HOS@', region).replace('@PLACE@', place).replace('@PIN@', pin)
+    # (the placement itself: rt_place and what it needs, RX_VK_RT_HOME=0 here (#838's placement): fake_getenv knows only it and
+    # HOS_RESERVE_CORE)
+    rt_place = between(replay, "/// (longshot) RX_VK_RT_HOME=1's guard (rt_pin::Guard)", 'void replay_thread_main() {')
+    rt_pin = rt_pin_h.replace('#pragma once\n', '')
+    return (FIXTURE.replace('@HOS@', region).replace('@PLACE@', place).replace('@PIN@', pin).replace('@RTPIN@', rt_pin)
+            .replace('@RTPLACE@', rt_place))
 
 
 def run(cxx, text, tmp, name):
@@ -382,9 +394,9 @@ def main():
     parser.add_argument('--cxx', default='g++')
     parser.add_argument('--root', type=Path, default=ROOT)
     args = parser.parse_args()
-    hos, replay = sources(args.root)
+    hos, replay, rt_pin_h = sources(args.root)
     with tempfile.TemporaryDirectory(prefix='reserved-core-mask-') as tmp:
-        failed = run(args.cxx, fixture(hos, replay), tmp, 'fixture')
+        failed = run(args.cxx, fixture(hos, replay, rt_pin_h), tmp, 'fixture')
         if failed:
             print(failed, file=sys.stderr)
             print('FAIL: test_reserved_core_mask', file=sys.stderr)
@@ -392,22 +404,22 @@ def main():
         broken = {
             "pick_reserved_core without the process's mask":
                 fixture(mutate(hos, 'if (!masks[i] || (masks[i] & ~allowed)) continue;', 'if (!masks[i]) continue;',
-                               'no mask in pick_reserved_core'), replay),
+                               'no mask in pick_reserved_core'), replay, rt_pin_h),
             "Windows' last_fastest_core not passing the mask (the first of the two calls is Windows')":
                 fixture(mutate(hos, 'return pick_reserved_core(masks, classes, n, process_cpus());',
-                               'return pick_reserved_core(masks, classes, n, ~0ull);', 'mask not passed'), replay),
+                               'return pick_reserved_core(masks, classes, n, ~0ull);', 'mask not passed'), replay, rt_pin_h),
             "Linux's last_fastest_core not passing the mask (the second of the two calls)":
                 fixture(mutate(hos, 'return pick_reserved_core(masks, classes, n, process_cpus());\n}\n#endif\nuint64_t',
                                'return pick_reserved_core(masks, classes, n, ~0ull);\n}\n#endif\nuint64_t',
-                               'Linux mask not passed'), replay),
+                               'Linux mask not passed'), replay, rt_pin_h),
             "the legacy path without the process's mask":
-                fixture(mutate(hos, '            if (mask & ~allowed) continue;\n', '', 'no mask in the legacy path'), replay),
+                fixture(mutate(hos, '            if (mask & ~allowed) continue;\n', '', 'no mask in the legacy path'), replay, rt_pin_h),
             "an unreadable process mask taken as no processor (the no-mask choice must be the base's)":
-                fixture(mutate(hos, '|| !proc) return ~0ull;', '|| !proc) return 0;', 'unreadable mask as none'), replay),
+                fixture(mutate(hos, '|| !proc) return ~0ull;', '|| !proc) return 0;', 'unreadable mask as none'), replay, rt_pin_h),
             "the replay thread's pin not checked":
-                fixture(hos, mutate(replay, 'if (!SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)use)) {',
-                                    'if ((SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)use), false)) {',
-                                    'pin not checked')),
+                fixture(hos, mutate(replay, 'const bool set = SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)pl.mask) != 0;',
+                                    'const bool set = (SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)pl.mask), true);',
+                                    'pin not checked'), rt_pin_h),
         }
         for i, (what, text) in enumerate(broken.items()):
             result = run(args.cxx, text, tmp, 'broken%d' % i)

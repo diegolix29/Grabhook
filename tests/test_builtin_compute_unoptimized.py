@@ -1,7 +1,7 @@
 """The renderer's own compute pipelines are made without the driver's optimizer where it refuses them with it
 (gpu/vk/vk_draw.cpp extern_guarded_compute, gpu/vk/vk_texture.cpp texture_compute_pipeline).
 
-Intel's Windows driver on the Arc A-series (an A580 on 101.9175) answers VK_ERROR_UNKNOWN (-13) for some optimized
+Intel's Windows driver on the Arc A-series (an A580 on 101.9175, #1874) answers VK_ERROR_UNKNOWN (-13) for some optimized
 compute builds that it makes without the optimizer: the game's own dispatches show it in the log ("the optimized build was
 not made (-13); the one without the optimizer stays"). The renderer's own compute pipelines - the GPU ASTC decoder, the BC
 encoders, the GPU unswizzle, the upscale and mask helpers, the write-back diff, the late pages' fix, FSR 3's inputs - were
@@ -75,9 +75,10 @@ int main(int argc, char** argv) {
     driver = atoi(argv[1]);
     VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     VkPipeline out = (VkPipeline)(uintptr_t)0x99;
-    if (!strcmp(argv[2], "texture")) return check("texture_compute_pipeline", texture_compute_pipeline(ci, out), out);
-    const VkResult r = extern_guarded_compute(VK_NULL_HANDLE, &ci, &out);
-    return check("extern_guarded_compute", r, out);
+    // (asked before the check's arguments: out and the counts are read after it, whatever order a compiler takes them in)
+    const bool texture = !strcmp(argv[2], "texture");
+    const VkResult r = texture ? texture_compute_pipeline(ci, out) : extern_guarded_compute(VK_NULL_HANDLE, &ci, &out);
+    return check(texture ? "texture_compute_pipeline" : "extern_guarded_compute", r, out);
 }
 """
 

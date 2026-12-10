@@ -1,18 +1,17 @@
-/* (linux) The part of the Win32 API Hookshot's runtime and Vulkan back end use, on POSIX: host/posix is on the include
-   path of Linux builds only (nx2/build.py), so `#include <windows.h>` finds this file and the Windows code paths stay
+/* (linux) The part of the Win32 API Longshot's runtime and Vulkan back end use, on POSIX: host/posix is on the include
+   path of Linux builds only (builder/crates/build-compile), so `#include <windows.h>` finds this file and the Windows code paths stay
    as they are. Implemented in win32_posix.c (threads, events, fibers, files, memory, modules, exceptions, waveOut) and
    display_sdl.c (the window, keyboard, mouse).
 
    Not a general emulation: what is here is what the code calls, with the behaviour it relies on. Handles are
    pointers to objects of this file's own (threads, events, timers, files, find searches); the guest window is one
    mapping (hos_main.c), so committing memory is a no-op and decommitting zeroes it. */
-#ifndef HOOKSHOT_POSIX_WINDOWS_H
-#define HOOKSHOT_POSIX_WINDOWS_H
+#ifndef LONGSHOT_POSIX_WINDOWS_H
+#define LONGSHOT_POSIX_WINDOWS_H
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include <errno.h>
-#include <execinfo.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stddef.h>
@@ -86,11 +85,11 @@ typedef struct { LONG cx, cy; } SIZE;
 #define HIWORD(l) ((WORD)(((uintptr_t)(l) >> 16) & 0xffff))
 #define RGB(r, g, b) ((COLORREF)(((BYTE)(r) | ((WORD)((BYTE)(g)) << 8)) | (((DWORD)(BYTE)(b)) << 16)))
 #define UNREFERENCED_PARAMETER(x) ((void)(x))
-#define __declspec(x) HOOKSHOT_DECLSPEC_##x
-#define HOOKSHOT_DECLSPEC_dllexport __attribute__((visibility("default")))
-#define HOOKSHOT_DECLSPEC_dllimport
-#define HOOKSHOT_DECLSPEC_noinline __attribute__((noinline))
-#define HOOKSHOT_DECLSPEC_thread __thread
+#define __declspec(x) LONGSHOT_DECLSPEC_##x
+#define LONGSHOT_DECLSPEC_dllexport __attribute__((visibility("default")))
+#define LONGSHOT_DECLSPEC_dllimport
+#define LONGSHOT_DECLSPEC_noinline __attribute__((noinline))
+#define LONGSHOT_DECLSPEC_thread __thread
 #define _stricmp strcasecmp
 #define _strnicmp strncasecmp
 #define _strdup strdup
@@ -172,12 +171,17 @@ static inline void EnterCriticalSection(CRITICAL_SECTION *cs) { pthread_mutex_lo
 static inline void LeaveCriticalSection(CRITICAL_SECTION *cs) { pthread_mutex_unlock(cs); }
 static inline BOOL TryEnterCriticalSection(CRITICAL_SECTION *cs) { return pthread_mutex_trylock(cs) == 0; }
 static inline void DeleteCriticalSection(CRITICAL_SECTION *cs) { pthread_mutex_destroy(cs); }
-static inline void InitializeConditionVariable(CONDITION_VARIABLE *cv) { cv->seq = 0; cv->waiters = 0; }
+static inline void InitializeConditionVariable(CONDITION_VARIABLE *cv) {
+    cv->waiters = 0;
+    cv->seq = 0;
+}
 void WakeConditionVariable(CONDITION_VARIABLE *cv);
 void WakeAllConditionVariable(CONDITION_VARIABLE *cv);
 BOOL SleepConditionVariableSRW(CONDITION_VARIABLE *cv, SRWLOCK *l, DWORD ms, ULONG flags);
 BOOL SleepConditionVariableCS(CONDITION_VARIABLE *cv, CRITICAL_SECTION *cs, DWORD ms);
 BOOL WaitOnAddress(volatile void *addr, void *compare, SIZE_T size, DWORD ms);
+int hos_posix_wait_atomic32(volatile uint32_t *word, uint32_t expected, DWORD ms);
+void hos_posix_wake_atomic32(volatile uint32_t *word, int all);
 void WakeByAddressSingle(void *addr);
 void WakeByAddressAll(void *addr);
 
@@ -237,8 +241,6 @@ static inline DWORD GetCurrentProcessId(void) { return (DWORD)getpid(); }
 DWORD GetCurrentThreadId(void);
 DWORD GetThreadId(HANDLE t);
 DWORD GetProcessId(HANDLE p);
-/* (this process only) a copy that fails on a page that is not mapped or not readable instead of faulting */
-BOOL ReadProcessMemory(HANDLE p, LPCVOID from, void *to, SIZE_T n, SIZE_T *got);
 HANDLE OpenThread(DWORD access, BOOL inherit, DWORD id);
 BOOL DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *out, DWORD access, BOOL inherit, DWORD options);
 BOOL CloseHandle(HANDLE h);
@@ -341,7 +343,7 @@ static inline SIZE_T GetLargePageMinimum(void) { return 0; }
 #define GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS 0x4
 HMODULE LoadLibraryA(LPCSTR name);
 #define LoadLibrary LoadLibraryA
-/* (hookshot) why this thread's last LoadLibraryA failed, as dlerror() said (a missing file, or a symbol the library needs
+/* (longshot) why this thread's last LoadLibraryA failed, as dlerror() said (a missing file, or a symbol the library needs
    and nothing loaded has); "" when it did not. GetLastError() is ERROR_FILE_NOT_FOUND for every failure */
 const char *hos_load_error(void);
 BOOL FreeLibrary(HMODULE m);
@@ -349,17 +351,6 @@ FARPROC GetProcAddress(HMODULE m, LPCSTR name);
 HMODULE GetModuleHandleA(LPCSTR name);
 BOOL GetModuleHandleExA(DWORD flags, LPCSTR name, HMODULE *out);
 DWORD GetModuleFileNameA(HMODULE m, LPSTR out, DWORD cap);
-/* (glibc's backtrace: this thread's return addresses, the first `skip` and this call's own frame left out, as on Windows:
-   not inlined, so that backtrace's first frame is this function's. RX_VK_RB_PROF's call sites; GetModuleHandleA(NULL) is
-   not the exe's base here, so they are offsets from gpu/vk/exe_base.h's) */
-static __attribute__((noinline, unused)) USHORT CaptureStackBackTrace(DWORD skip, DWORD count, void **out, DWORD *hash) {
-    void *bt[64];
-    const int n = backtrace(bt, 64);
-    USHORT k = 0;
-    for (int i = (int)skip + 1; i < n && k < count; i++) out[k++] = bt[i];
-    if (hash) *hash = 0;
-    return k;
-}
 BOOL SetCurrentDirectoryA(LPCSTR dir);
 DWORD GetCurrentDirectoryA(DWORD cap, LPSTR out);
 
@@ -560,7 +551,7 @@ HWND GetForegroundWindow(void);
 #define WS_EX_TOOLWINDOW 0x80
 #define WS_EX_NOACTIVATE 0x08000000
 static inline LONG_PTR GetWindowLongPtrA(HWND w, int i) { (void)w, (void)i; return 0; }
-/* (the Insert menu's Fullscreen row, gpu/vk/vk_menu.cpp: WM_APP + 7 to the window sets it, GWL_STYLE without WS_CAPTION reads it) */
+/* (the Insert menu's Fullscreen row, gpu/vk/settings/: WM_APP + 7 to the window sets it, GWL_STYLE without WS_CAPTION reads it) */
 #define WM_CLOSE 0x0010
 #define WM_APP 0x8000
 #define WS_CAPTION 0x00C00000L
@@ -578,30 +569,6 @@ int MessageBoxA(HWND w, LPCSTR text, LPCSTR caption, UINT type);
 #ifndef MB_ICONWARNING
 #define MB_ICONWARNING 0x00000030L
 #endif
-
-/* ---- (Hookshot) calls the performance overlay, the capture pre-copy and the replay workers make: /proc and clock_gettime ---- */
-static inline void GetSystemTimePreciseAsFileTime(FILETIME *ft) { GetSystemTimeAsFileTime(ft); }   /* (already clock_gettime) */
-BOOL SetWaitableTimer(HANDLE t, const LARGE_INTEGER *due, LONG period, void *fn, void *arg, BOOL resume);
-HANDLE CreateEventW(void *attr, BOOL manual, BOOL initial, LPCWSTR name);
-/* (kernel includes idle, as on Windows; from /proc/stat) */
-BOOL GetSystemTimes(FILETIME *idle, FILETIME *kernel, FILETIME *user);
-/* (this process only: getrusage, the start time from /proc/self/stat) */
-BOOL GetProcessTimes(HANDLE p, FILETIME *create, FILETIME *exit, FILETIME *kernel, FILETIME *user);
-/* (a hint on Windows; none here: -1, as when it fails) */
-static inline DWORD SetThreadIdealProcessor(HANDLE t, DWORD cpu) { (void)t, (void)cpu; return (DWORD)-1; }
-/* (no Windows heaps: none listed, nothing summed) */
-static inline DWORD GetProcessHeaps(DWORD n, HANDLE *heaps) { (void)n, (void)heaps; return 0; }
-typedef struct {
-    DWORD dwLength, dwMemoryLoad;
-    DWORDLONG ullTotalPhys, ullAvailPhys, ullTotalPageFile, ullAvailPageFile, ullTotalVirtual, ullAvailVirtual, ullAvailExtendedVirtual;
-} MEMORYSTATUSEX;
-/* (/proc/meminfo: MemTotal, MemAvailable, swap) */
-BOOL GlobalMemoryStatusEx(MEMORYSTATUSEX *ms);
-typedef LONG LSTATUS;
-#define HKEY_LOCAL_MACHINE ((HKEY)(ULONG_PTR)0x80000002)
-#define RRF_RT_REG_SZ 0x00000002
-/* (one value only: the CPU's name, ProcessorNameString, from /proc/cpuinfo's model name; any other is not found) */
-LSTATUS RegGetValueA(HKEY key, LPCSTR sub, LPCSTR value, DWORD flags, DWORD *type, void *data, DWORD *size);
 
 #ifdef __cplusplus
 }

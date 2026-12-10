@@ -13,8 +13,8 @@ The notices in the source files are authoritative and have not been removed or r
 | [`crt/shaders/zfast_crt/zfast_crt_finemask.slang`](https://github.com/libretro/slang-shaders/blob/2345ee91602a7404d3a1a6a5df6108d7305fdad4/crt/shaders/zfast_crt/zfast_crt_finemask.slang) | `0214419beed4c08d991288e90f8a73700fd7da567a454ad2ffe725b3b6eea366` | FINEMASK entry point for the implementation below |
 | [`crt/shaders/zfast_crt/zfast_crt_impl.inc`](https://github.com/libretro/slang-shaders/blob/2345ee91602a7404d3a1a6a5df6108d7305fdad4/crt/shaders/zfast_crt/zfast_crt_impl.inc) | `e1006274577b85f18ed793856b46f92d5cd6f6207a98af398004644006907bf1` | Copyright 2017 Greg Hogan (SoltanGris42); explicit GPL-2.0-or-later; credits Inigo Quilez's scaling algorithm |
 
-`PROVENANCE.md`, `SHA256SUMS` and `.gitattributes` are Hookshot packaging files, not upstream imports. No other shaders,
-presets, assets or licences from the collection are imported here. The upstream authors retain their notices; Hookshot's
+`PROVENANCE.md`, `SHA256SUMS` and `.gitattributes` are Longshot packaging files, not upstream imports. No other shaders,
+presets, assets or licences from the collection are imported here. The upstream authors retain their notices; Longshot's
 adapters and packaging changes are distinct from these copies.
 
 ## Compute adapters and the intentional differences
@@ -50,14 +50,14 @@ clamp-to-border: nearest for Lottes/Hyllian, linear for zfast.
   undeclared `tc` upstream) is omitted; black borders come from the sampler. The fragment source assigns only RGB;
   the compute adapter explicitly supplies opaque alpha rather than carrying an undefined value.
 
-`gpu/vk/shaders/crt_downsample.comp` is Hookshot code, not an upstream shader. It has the same two descriptor bindings,
+`gpu/vk/shaders/crt_downsample.comp` is Longshot code, not an upstream shader. It has the same two descriptor bindings,
 no push constants, and integrates each destination pixel's rectangular footprint over the source texel squares with
 `texelFetch` and exact overlap weights. It works when either source axis is smaller than the virtual raster as well
 as for downsampling. It does not approximate area filtering with a few bilinear samples. The renderer supplies the
 already cropped/scaled finished SDR image; the shaders neither crop again nor force a 4:3 aspect ratio.
 
 These shaders expect SDR code values. The renderer applies them after window effects and before HDR expansion and
-Hookshot overlays, and bypasses them for Native PQ without changing the saved selection. Off does not invoke them.
+Longshot overlays, and bypasses them for Native PQ without changing the saved selection. Off does not invoke them.
 
 ## Regenerating checked-in SPIR-V
 

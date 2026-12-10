@@ -1,20 +1,21 @@
-// (hookshot) The compute fallback's records area against the grass's load, with emit_spirv.h's real words and vk_draw.cpp's
+// (longshot) The compute fallback's records area against the grass's load, with emit_spirv.h's real words and vk_draw.cpp's
 // real fallback_buffers_of (cut by tests/test_mesh_fallback_capacity.py into fallback_actual.inc), no game, GPU or driver.
 //
 // The floor grass draws through two mesh programs a frame, the blades in one and their partner in the other, the same
 // workgroups each: 739acd678ae08655 (21 vertex lines, records of 22 words) and a6a688bae3c9b80c (6 vertex lines, 7 words).
 // Every program takes its records from the same fixed area, so a 22-word program fits a third as many as a 7-word one: past
 // that fit, the epilogue (emit_spirv_mesh.cpp MeshFallbackEpilogue) drops the workgroups that no longer fit, and the blades'
-// program draws fewer primitives than its partner. Measured on the fallback with the Grass distance at 4x: 739a held
+// program draws fewer primitives than its partner. Measured on the fallback with the Grass distance at 4x (#1877): 739a held
 // at 762528 records a frame, a6a6 at 1002492 to 1023009, and the blades white where the partner drew alone. (The model's
 // workgroups are all 288 records, the game's are not: it stops at 762336, the last whole workgroup under the same fit, 762600.)
 //
 // grass_pair_*: both programs given the same full workgroups of 96 triangles (288 records) up to a load must draw the same
-// records, every one: at the load measured at 4x, and at the load the caps let through (~1.29M records, extrapolated
+// records, every one: at the load measured at 4x, and at the load #1877's caps let through (~1.29M records, extrapolated
 // from the measured one).
 // buffers_*: the records buffer that area needs is made, with mma_layout.h's attribute pool and the shared warp's counters
 // off and on: fallback_buffers_of refuses a records buffer past its limit, every program's fallback then.
 //   mesh_fallback_capacity_test <case>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
@@ -48,14 +49,19 @@ struct Program {
 };
 
 static std::vector<uint64_t> made;   // (each buffer's size, in the order made)
-static bool create_buffer(uint64_t size, VkBufferUsageFlags, bool, VkBuffer& buffer, VmaAllocation& allocation, void**) {
+static bool create_buffer(uint64_t size, VkBufferUsageFlags usage, bool, VkBuffer& buffer, VmaAllocation& allocation, void**,
+                          bool = false, uint64_t min_align = 0) {
     static Allocation allocations[16];
     if (made.size() >= 15) return false;
+    // (the records buffer is the one carrying the indirect header: its allocation must keep demanding 16, the base half of
+    // the packed4 vectors' Aligned-16 promise; the payload keeps the header's default of no request)
+    if ((usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT) && min_align != 16) throw std::runtime_error("records base alignment");
     made.push_back(size);
     buffer = made.size();
     allocation = &allocations[made.size()];
     return true;
 }
+[[maybe_unused]] static void logf(const char*, ...) {}   // (the rejected-base note; the fixture reads outcome through the returns)
 [[maybe_unused]] static void destroy_buffer(VkBuffer, VmaAllocation) {}
 static uint64_t vkGetBufferDeviceAddress(int, const VkBufferDeviceAddressInfo* info) { return info->buffer << 32; }
 
@@ -119,7 +125,7 @@ int main(int argc, char** argv) {
     const std::string name{argv[1]};
     try {
         if (name == "grass_pair_measured") GrassPair(1023009);   // (a6a6's most a frame at 4x, standing in the field)
-        else if (name == "grass_pair_cap") GrassPair(1290000);   // (the most the caps let through: extrapolated)
+        else if (name == "grass_pair_cap") GrassPair(1290000);   // (the most #1877's caps let through: extrapolated)
         else if (name == "buffers") Buffers(false, false);
         else if (name == "buffers_pool") Buffers(true, false);
         else if (name == "buffers_warp") Buffers(false, true);

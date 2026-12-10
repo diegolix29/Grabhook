@@ -1,7 +1,7 @@
 """The load-at-create start's builds before the title are waited for with progress and a bound (gpu/vk/bounded_wait.h).
 
 On an RX 5600 XT and an RX 5700 XT (AMD's Windows driver 26.5.2 and 26.10.1, the mesh programs through the compute fallback)
-every start of rc.7 sat at 0%, "Loading the shader cache", until the window was closed (Hookshot #1373, #1405), while
+every start of rc.7 sat at 0%, "Loading the shader cache", until the window was closed (Longshot #1373, #1405), while
 RX_VK_LOAD=start reached the title on the same install. Under RX_VK_LOAD=create (the default) vk_draw.cpp's
 precompile_at_create built every mesh fallback program's compute pipelines in the driver before the title, joined its
 threads with no bound, and told the start-up screen nothing; precompile_run, RX_VK_LOAD=start's, goes on after
@@ -43,7 +43,7 @@ def check_sources():
         problems.append("precompile_at_create's bound is not RX_VK_PRECOMPILE_STALL_S, precompile_run's")
     if "progress(" not in at_create:
         problems.append("precompile_at_create never hands the start-up screen its progress")
-    if "HOOKSHOT_PREPARE_ONLY" not in at_create or "prepare_compiler_busy()" not in at_create:
+    if "LONGSHOT_PREPARE_ONLY" not in at_create or "prepare_compiler_busy()" not in at_create:
         problems.append("precompile_at_create leaves a --prepare-shaders run's compile at work behind after the stall, where "
                         "precompile_run leaves it to the preparation's watchdog")
     if ".detach()" not in at_create:
@@ -69,7 +69,7 @@ def main():
     if not (ROOT / "gpu" / "vk" / "bounded_wait.h").exists():
         problems.append("gpu/vk/bounded_wait.h is missing")
     else:
-        with tempfile.TemporaryDirectory(prefix="hookshot-bounded-wait-") as folder:
+        with tempfile.TemporaryDirectory(prefix="longshot-bounded-wait-") as folder:
             exe = Path(folder) / "t"
             r = subprocess.run([cxx, "-std=c++17", "-O0", "-Wall", "-Wextra", "-Werror",
                                 str(ROOT / "tests" / "bounded_wait_test.cpp"), "-o", str(exe)],

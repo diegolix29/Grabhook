@@ -2,7 +2,7 @@
 
 host/nn_hid.c rumble_map: each band's strength (rumble_motor) is split between the heavy and light motors by its
 frequency (rumble_heavy_share: all heavy up to 160 Hz, all light from 200 Hz, a constant-power crossfade between, on a
-log scale). At the Switch's default frequencies and the ones OoT sends, every band lands on the motor it did before, at
+log scale). At the Switch's default frequencies and the ones the game sends, every band lands on the motor it did before, at
 the same strength. host/pad_sdl.c rumble_strength: the Insert menu's Vibration strength, in percent, on the motors'
 0..65535; above 100% both motors are scaled by the same factor when the stronger would pass the top.
 
@@ -12,8 +12,12 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/compiler_command.py: python -I leaves this folder off)
+from compiler_command import compiler_command   # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -69,7 +73,7 @@ static float old_band(float amp, float freq, float start, float width) {
 static int near(float a, float b) { return fabsf(a - b) <= 1e-5f; }
 static int near_by(float a, float b, float e) { return fabsf(a - b) <= e; }
 int main(void) {
-    /* 100%%, the defaults and what OoT sends (low about 100-130 Hz, high 250-300 Hz): the same as before, where the low band
+    /* 100%%, the defaults and what the game sends (low about 100-130 Hz, high 250-300 Hz): the same as before, where the low band
        drove the heavy motor and the high band the light one, each with rumble_motor's falloff */
     static const float amps[] = {0.0f, 0.005f, 0.01f, 0.02f, 0.06f, 0.3f, 1.0f};
     static const float lows[] = {40.0f, 102.0f, 116.0f, 126.0f, 140.0f, 160.0f};
@@ -131,7 +135,7 @@ int main(void) {
             CHECK(near_by(m[1] * m[1] / (band * band), 1.0f - doc_share(f), 1e-4f));
         }
     }
-    {   /* OoT's high band (about 250-300 Hz) is clear of the crossfade, with room: all light */
+    {   /* the game's high band (about 250-300 Hz) is clear of the crossfade, with room: all light */
         for (float f = 200.0f; f <= 320.0f; f += 1.0f) {
             const float v[4] = {0.0f, 160.0f, 0.3f, f};
             float m[2];
@@ -178,12 +182,13 @@ int main(void) {
 class RumbleMappingTests(unittest.TestCase):
     def test_the_poll_scales_both_motors_by_the_menu(self):
         poll = re.sub(r"\s+", " ", function(PAD, "static void pads_poll"))
-        self.assertRegex(poll, r"\brx_option\(\s*9\s*,\s*100\s*\)")
+        # (#2434: the game's settings snapshot, by the row's field)
+        self.assertRegex(poll, r"\bHOS_SETTING\(\s*rumble_strength\s*,\s*100\s*\)")
         call = re.search(r"\brumble_strength\(([^;]*)\);", poll)
         self.assertIsNotNone(call, "the poll does not scale the rumble by the menu's strength")
         self.assertRegex(call.group(1), r"rumble_low\b.*rumble_high\b")   # (heavy first, light second)
         self.assertLess(call.start(), poll.index("rumble_due("))   # (Off is a change: a stop is sent)
-        self.assertRegex(re.sub(r"\s+", " ", function(HID, "static void vibration_send")), r"\brumble_map\( ?v ?, ?amp\[dev\] ?\)")
+        self.assertRegex(re.sub(r"\s+", " ", function(HID, "static void vibration_send")), r"\brumble_map\( ?v ?, ?vibration_amp\[dev\] ?\)")
 
     def test_mapping_and_strength(self):
         fixture = FIXTURE % {
@@ -198,8 +203,8 @@ class RumbleMappingTests(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as f:
                 f.write(fixture)
             exe = os.path.join(d, "rumble")
-            cc = os.environ.get("CC", "cc")
-            made = subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", path, "-o", exe, "-lm"],
+            cc = compiler_command("CC", "cc", "gcc", "clang")   # (Windows has no cc)
+            made = subprocess.run([*cc, "-std=c11", "-Wall", "-Wextra", "-Werror", path, "-o", exe, "-lm"],
                                   capture_output=True, text=True)
             self.assertEqual(made.returncode, 0, made.stderr)
             ran = subprocess.run([exe], capture_output=True, text=True)

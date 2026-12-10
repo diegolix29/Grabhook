@@ -15,8 +15,11 @@ import subprocess
 import sys
 import tempfile
 
-# (env_on, the switches' rule, before the code cut out of the sources: gpu/vk/compat/hookshot_env.h)
-ENV_ON_H = str(Path(__file__).resolve().parents[1] / "gpu" / "vk" / "compat" / "hookshot_env.h")
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/compiler_command.py: python -I leaves this folder off)
+from compiler_command import compiler_command, parse_compiler   # noqa: E402
+
+# (env_on, the switches' rule, before the code cut out of the sources: gpu/vk/compat/longshot_env.h)
+ENV_ON_H = str(Path(__file__).resolve().parents[1] / "gpu" / "vk" / "compat" / "longshot_env.h")
 
 ROOT = Path(__file__).resolve().parents[1]
 APPEND = "_ZN2nn5audio16AppendWaveBufferEPNS0_9VoiceTypeEPKNS0_10WaveBufferE"
@@ -27,9 +30,10 @@ STATE = "_ZN2nn5audio17SetVoicePlayStateEPNS0_9VoiceTypeENS1_9PlayStateE"
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cc", default="cc")
+    parser.add_argument("--cc")
     parser.add_argument("--source", type=Path, default=ROOT / "host/nn_audio.c")
     args = parser.parse_args()
+    cc = parse_compiler(args.cc) if args.cc else compiler_command("CC", "cc", "gcc", "clang")   # (Windows has no cc)
     spec = importlib.util.spec_from_file_location("audio_block_helper", ROOT / "tests/test_audio_deadline.py")
     helper = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(helper)
@@ -54,6 +58,8 @@ static void adpcm_seek(Voice *v, const WB *w) { (void)v; (void)w; }
 static int16_t adpcm_sample(Voice *v, const WB *w, int64_t s) { (void)v; (void)w; (void)s; return 0; }
 static int wheel_hushes(const Voice *v) { (void)v; return 0; }   /* (the item wheel's hush: the wheel closed here) */
 """]
+    if "static void fx_mix_released(int mix)" in source:   # (a released mix's effects: tests/test_audio_effects.py)
+        actual.append("static void fx_mix_released(int mix) { (void)mix; }")
     # The merged renderer's command application also owns Aux state. Include its
     # production declarations/reset helpers without replacing the wave-buffer code.
     aux_start = source.index("typedef struct {", source.index("/* ---- Aux:"))
@@ -70,7 +76,7 @@ static int wheel_hushes(const Voice *v) { (void)v; return 0; }   /* (the item wh
         folder = Path(temporary)
         (folder / "actual_audio_wave_buffers.inc").write_text("\n\n".join(actual), encoding="utf-8")
         executable = folder / "fixture.exe"
-        command = [args.cc, "-std=c11", "-include", ENV_ON_H, "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-I" + str(folder),
+        command = [*cc, "-std=c11", "-include", ENV_ON_H, "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-I" + str(folder),
                    str(ROOT / "tests/audio_wave_buffer_release_test.c"), "-lm", "-o", str(executable)]
         for command in (command, [str(executable)]):
             result = subprocess.run(command, creationflags=flags, capture_output=True, text=True,

@@ -14,15 +14,20 @@ And the wiring: the switch is a name under RX_VK_MESH, which the program cache's
 a run without it keeps its caches), and the translation hands it to the mesh stage and its vertex stage alike.
 
     python -I -B tests/test_mesh_fallback_layout.py --headers <SPIRV-Headers/include> [--spirv-val spirv-val] [--cxx g++] [--jobs N]
+        [--lib librecompiler.a]
 """
 import argparse
-import concurrent.futures
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-RUN_ALL_ARGS = ["--cxx", "{cxx}", "--headers", "{spirv_headers}", "--spirv-val", "{spirv_val}"]
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # (python -I leaves this folder off the path)
+import check_libs  # noqa: E402
+import fixture_build  # noqa: E402
+
+RUN_ALL_ARGS = ["--cxx", "{cxx}", "--headers", "{spirv_headers}", "--spirv-val", "{spirv_val}",
+                "--lib", "{lib:recompiler}"]
 RUN_ALL_SKIP = {"windows": "builds the SPIR-V back end with POSIX compiler flags and needs spirv-val: checked on Linux"}
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,7 +36,7 @@ SHAPES = ("tri-pos-first", "tri-pos-later-prim", "tri-wide", "tri-task", "lines"
 
 
 def cxx_std(cxx):
-    """-std=c++23 where the compiler has it, else -std=c++2b, as nx2/bake_mimo.py's cxx_std: gpu/vk/compat/common/assert.h needs
+    """-std=c++23 where the compiler has it, else -std=c++2b: gpu/vk/compat/common/assert.h needs
     C++23's static in a constexpr function (g++ 13 refuses it under -std=c++20)"""
     probe = "constexpr int f(int n){if(n<0){static int x=0;return ++x;}return n;} static_assert(f(1)==1);"
     for std in ("-std=c++23", "-std=c++2b"):
@@ -41,7 +46,7 @@ def cxx_std(cxx):
 
 
 def flags(args):
-    out = [cxx_std(args.cxx), "-include", str(VK / "compat" / "hookshot_env.h"), "-O1", "-w", "-D_CRT_SECURE_NO_WARNINGS",
+    out = [cxx_std(args.cxx), "-include", str(VK / "compat" / "longshot_env.h"), "-O1", "-w", "-D_CRT_SECURE_NO_WARNINGS",
            "-DVK_NO_PROTOTYPES", "-DMKWVK_INCLUDES=2", "-DNDEBUG"]
     for header in ("algorithm", "cstdio", "cstdlib", "cstring", "functional", "string", "vector"):
         out += ["-include", header]
@@ -50,23 +55,15 @@ def flags(args):
 
 
 def build(args, folder):
-    sources = sorted({p for d in ("eden/shader_recompiler/backend/spirv", "eden/shader_recompiler/frontend/ir",
-                                  "eden/shader_recompiler/ir_opt", "sirit/src") for p in (VK / d).rglob("*.cpp")})
     f = flags(args)
-    all_sources = [ROOT / "tests" / "mesh_fallback_layout_ir.cpp", *sources]
-    objs = [folder / ("%03d-%s.o" % (i, s.stem)) for i, s in enumerate(all_sources)]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        results = list(pool.map(lambda so: subprocess.run([args.cxx, *f, "-c", str(so[0]), "-o", str(so[1])],
-                                                          capture_output=True, text=True), zip(all_sources, objs)))
-    for source, result in zip(all_sources, results):
-        if result.returncode:
-            print(result.stdout, result.stderr, end="")
-            return None, "%s does not compile" % source.name
+    # (the recompiler as tests/check_libs.py builds it, C++20 with its asserts: the fixture alone takes this check's flags)
+    lib = check_libs.inputs("recompiler", args.cxx, args.headers, given=args.lib)
     exe = folder / "mesh_fallback_layout_ir.exe"
-    linked = subprocess.run([args.cxx, *f, *map(str, objs), "-o", str(exe)], capture_output=True, text=True)
-    if linked.returncode:
-        print(linked.stdout, linked.stderr, end="")
-        return None, "the fixture does not link"
+    try:
+        fixture_build.build_fixture(args.cxx, f, [ROOT / "tests" / "mesh_fallback_layout_ir.cpp"], exe, libs=lib,
+                                    jobs_=args.jobs, link_flags=f)
+    except subprocess.CalledProcessError as e:
+        return None, "the fixture does not build (%s exited %d)" % (Path(e.cmd[0]).name, e.returncode)
     model = folder / "mesh_fallback_layout_model.exe"
     made = subprocess.run([args.cxx, *f, "-O2", str(ROOT / "tests" / "mesh_fallback_layout_model.cpp"), "-o", str(model)],
                           capture_output=True, text=True)
@@ -87,8 +84,8 @@ def wiring(fails):
                  'mesh_rule::fb_layout(getenv("RX_VK_MESH_FB_LAYOUT"))'):
         if line not in shader:
             fails.append("vk_shader.cpp: no `%s`" % line)
-    if "RX_VK_MESH_FB_LAYOUT" not in (ROOT / "docs" / "development.md").read_text(encoding="utf-8"):
-        fails.append("docs/development.md does not describe RX_VK_MESH_FB_LAYOUT")
+    if "\nSW(RX_VK_MESH_FB_LAYOUT," not in (ROOT / "gpu" / "vk" / "switches.def").read_text(encoding="utf-8"):
+        fails.append("gpu/vk/switches.def has no row for RX_VK_MESH_FB_LAYOUT")
 
 
 def main():
@@ -96,7 +93,8 @@ def main():
     p.add_argument("--headers", type=Path, required=True)
     p.add_argument("--spirv-val", default="spirv-val")
     p.add_argument("--cxx", default="g++")
-    p.add_argument("--jobs", type=int, default=4)
+    p.add_argument("--jobs", type=int, default=fixture_build.jobs())
+    p.add_argument("--lib", help="librecompiler.a (tests/check_libs.py; built here when not given)")
     a = p.parse_args()
     fails = []
     wiring(fails)
@@ -126,6 +124,14 @@ def main():
                     fails.append("%s: RuntimeInfo's layout unset is not aos's translation" % m("default"))
                 if same(m("aos"), m("soa")):
                     fails.append("%s: soa translates as aos" % m("soa"))
+                packed_of_its_own = not same(m("packed4"), m("soa")) and not same(m("packed4"), m("aos"))
+                if shape == "tri-pos-later-prim":
+                    # (per-primitive lines: asked packed4, emitted soa. Same module, so the draw and the reader cannot
+                    # disagree about a program the switch cannot make packed)
+                    if not same(m("packed4"), m("soa")):
+                        fails.append("%s: packed4 with per-primitive lines is not the soa translation" % m(stage))
+                elif not packed_of_its_own:
+                    fails.append("%s-%s: packed4 translates as another layout" % (shape, stage))
         r = subprocess.run([str(model)], capture_output=True, text=True)
         print(r.stdout.strip())
         if r.returncode or "0 failed" not in r.stdout:
@@ -133,7 +139,7 @@ def main():
     if fails:
         print("\n".join("FAIL: " + f for f in fails))
         sys.exit(1)
-    print("PASS: %d modules spirv-val clean; aos as main, soa its own; the model's layouts draw the same" % count)
+    print("PASS: %d modules spirv-val clean; aos as main, soa and packed4 their own (soa where packed4 cannot apply); the model's layouts draw the same" % count)
 
 
 if __name__ == "__main__":

@@ -12,32 +12,30 @@ showing the last line written ("vertex format NVN 0xe -> vk 17"). In one log the
 - the --prepare-shaders run's watchdog (gpu/vk/vk_main.cpp prepare_watchdog): while nothing moves, what it waits on, even with
   the pipeline steps' own progress lines (#2186) coming every 10 s; the shader programs' count after a quiet spell, and nothing of
   its own while the pipeline steps move (their lines say it); once nothing has moved for RX_VK_PREPARE_STALL_S, the reason,
-  hookshot_prepare_skipped and exit status 4. A compile under way with a CPU at work gets three times that limit, and twelve
+  longshot_prepare_skipped and exit status 4. A compile under way with a CPU at work gets three times that limit, and twelve
   times on Mesa's Intel driver (a measured 32-lane compile there took minutes past the ordinary one); a compile that uses no
   CPU is stuck, and stops at the ordinary limit on every driver, as before. A compile that ends between the watchdog's look at
   the compiles and its look at the progress is not taken for a stuck run. precompile_run's separate 30 s limit leaves a
   compile at work to the watchdog in the preparation's own process only; a game start goes on to play after 30 s as before.
   The pipeline cache's save is stopped only when workers were left in the driver or it faulted, and after twice that limit (a
   fault AMD's retry recovered from counts, so a slow save there is not stopped as early); otherwise it is reported, and its lines
-  end so that make_game.py's silence limit still applies.
-- make_game.py says "the GPU driver stopped responding" for exit status 4.
+  end so that a builder's silence limit still applies.
+(That the builder says "the GPU driver stopped responding" for exit status 4 is build-driver's own test,
+src/shaders_outcome_tests.rs.)
 
 python -I -B tests/test_prepare_stall.py --cxx clang++
 """
 import argparse
-import contextlib
-import importlib.util
-import io
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
+RUN_ALL_ALONE = True   # (it measures time or CPU, or races threads: beside other checks on a loaded runner it failed or timed out)
 
 
 def block(text, marker):
@@ -75,20 +73,14 @@ using VkPrimitiveTopology = int;
 struct NvnState { int unused = 0; };
 struct Targets {};
 struct PipeNote { uint64_t key, prog, variant; uint32_t topo; NvnState s; };
-struct Stage { uint32_t spirv_words = 0; };
-struct Program { uint64_t key; uint64_t variant; bool mesh = false, fallback = false; std::vector<Stage> stages; };
-namespace predictlimits {   // (gpu/vk/predict_limits.h: no limit here)
-constexpr unsigned long long kDefaultMaxKWords = 0, kDefaultReserveMB = 0;
-inline bool too_big(uint64_t, unsigned long long) { return false; }
-inline bool low_commit(unsigned long long, unsigned long long) { return false; }
-}
-unsigned long long commit_left_mb() { return ~0ull; }
+struct Program { uint64_t key; uint64_t variant; bool mesh = false, fallback = false; };
+struct BorrowTplGuard { const Program& p; ~BorrowTplGuard() {} };   // (vk_draw.cpp: a borrowed program's descriptor templates let go, none made here)
 // (the prediction's own parts, beside the stall guard: its counts, the unfinished-run marker, the sample, the driver cache's size,
 // the pool's size, and the duplicate check's key, one per note here (each note its own pipeline))
 struct PredictCounts { size_t vertex_types = 0, output_types = 0, variants_unfit = 0, notes_unfit = 0, refit = 0; };
 std::string predict_pending_path() {
     static const std::string path = (std::filesystem::temp_directory_path() /
-                                     ("hookshot-prepare-stall-" + std::to_string((uintptr_t)&path) + ".predicting")).string();
+                                     ("longshot-prepare-stall-" + std::to_string((uintptr_t)&path) + ".predicting")).string();
     return path;
 }
 void predicted_sample_write(const std::vector<std::unique_ptr<PipeNote>>&) {}
@@ -99,7 +91,7 @@ unsigned usable_cpus() { return std::max(1u, std::thread::hardware_concurrency()
 inline uint64_t mix(uint64_t h, uint64_t v) { return (h ^ v) * 0x100000001b3ull; }
 struct { uintptr_t device = 1; } dev;
 thread_local bool driver_cache_only = false;
-static bool env_on(const char* n) { const char* v = std::getenv(n); return v && *v && std::strcmp(v, "0"); }   // (a stand-in for compat/hookshot_env.h)
+static bool env_on(const char* n) { const char* v = std::getenv(n); return v && *v && std::strcmp(v, "0"); }   // (a stand-in for compat/longshot_env.h)
 // 0 quick; 1 one program's pipelines never finish (the last stragglers); 2 each pipeline slow, every program longer than the
 // stall; 3 the driver faults, then nothing finishes, early in the run; 4 nothing finishes early in the run, no fault
 static int mode;
@@ -144,7 +136,7 @@ std::vector<std::unique_ptr<PipeNote>> predict_pipelines(const std::vector<std::
     return v;
 }
 void program_cache_borrow(uint64_t key, const std::function<void(Program&)>& fn) {
-    Program p{key, 0, false, false, {}};
+    Program p{key, 0};
     fn(p);
 }
 void ensure_layout(Program&) {}
@@ -285,16 +277,19 @@ int main(int argc, char** argv) {
     if (c == "busy-compile" || c == "busy-compile-intel") {
         // (a compile with a CPU at work: three times the limit before a stop on most drivers, past it and twelve times the limit
         // on Mesa's Intel driver)
-        // (two threads at work: the watchdog's busy is half a CPU in its window, and one thread alone fell below that when the
-        // checks run 24 at once on a loaded PC, which stopped the compile at 4 s)
+        // (four threads at work: the watchdog's busy is half a CPU in its window, and one thread alone fell below that when
+        // the checks run 24 at once on a loaded PC, two on a 10-core CI runner beside 9 other checks, which stopped the
+        // compile at 4 s)
         std::atomic<bool> done{false};
         auto spin = [&] { volatile uint64_t x = 0; while (!done.load(std::memory_order_relaxed)) x = x + 1; };
-        std::thread burn(spin), burn2(spin);
+        std::thread burn(spin), burn2(spin), burn3(spin), burn4(spin);
         prepare_moved(0, 5, 100);
         Sleep(c == "busy-compile" ? 25000 : 15000);   // (busy-compile: the watchdog ends the process before this does)
         done = true;
         burn.join();
         burn2.join();
+        burn3.join();
+        burn4.join();
         return c == "busy-compile" ? 8 : 0;
     }
     if (c == "save") {   // (a long save, nothing left in the driver: reported, then silent, never stopped)
@@ -329,7 +324,7 @@ def compile_run(cxx, name, code, tmp):
     exe = Path(tmp) / (name + (".exe" if os.name == "nt" else ""))
     src.write_text(code, encoding="utf-8")
     # (-D_CRT_SECURE_NO_WARNINGS: a clang that targets MSVC's C library, CI's, calls getenv and fopen deprecated, as the game's
-    # own build says too: toolchain.native_target)
+    # own build says too)
     cmd = [cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-D_CRT_SECURE_NO_WARNINGS", str(src),
            "-o", str(exe)]
     if os.name != "nt":
@@ -402,7 +397,7 @@ def check_watchdog(cxx, tmp):
             if n in out:
                 raise SystemExit("watchdog %s: the log has %r\n%s" % (case, n, out))
         if (code == 4) != skipped.exists():
-            raise SystemExit("watchdog %s: hookshot_prepare_skipped %s" % (case, "missing" if code == 4 else "left by a run that went on"))
+            raise SystemExit("watchdog %s: longshot_prepare_skipped %s" % (case, "missing" if code == 4 else "left by a run that went on"))
         took = time.time() - t0
         if code == 4 and took > (25 if case == "busy-compile" else 15):
             raise SystemExit("watchdog %s: took %.0f s to stop" % (case, took))
@@ -441,7 +436,7 @@ def check_sources():
     # keep the ordinary limit on every driver)
     limit = "prepare_only_run && next.load() >= total && prepare_compiling() && prepare_compiler_busy() ? 0 : stall_s;"
     if (limit not in " ".join(precompile.split()) or "std::chrono::seconds(limit_s)" not in precompile
-            or 'static const bool prepare_only_run = env_on("HOOKSHOT_PREPARE_ONLY");' not in precompile):
+            or 'static const bool prepare_only_run = env_on("LONGSHOT_PREPARE_ONLY");' not in precompile):
         raise SystemExit("precompile_run abandons a compute compile at work in the preparation's own process, where the watchdog "
                          "stops a stuck one, or waits longer than RX_VK_PRECOMPILE_STALL_S at a game start")
     if "900" in precompile:
@@ -452,25 +447,11 @@ def check_sources():
         raise SystemExit("the hour for a compile at work is not kept to Mesa's Intel driver")
 
 
-def check_make_game():
-    spec = importlib.util.spec_from_file_location("make_game_stall", ROOT / "nx2" / "make_game.py")
-    make_game = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(make_game)
-    out = io.StringIO()
-    with contextlib.redirect_stdout(out):
-        code = make_game.prepare_shaders([sys.executable, "-I", "-c", "import sys; sys.exit(4)"])
-    lines = [l for l in out.getvalue().splitlines() if l.startswith(make_game.NOT_PREPARED)]
-    if code != 4 or len(lines) != 1 or "(the GPU driver stopped responding)" not in lines[0]:
-        raise SystemExit("make_game.py does not say why for exit status 4: %r" % out.getvalue())
-    print("PASS make_game: exit status 4", flush=True)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cxx", default="clang++")
     args = parser.parse_args()
     check_sources()
-    check_make_game()
     if not shutil.which(args.cxx):
         raise SystemExit("C++ compiler not found: " + args.cxx)
     with tempfile.TemporaryDirectory(prefix="prepare-stall-") as tmp:

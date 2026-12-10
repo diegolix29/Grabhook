@@ -1,4 +1,4 @@
-/* (hookshot) nn::audio's input streams: the microphone, as the ocarina's "play with your voice / an instrument" option uses it.
+/* (longshot) nn::audio's input streams: the microphone, as the ocarina's "play with your voice / an instrument" option uses it.
 
    The game lists the virtual input devices once at its start (ListVirtualInputDevices) and opens two input streams only if
    there is one: one on the default virtual device, one on the "true raw" one (GetTrueRawAudioInputDevice), both 48 kHz,
@@ -8,9 +8,9 @@
    stream, and the ocarina never heard anything.
 
    Here there is always one device of each kind (as on the console, whose microphone is always there). The started streams
-   of one format share a source: one microphone opened once, through SDL3, or SDL2 as the Linux AppImage carries
+   of one format share a source: one microphone opened once, through SDL3, or SDL2 as a Linux build carries
    (host/hos_sdl.c), converted to that format; what it records goes to each stream's own buffer, the newest capacity's
-   worth kept. Which one is the Insert menu's choice (gpu/vk/vk_menu.cpp, Audio: Microphone), told by hos_mic_select:
+   worth kept. Which one is the Insert menu's choice (Audio: Microphone, game/crates/api services/devices.rs), told by hos_mic_select:
    off, the system's default, or a microphone by its name. One that is not there, does not open, stops sending, or is no
    longer listed (pulled out: looked for every 5 s, as one pulled out can go on sending zeros): the default stands in for
    it (silence when there is none either) and it is tried again, found by its name in a list made then (it may come back
@@ -26,8 +26,8 @@
 #include <math.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#ifndef HOOKSHOT_ENV_H   /* (env_on: the switches' one rule) */
-#include "../gpu/vk/compat/hookshot_env.h"
+#ifndef LONGSHOT_ENV_H   /* (env_on: the switches' one rule) */
+#include "../gpu/vk/compat/longshot_env.h"
 #endif
 
 #define MIC_MAGIC 0x4D494349u   /* "MICI": the high word of our handle in the game's InputStreamType */
@@ -109,6 +109,20 @@ void hos_mic_select(int mode, const char *name, int index) {   /* (the row's cho
     snprintf(sel_name, sizeof sel_name, "%s", name ? name : "");
     ReleaseSRWLockExclusive(&list_lock);
 }
+/* Whether the game listens on the microphone now: it has started an input stream (its ocarina microphone option is on) and
+   the Insert menu's Microphone is not Off. For how an ocarina song was played (host/nn_hid.c oc_track,
+   game/crates/game-core/src/ocarina.rs); what was heard never leaves this file */
+int hos_mic_listening(void) {
+    AcquireSRWLockShared(&list_lock);
+    const int off = sel_mode == 0;
+    ReleaseSRWLockShared(&list_lock);
+    if (off) return 0;
+    int on = 0;
+    AcquireSRWLockShared(&lock);
+    for (int i = 0; i < MAX_STREAMS && !on; i++) on = streams[i].used && streams[i].started;
+    ReleaseSRWLockShared(&lock);
+    return on;
+}
 
 /* ---- the sources: one microphone (or silence) for the started streams of one format ---- */
 static uint16_t sdl_format(int f) {   /* (SDL_AudioFormat: little-endian, signed) */
@@ -177,7 +191,7 @@ static void push_all(const Source *src, const uint8_t *in, int n) {
 }
 
 /* a device's name is the wanted one: the same, or its start when the wanted one is the menu's kept name (cut at kMicNameKept
-   bytes, 60, at a character's start: 57 to 60 bytes; gpu/vk/vk_menu.cpp mic_key) */
+   bytes, 60, at a character's start: 57 to 60 bytes; game/crates/api services/devices.rs mic_key) */
 static int same_name(const char *name, const char *want) {
     const size_t n = strlen(want);
     return !strcmp(name, want) || (n >= 57 && !strncmp(name, want, n));
@@ -461,7 +475,7 @@ HLE(_ZN2nn5audio41IsVirtualInputDeviceStreamFormatSupportedERKNS0_15AudioDeviceN
 
 /* OpenInputStream(InputStreamType *, void *work, size_t, const AudioDeviceName &, const StreamFormat &, int frames).
    StreamFormat: {SampleFormat, channel count, sample rate} (the game's: {2, 1, 48000}). (The overload with an
-   os::SystemEvent is not here: OoT does not import it, and a stub of it logs its first call, where an event never signalled
+   os::SystemEvent is not here: the game does not import it, and a stub of it logs its first call, where an event never signalled
    could leave a waiter blocked) */
 HLE(_ZN2nn5audio15OpenInputStreamEPNS0_15InputStreamTypeEPvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEi) {
     const uint64_t obj = ARG(0), name = ARG(3), format = ARG(4);
@@ -482,7 +496,7 @@ HLE(_ZN2nn5audio15OpenInputStreamEPNS0_15InputStreamTypeEPvmRKNS0_15AudioDeviceN
     if (s->channels < 1 || s->channels > 8) s->channels = 1;
     if (s->rate < 8000 || s->rate > 192000) s->rate = 48000;
     s->frame_bytes = sample_bytes(s->format) * s->channels;
-    /* (hookshot) at most 10 s: the ring's byte offsets are ints (a larger frame count from the game overflowed them) */
+    /* (longshot) at most 10 s: the ring's byte offsets are ints (a larger frame count from the game overflowed them) */
     s->capacity = frames > 0 && frames <= s->rate * 10 ? frames : frames > 0 ? s->rate * 10 : s->rate / 10;
     s->ring = (uint8_t *)malloc((size_t)s->capacity * s->frame_bytes);
     if (!s->ring) {
@@ -578,7 +592,7 @@ HLE(_ZN2nn5audio15ReadInputStreamEPNS0_15InputStreamTypeEPvi) {
         const int have = filled(s);
         frames = (int)ARG(2) < have ? (int)ARG(2) : have;
         const int cap = s->capacity * s->frame_bytes, n = frames * s->frame_bytes;
-        uint8_t *dst = (uint8_t *)hos_guest_range(ARG(1), (uint64_t)n);   /* (hookshot: only into guest memory) */
+        uint8_t *dst = (uint8_t *)hos_guest_range(ARG(1), (uint64_t)n);   /* (longshot: only into guest memory) */
         if (!dst) frames = 0;
         else {
             const int first = n < cap - s->ring_start ? n : cap - s->ring_start;

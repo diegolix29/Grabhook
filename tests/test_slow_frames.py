@@ -53,10 +53,10 @@ int main(int argc, char **argv) {
     setenv("HOS_SLOW_FRAMES", argv[1], 1);
     assert(hos_slow_frames_path() && !strcmp(hos_slow_frames_path(), argv[1]));
     char longest[800] = "Long|";   /* ("Long|" and 40 frames: 684 bytes, past the ring's 232) */
-    for (int i = 0; i < 40; i++) strcat(longest, i ? ";hookshot+1234567" : "hookshot+1234567");
+    for (int i = 0; i < 40; i++) strcat(longest, i ? ";longshot+1234567" : "longshot+1234567");
     int64_t t = 1000000000;   /* 1 s */
     for (int i = 0; i < 100; i++, t += 4000000) {   /* (400 ms of sweeps, 4 ms apart, frames on time every 16 ms) */
-        sweep(t, "sead::MainThread|hookshot+10;hookshot+20", i == 50 ? longest : "Worker|hookshot+30");
+        sweep(t, "sead::MainThread|longshot+10;longshot+20", i == 50 ? longest : "Worker|longshot+30");
         if (i % 4 == 0) { fake_now = t; hos_slow_frame_present(); }
     }
     /* (an on-time run so far: nothing written) */
@@ -65,7 +65,7 @@ int main(int argc, char **argv) {
     assert(!fopen(name, "r"));
     fake_now = t + 80000000;   /* (the next present 80 ms after the last one: a slow frame) */
     hos_slow_frame_present();
-    sweep(t + 80000000, "sead::MainThread|hookshot+40", "Worker|hookshot+50");
+    sweep(t + 80000000, "sead::MainThread|longshot+40", "Worker|longshot+50");
     FILE *f = fopen(name, "r");
     assert(f);
     char line[1024];
@@ -115,24 +115,60 @@ def sources():
         need("else hos_sample_write(out, line);" in sampler, path + ": the sampler's lines are not written through hos_sample_write")
         need("CreateThread(NULL, 0, sample_all_thread, (void *)slow, 0, NULL);" in block(src, "void hos_prof_start(void) {"),
              path + ": HOS_SLOW_FRAMES starts no sampler")
-    need("hos_slow_frame_present();" in block((ROOT / "host/rx_backend.c").read_text(encoding="utf-8"),
-                                              "void rx_nvn_present(const nvn_tex *t, const int crop[4])"),
-         "rx_nvn_present does not tell the recorder")
+        if path == "host/posix/prof.c":
+            # (an ask to list the threads again (hos_prof_relist, the headless renderer start's short thread) made while the
+            # sampler waits reaches the sweep after that wait, and no sweep follows a .go file taken away in it: the wait, then
+            # the .go file's check, the ask read and compared, the sweep; the wait once, at the loop's top)
+            order = ("for (;;) {\n        /*", "Sleep(ring ? hos_slow_frames_every_ms() : 2);", "if (!ring && access(go, F_OK))",
+                     "const unsigned gen = __atomic_load_n(&relist_gen, __ATOMIC_ACQUIRE);", "gen != listed_gen",
+                     "const int64_t sweep_ns = hos_now_ns();")
+            at = [sampler.find(s) for s in order]
+            need(-1 not in at and at == sorted(at) and sampler.count("Sleep(ring ? hos_slow_frames_every_ms() : 2);") == 1
+                 and sampler.count("relist_gen") == 1 and sampler.count("access(go, F_OK)") == 1,
+                 path + ": the sampler reads the ask to list the threads again, or the .go file, before its wait: a sweep late")
+            # (and the ask itself moves that generation on: compiled() runs hos_prof_relist as cut from here)
+    backend = (ROOT / "host/rx_backend.c").read_text(encoding="utf-8")
+    present = block(backend, "static void nvn_present_with_generation(")
+    need("hos_slow_frame_present();" in present, "the shared native present does not tell the recorder")
     need('getenv("HOS_SAMPLE_ALL")' in slow, "HOS_SLOW_FRAMES does not stand down for HOS_SAMPLE_ALL")
     threads = (ROOT / "host/hos_thread.c").read_text(encoding="utf-8")
     acquire = block(threads, "static void vc_acquire(HosThread *t)")
     need("if (vc_log_ns() && waited >= vc_log_ns()) vc_long_wait(t, waited, how, vc_allowed(t));" in acquire,
          "a long wait for a virtual core is not logged")
     need("if (hos_fps_timing) t->vc_wait_total += waited;" in acquire, "the virtual core's waits are not counted")
-    need("vc_grant(c, t);" in block(threads, "static void vc_release_locked(HosThread *t)"), "a grant does not know who let the core go")
-    need("t->blocked_total += hos_now_ns() - t->away_at" in block(threads, "void hos_vcore_back(void) {\n    HosThread *t = cur;"),
+    # (a release and a yield both let the core go through vc_release_locked)
+    need("vc_release_locked(t);" in block(threads, "static void vc_release(HosThread *t)") and
+         "vc_grant(c, t);" in block(threads, "static void vc_release_locked(HosThread *t)"),
+         "a grant does not know who let the core go")
+    need("t->blocked_total += hos_now_ns() - t->away_at" in block(threads, "void hos_vcore_back(void) {\n"),
          "a block's time is not counted")
     need("host_main_thread_times" in (ROOT / "host/rx_backend.c").read_text(encoding="utf-8"), "the host does not give the main thread's times")
     need("host->main_thread_times(mt)" in (ROOT / "gpu/vk/vk_replay.cpp").read_text(encoding="utf-8"),
          "the frame trace does not read the main thread's times")
-    need('"HOS_SLOW_FRAMES"' in block((ROOT / "host/hos_main.c").read_text(encoding="utf-8"),
-                                      "static int env_line_allowed(const char *name, const char *value)"),
-         "hookshot_env.txt takes HOS_SLOW_FRAMES, a path")
+    # (refused by name from a player's file: build_core::env_own's path list, which build_core::env_line reads)
+    own = (ROOT / "builder/crates/build-core/src/env_own.rs").read_text(encoding="utf-8")
+    by_name = own[own.index("pub const PATH_BY_NAME"):]
+    need('"HOS_SLOW_FRAMES",' in by_name[:by_name.index("];")] and "PATH_BY_NAME.contains(&name)" in own,
+         "longshot_env.txt takes HOS_SLOW_FRAMES, a path")
+
+
+# (host/posix/prof.c's ask to the all-thread sampler, as cut from it: each call moves the generation the sampler compares on)
+RELIST = r'''
+#include <stdio.h>
+@@GEN@@
+@@RELIST@@
+int main(void) {
+    const unsigned a = relist_gen;
+    hos_prof_relist();
+    const unsigned b = relist_gen;
+    hos_prof_relist();
+    if (b != a + 1 || relist_gen != a + 2) {
+        printf("slow frames: hos_prof_relist moved the generation %u -> %u -> %u, not one a call\n", a, b, relist_gen);
+        return 1;
+    }
+    return 0;
+}
+'''
 
 
 def compiled():
@@ -140,6 +176,14 @@ def compiled():
     if not cc:
         print("slow frames: no C compiler, the compiled part skipped")
         return
+    prof = (ROOT / "host/posix/prof.c").read_text(encoding="utf-8")
+    gen = "static volatile unsigned relist_gen;"
+    need(prof.count(gen) == 1, "host/posix/prof.c: no one `%s`" % gen)
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "relist.c").write_text(RELIST.replace("@@GEN@@", gen).replace("@@RELIST@@", block(prof, "void hos_prof_relist(void)")),
+                                          encoding="utf-8")
+        subprocess.run([cc, "-std=c11", "-Wall", "-Werror", str(Path(d) / "relist.c"), "-o", str(Path(d) / "relist")], check=True)
+        need(subprocess.run([str(Path(d) / "relist")]).returncode == 0, "host/posix/prof.c: hos_prof_relist does not move the generation")
     with tempfile.TemporaryDirectory() as d:
         (Path(d) / "hos.h").write_text(STUB_HOS, encoding="utf-8")
         (Path(d) / "driver.c").write_text(DRIVER, encoding="utf-8")

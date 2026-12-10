@@ -13,13 +13,9 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
-#include <string.h>
 #include "nvn_api.h"
 
 #ifdef __cplusplus
-#ifndef _Static_assert   /* (C++ spells C11's _Static_assert static_assert: clang takes either, g++ only the latter) */
-#define _Static_assert static_assert
-#endif
 extern "C" {
 #endif
 
@@ -45,15 +41,22 @@ void nvn_tex_level_tiles(const nvn_texdesc *d, unsigned level, unsigned *tileH, 
 static inline int nvn_tex_is_linear(const nvn_texdesc *d) { return (d->flags & 0x50) != 0; }
 uint32_t nvn_tex_linear_stride(const nvn_texdesc *d);
 
+/* (C11's _Static_assert in C, static_assert in C++: g++ has no _Static_assert, and this header is both) */
+#ifdef __cplusplus
+#define NVN_STATIC_ASSERT static_assert
+#else
+#define NVN_STATIC_ASSERT _Static_assert
+#endif
+
 /* ---- objects (in place in the game's NVN object memory; each fits the reserved size of its type) ---- */
-#define NVN_FITS(T, H) _Static_assert(sizeof(T) <= sizeof(H), #T " is larger than " #H)
+#define NVN_FITS(T, H) NVN_STATIC_ASSERT(sizeof(T) <= sizeof(H), #T " is larger than " #H)
 
 typedef struct { uint32_t flags; } nvn_dev_builder;
 typedef struct { uint32_t magic, flags, origin, depth_mode; } nvn_dev;
 typedef struct { void *dev; uint32_t flags; uint64_t cmd_sz, comp_sz, ctl_sz, flush; uint64_t mem, mem_sz; } nvn_queue_builder;
 typedef struct { uint32_t magic; uint64_t submits; } nvn_queue;
 
-/* a memory pool: mem = guest address of its storage (0: a virtual pool), gpu = its GPU address. (hookshot) The object
+/* a memory pool: mem = guest address of its storage (0: a virtual pool), gpu = its GPU address. (longshot) The object
    is guest memory, so it holds no host pointers: a virtual pool's page table is found by its GPU address. */
 typedef struct { void *dev; uint64_t mem; uint64_t size; uint32_t flags; } nvn_pool_builder;   /* mem: guest address */
 typedef struct {
@@ -71,9 +74,15 @@ typedef struct {
     void *dev; nvn_texdesc d; nvn_pool *pool; int64_t off;
     uint8_t has_layout, layout[8];
     uint64_t pkg_data;                    /* SetPackagedTextureData (guest address): copied into the storage at Initialize */
+    /* (longshot) the scene format's answer for this description (host/scene_format.h): what the size and alignment were
+       answered with is what the texture is made in, though the tone mapper changes between (nvn_native.c made_desc) */
+    uint32_t scene_key;                   /* the description's hash it was answered for */
+    uint8_t scene_set, scene_on;          /* answered; RGBX16F */
 } nvn_tex_builder;
+NVN_FITS(nvn_tex_builder, NVNtextureBuilder);
 typedef struct {
     uint32_t magic; nvn_texdesc d; uint8_t has_layout, layout[8];
+    uint8_t output_preview;               /* 1–3 for preview slots, 0 for regular textures */
     nvn_texlayout L;
     uint64_t gpu;                         /* GPU address of the storage (pool gpu + offset) */
     const nvn_pool *pool; int64_t off;
@@ -84,7 +93,7 @@ typedef struct {
     uint8_t set_levels : 1, set_layers : 1, set_format : 1, set_target : 1, set_swizzle : 1, pad0 : 3;
     uint8_t base_level, nlevels, target; uint16_t min_layer, nlayers; uint16_t format; uint8_t swz[4]; uint8_t pad1[2];
 } nvn_view;
-_Static_assert(sizeof(nvn_view) == 16, "NVNtextureView is 16 bytes in TOTK's NVN");
+NVN_STATIC_ASSERT(sizeof(nvn_view) == 16, "NVNtextureView is 16 bytes in TOTK's NVN");
 
 typedef struct {
     uint8_t minf, magf, ws, wt, wr, cmp_mode, cmp_func, reduction;
@@ -104,12 +113,12 @@ typedef struct { uint32_t magic; uint64_t gpu; } nvn_event;   /* gpu: the 32-bit
 typedef struct { void *dev; uint64_t native; int32_t ntex, interval, active; uint64_t tex[4]; } nvn_win_builder;   /* tex: guest addresses */
 typedef struct {
     uint32_t magic; int32_t ntex, interval, next, active, crop[4];
-    uint64_t tex[4];                      /* (hookshot) guest addresses, checked at each use */
+    uint64_t tex[4];                      /* (longshot) guest addresses, checked at each use */
     uint64_t presents;
 } nvn_win;
 
 /* a command buffer: records go to a growable host buffer (never into the game's command memory) */
-/* (hookshot) The object is guest memory: the recording buffer's pointers (seg, cur, end) are kept in a host table
+/* (longshot) The object is guest memory: the recording buffer's pointers (seg, cur, end) are kept in a host table
    (host/nvn_native.c cmd_rec), and the object holds only its slot there, which names the object it belongs to. */
 typedef struct {
     uint32_t magic, recording;
@@ -126,8 +135,8 @@ typedef struct {
     uint64_t cmd_used, ctl_used, rec_start;
     uint64_t hw_used, last_rec, hw_start; /* what the real driver would have used (the game sizes heaps from it) */
 } nvn_cmd;
-_Static_assert(offsetof(nvn_cmd, guest_flags) == 0x10, "NVN inline dirty flag");
-_Static_assert(offsetof(nvn_cmd, inline_cur) == 0x20 && offsetof(nvn_cmd, inline_end) == 0x28, "NVN inline fast path");
+NVN_STATIC_ASSERT(offsetof(nvn_cmd, guest_flags) == 0x10, "NVN inline dirty flag");
+NVN_STATIC_ASSERT(offsetof(nvn_cmd, inline_cur) == 0x20 && offsetof(nvn_cmd, inline_end) == 0x28, "NVN inline fast path");
 
 /* state objects (the game copies them by value): packed in place */
 typedef struct { uint32_t blend_en : 8, logic_op : 4, alpha_func : 4; } nvn_color_st;
@@ -157,10 +166,8 @@ enum {
     NOP_DRAW_INDIRECT, NOP_DISPATCH_INDIRECT,   /* (mkw-recomp: NVN2's GPU-driven draws) */
     NOP_DRAW_MESH,                              /* (mkw-recomp: NVN2 mesh shading; the WebGPU replay leaves it out) */
     NOP_WAIT_EVENT,                             /* (mkw-recomp: a wait for an event another queue's work signals) */
-    NOP_PUSH_CONST,                             /* (hookshot: nvnCommandBufferPushComputeConstants) */
-    NOP_CLEAR_BUF,                              /* (hookshot: nvnCommandBufferClearBuffer) */
-    NOP_UBO_CHECK,                              /* (Hookshot, HL_UBO_CHECK: a uniform block's bytes at its bind, beside the bind) */
-    NOP_UBO_INLINE,                             /* (Hookshot, HL_UBO_INLINE: a uniform bind with its block's bytes) */
+    NOP_PUSH_CONST,                             /* (longshot: nvnCommandBufferPushComputeConstants) */
+    NOP_CLEAR_BUF,                              /* (longshot: nvnCommandBufferClearBuffer) */
     NOP_COUNT_
 };
 typedef struct { int32_t n; const nvn_tex *color[8]; nvn_view cview[8]; uint8_t has_cview[8]; const nvn_tex *depth; nvn_view dview; uint8_t has_dview; } nvn_p_set_rt;
@@ -172,6 +179,8 @@ typedef struct { int32_t value; int32_t index; } nvn_p_flag;
 typedef struct { int32_t mode; int32_t snapped; uint64_t addr, x, y; } nvn_p_render_cond;   /* render when the counters at addr, addr + 16 are equal (0) / differ (1) */
 typedef struct { float n, f; } nvn_p_depth_range;
 typedef struct { const nvn_prog *prog; int32_t stages; } nvn_p_bind_program;
+/* (longshot) a bind with the program as it was at the bind: a NOP_BIND_PROGRAM record this long carries it (nvn_native.c) */
+typedef struct { nvn_p_bind_program b; nvn_prog prog; } nvn_p_bind_program_at;
 typedef struct { int32_t kind; uint8_t bytes[0x18]; } nvn_p_bind_state;   /* kind: 0 blend 1 color 2 channel mask 3 multisample 4 polygon 5 depth-stencil */
 typedef struct { int32_t first, n; uint32_t st[16]; } nvn_p_bind_vattr;
 typedef struct { int32_t first, n; nvn_vs_st st[16]; } nvn_p_bind_vstream;
@@ -198,37 +207,11 @@ typedef struct { uint64_t type, addr; } nvn_p_counter;
 #define NVN_COUNTER_WRITTEN (1ull << 32)   /* (type: the report's counter word is in memory already: a clear flag, host/nvn_native.c) */
 typedef struct { uint64_t src, dst, size; } nvn_p_copy_bb;
 typedef struct { uint64_t dst, size; /* data follows */ } nvn_p_update_ub;
-/* (hookshot) compute push constants: the bytes at offset in the compute driver bank's push area */
+/* (longshot) compute push constants: the bytes at offset in the compute driver bank's push area */
 typedef struct { uint32_t offset, size; /* data follows */ } nvn_p_push_const;
-/* (hookshot) a buffer range filled with a 32-bit value */
+/* (longshot) a buffer range filled with a 32-bit value */
 typedef struct { uint64_t dst, size; uint32_t value, pad; } nvn_p_clear_buf;
 typedef struct { int32_t enable, index; } nvn_p_restart;
-/* (Hookshot, HL_UBO_CHECK: docs/native-engine/direct-emission.md section 9) written after a BindUniformBuffer's record,
-   outside the accounting the game reads: hashes of the block's bytes (nvn_ubo_hash, at most 64 KB) at the bind, at the
-   end of the recording and at the submit (flags: which of the last two were taken, and whether a read failed). The
-   replay compares them with what it reads as submitted; nothing else reads it */
-typedef struct { int32_t stage, index; uint64_t addr, size; uint32_t flags, pad; uint64_t h_bind, h_end, h_sub; } nvn_p_ubo_check;
-#define NVN_UBO_CHECK_END 1u
-#define NVN_UBO_CHECK_SUB 2u
-#define NVN_UBO_CHECK_UNREAD 4u
-#define NVN_UBO_CHECK_MAX 0x10000u
-/* (Hookshot, HL_UBO_INLINE: direct-emission.md section 10) BindUniformBuffer with the block's bytes as they were at the bind
-   (n of them, following the payload; at most 64 KB): the bind as nvn_p_bind_buf has it, and the descriptor served from the
-   bytes. Written only for the slots step 1 measured final at their bind in every scene (host/nvn_native.c ubo_inline_slot) */
-typedef struct { int32_t stage, index; uint64_t addr, size; uint32_t n, pad; /* the bytes follow */ } nvn_p_ubo_inline;
-static inline uint64_t nvn_ubo_hash(const void *p, uint64_t n) {
-    const uint8_t *b = (const uint8_t *)p;
-    uint64_t h = 0x243F6A8885A308D3ull ^ n;
-    uint64_t i = 0;
-    for (; i + 8 <= n; i += 8) {
-        uint64_t w;
-        memcpy(&w, b + i, 8);
-        h = (h ^ w) * 0x9E3779B97F4A7C15ull;
-        h ^= h >> 29;
-    }
-    for (; i < n; i++) h = (h ^ b[i]) * 0x100000001B3ull;
-    return h ^ (h >> 31);
-}
 /* (mkw-recomp) indirect draws: up to max draws of `stride`-byte arguments at `indirect` (indexed: count, instances,
    first index, base vertex, base instance; arrays: count, instances, first, base instance), as many as the 32-bit
    value at count_addr says when there is one; read at replay, after the GPU's writes there reached guest memory */
@@ -261,11 +244,12 @@ void rx_nvn_submit(const uint64_t *handles, int n);
 void rx_nvn_submit_q(const uint64_t *handles, int n, uint64_t queue);
 /* fence value of everything submitted so far; waits until the GPU reached a fence (1: reached, 0: timed out) */
 uint64_t rx_nvn_fence(void);
-uint64_t rx_nvn_fence_q(uint64_t queue);   /* (hookshot) a fence of one queue */
+uint64_t rx_nvn_fence_q(uint64_t queue);   /* (longshot) a fence of one queue */
 /* submits and presents queued so far / replayed so far (recordings released after a submit stay until it replayed) */
 uint64_t rx_nvn_pushed(void);
 uint64_t rx_nvn_replayed(void);
 int rx_nvn_wait(uint64_t fence, uint64_t timeout_ns);
+int rx_nvn_skip_tail_wait(uint64_t fence, uint64_t timeout_ns);   /* (HOS_FRAME_SKIP_TAIL: -1 without the Vulkan renderer) */
 /* (the threaded web build) waits while a render target writeback not in guest memory yet will write [p, p + n): the
    game's memcpy reads the targets it copies with the CPU through this, so fences need not wait for them */
 void rx_wait_writebacks_reading(const void *p, uint64_t n);
@@ -280,7 +264,7 @@ void rx_nvn_set_texture_pool_size(int n);
 void rx_nvn_texture_released(const nvn_tex *t);
 void rx_nvn_texture_created(const nvn_tex *t);
 void rx_nvn_program_released(const nvn_prog *p);
-/* (hookshot) a program was given its shaders (the Vulkan back end loads what it kept for it; WebGPU: nothing) */
+/* (longshot) a program was given its shaders (the Vulkan back end loads what it kept for it; WebGPU: nothing) */
 void rx_nvn_program_created(const nvn_prog *p);
 /* CPU reads / writes of a texture (ReadTexels / WriteTexels) */
 void rx_nvn_read_texels(const nvn_tex *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst,

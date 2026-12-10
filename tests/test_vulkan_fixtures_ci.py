@@ -107,7 +107,7 @@ class Output(unittest.TestCase):
             with self.assertRaises(ValueError):
                 runner.check_identity(text, "llvmpipe")
 
-    def test_main_keeps_failure_and_runs_all_three_with_explicit_selection(self):
+    def test_main_keeps_failure_and_runs_every_fixture_with_explicit_selection(self):
         with tempfile.TemporaryDirectory() as tmp:
             icd, summary = Path(tmp, "lvp_icd.json"), Path(tmp, "summary")
             icd.write_text("{}", encoding="utf-8")
@@ -117,38 +117,43 @@ class Output(unittest.TestCase):
             with patch.dict(os.environ, env), patch.object(sys, "argv", ["runner", "--headers", tmp, "--device", "llvmpipe"]), \
                     patch.object(runner, "run", side_effect=responses) as run, contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(runner.main(), 1)
-            self.assertEqual(run.call_count, 4)
+            self.assertEqual(run.call_count, 1 + len(runner.FIXTURES))
             for call, fixture in zip(run.call_args_list[1:], runner.FIXTURES):
                 command, used_env = call.args
                 self.assertEqual(command[-len(fixture[1]) - 1:], [*fixture[1], "llvmpipe"])
                 self.assertEqual(used_env["VK_INSTANCE_LAYERS"], runner.LAYER)
                 self.assertEqual(used_env["VK_LOADER_DEBUG"], "layer")
-            self.assertIn("2 passed, 1 failed, 0 skipped", summary.read_text(encoding="utf-8"))
+            self.assertIn("%d passed, 1 failed, 0 skipped" % (len(runner.FIXTURES) - 1), summary.read_text(encoding="utf-8"))
 
 
 class Workflow(unittest.TestCase):
     def test_hosted_job_rules(self):
-        workflow = (SOURCE_ROOT / ".github/workflows/source-regressions.yml").read_text(encoding="utf-8")
+        workflow = (SOURCE_ROOT / ".forgejo/workflows/vulkan-fixtures.yml").read_text(encoding="utf-8")
         self.assertIn("\n  vulkan-fixtures:\n", workflow)
-        job = workflow.split("\n  vulkan-fixtures:\n", 1)[1].split("\n  actionlint:\n", 1)[0]
-        self.assertIn("runs-on: ubuntu-24.04", job)
-        self.assertIn("timeout-minutes: 5", job)
+        job = workflow.split("\n  vulkan-fixtures:\n", 1)[1]
+        self.assertIn("runs-on: ci", job)
+        self.assertIn("timeout-minutes: 10", job)
         self.assertNotIn("self-hosted", job)
         self.assertNotIn("continue-on-error", job)
         self.assertNotIn("secrets.", job)
-        self.assertRegex(workflow, r"\npermissions:\n  contents: read\n")
+        # Forgejo does not enforce GitHub's permissions key. Do not claim it
+        # confines the token; require no configured secrets and explicit removal.
+        self.assertNotIn("permissions:", workflow)
+        self.assertNotIn("pull_request_target", workflow)
         self.assertIn("concurrency:\n", workflow)
-        self.assertNotIn("permissions:", job)  # inherits read-only
+        self.assertIn("forgejo.ref", workflow)
+        self.assertIn("cancel-in-progress: false", workflow)
+        self.assertIn("env -u FORGEJO_TOKEN -u GITHUB_TOKEN python3", job)
         self.assertIn("persist-credentials: false", job)
         for use in re.findall(r"uses: (\S+)", job):
-            self.assertRegex(use, r"@[0-9a-f]{40}$")
+            self.assertRegex(use, r"^https://github\.com/actions/checkout@[0-9a-f]{40}$")
         self.assertNotIn("${{", job)  # all paths come from shell environment variables
         for required in ("mesa-vulkan-drivers", "vulkan-validationlayers", "libvulkan-dev", "vulkan-tools",
                          "dpkg-query", "lvp_icd*.json", "VK_DRIVER_FILES", "VK_ICD_FILENAMES",
                          "tests/run_vulkan_fixtures.py", "--device llvmpipe"):
             self.assertIn(required, job)
-        triggers = workflow.split("\npermissions:", 1)[0]
-        self.assertIn("pull_request:\n    branches: [main]", triggers)
+        triggers = workflow.split("\non:\n", 1)[1].split("\nconcurrency:", 1)[0]
+        self.assertEqual(re.findall(r"^  ([a-z_]+):", triggers, re.M), ["workflow_dispatch"])
         self.assertNotIn("paths:", triggers)
 
 

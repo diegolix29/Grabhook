@@ -12,7 +12,7 @@ import tempfile
 RUN_ALL_ARGS = ["--cxx", "g++"]
 
 ROOT = Path(__file__).resolve().parents[1]
-ENV_ON_H = str(ROOT / "gpu" / "vk" / "compat" / "hookshot_env.h")
+ENV_ON_H = str(ROOT / "gpu" / "vk" / "compat" / "longshot_env.h")
 
 
 def block(source, marker):
@@ -40,17 +40,16 @@ static const char* fixture_getenv(const char* name) {
     return nullptr;
 }
 #define getenv fixture_getenv
-// (env_on, the switches' rule (hookshot_env.h, included first), over the fixture's environment)
+// (env_on, the switches' rule (longshot_env.h, included first), over the fixture's environment)
 static bool fixture_env_on(const char* name) { const char* v = fixture_getenv(name); return v && !env_value_off(v); }
 #define env_on fixture_env_on
-static bool float16_shaders() { return !env_on("RX_VK_NO_F16"); }   // (vk_shader.cpp: off under RX_VK_NO_F16 or without shaderFloat16)
 namespace Shader { namespace Backend { namespace SPIRV { static bool mma_software = true; } } }
 using VkCommandBuffer = int;
 using VkImageView = int;
 constexpr int VK_IMAGE_VIEW_TYPE_2D=2, VK_FORMAT_B10G11R11_UFLOAT_PACK32=7;
 constexpr int VK_FORMAT_R16G16B16A16_SFLOAT=97, VK_FORMAT_UNDEFINED=0;
 static bool tone=false, resolve_input=true, rgba_views=true;
-static bool scene_tonemap_on(){return tone;}
+static bool scene_rgba16f(){return tone;}
 enum class ViewUse { Sample, Storage };
 struct Desc { unsigned count=1; int format=23; };
 struct Info { std::vector<Desc> texture_descriptors, image_descriptors; };
@@ -91,6 +90,11 @@ static bool typed_upscale(VkCommandBuffer cmd,VkImageView input,VkImageView outp
     ++upscale_calls;forwarded_cmd=cmd;forwarded_input=input;forwarded_output=output;forwarded_texture=out;
     forwarded_level=level;forwarded_key=key;forwarded_text=text;forwarded_temporal=temporal;return upscale_result;
 }
+// (the FPS counter footer's record, upscale_route.h: nobody reads it here, so nothing is published or looked up for it)
+namespace upscale_route { enum class Route { Network, StandIn, Blit, Engine, Stretch }; static bool wanted(){return false;} }
+namespace upscaler_rows { enum { GAME = 0 }; }
+static bool gameplay_network(uint64_t){return false;}
+static void route_publish(upscale_route::Route,bool,const Texture*,const Texture*,uint32_t,int=0,bool=false){}
 '''
 
 SUFFIX = r'''
@@ -139,14 +143,14 @@ int main(int argc,char** argv){
         accepted(configured_keys?configured_keys:"fd029a317a9a4b94",true);
         configured_keys="later diagnostic override";accepted(configured_keys,false);
         configured_keys=nullptr;accepted("fd029a317a9a4b94",true);
-        // A matching PsychoV35 pair must replace both views, not bind a packed storage view to RGBA.
+        // A matching RGBA16F scene pair must replace both views, not bind a packed storage view to RGBA.
         texture.format=VK_FORMAT_R16G16B16A16_SFLOAT;
-        rejected("RGBA without Native PsychoV35");tone=true;
+        rejected("RGBA without the RGBA16F scene");tone=true;
         resolve_input=false;rejected("RGBA without input image");resolve_input=true;
         input_texture.format=VK_FORMAT_B10G11R11_UFLOAT_PACK32;rejected("mixed packed/RGBA");
         input_texture.format=VK_FORMAT_R16G16B16A16_SFLOAT;
         rgba_views=false;rejected("missing matching typed views");rgba_views=true;
-        check(taau_stand_in(19,state,program),"PsychoV35 accepted");
+        check(taau_stand_in(19,state,program),"the RGBA16F scene accepted");
         check(forwarded_input==51 && forwarded_output==52 && forwarded_level==7 && forwarded_temporal,
               "both RGBA views forwarded to gameplay helper");
     }
@@ -174,7 +178,7 @@ def main():
         source, exe = folder / 'fixture.cpp', folder / 'fixture.exe'
         source.write_text(cpp, encoding='utf-8')
         if Path(args.cxx).name.lower() in ('cl', 'cl.exe', 'clang-cl', 'clang-cl.exe'):
-            # (/FI, -include: env_on, the switches' rule, before the code cut out of the sources: gpu/vk/compat/hookshot_env.h)
+            # (/FI, -include: env_on, the switches' rule, before the code cut out of the sources: gpu/vk/compat/longshot_env.h)
             command = [args.cxx, '/nologo', '/std:c++17', '/EHsc', '/W4', '/WX', '/FI' + ENV_ON_H, str(source),
                        '/Fo' + str(folder / 'fixture.obj'), '/Fe' + str(exe), *args.cxx_arg]
         else:

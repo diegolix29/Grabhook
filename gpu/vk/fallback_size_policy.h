@@ -1,6 +1,6 @@
 // Mesh fallback compute stages too big for RADV on GCN 1-4 (vk_draw.cpp fallback_compute_pipelines). tests/test_fallback_size_policy.py
 //
-// On a card without mesh shaders a task or mesh program runs as a compute shader. A few of OoT's mesh programs are huge:
+// On a card without mesh shaders a task or mesh program runs as a compute shader. A few of the game's mesh programs are huge:
 // 11,000 native blocks, which come out as about 28,000 SPIR-V blocks and 80,000 phis (93e3e999f2fb9fd8 and ea4dd64df9c8f2b7,
 // 4.3 MB of SPIR-V each). Around 400 values are live at once, far over the 256 VGPRs and ~100 SGPRs a wave has, so ACO spills
 // tens of thousands of them. RADV builds that in about 14 s and 2.9 GB on GFX9 and later (Vega, RDNA). On GFX6-8 (GCN 1-4:
@@ -9,7 +9,7 @@
 // up to 29,400 phis and build there in 4-6 s and under 700 MB. Those cards are the ones RADV gives no 16-bit shader inputs
 // and outputs (storageInputOutput16: packed 16-bit math, GFX9 on), which is how the device tells them apart.
 //
-// (hookshot) Mesa's Intel driver (Iris Xe, Mesa 26.2.4, 32 lanes) has its own: four mesh programs call a function of the
+// (longshot) Mesa's Intel driver (Iris Xe, Mesa 26.2.4, 32 lanes) has its own: four mesh programs call a function of the
 // translator's 251-263 times (2b152050cd96ce1d, 9bb6c724ae90c9cf, 48f1d2eeff6160fd, fbba1b21bfafa666: the lookup of a guest
 // address among the stage's storage buffers, 137 instructions with a return for each buffer). The driver inlines every call,
 // and its compiler took one of them alone to a 14 GB cap in 27 minutes, unfinished; two at once took the preparation's
@@ -40,11 +40,11 @@ inline uint32_t spirv_phis(const uint32_t* words, size_t count) {
     return phis;
 }
 
-// (hookshot, Mesa's Intel driver: between the 17,242 phis of the biggest it builds and the 28,506 of the next, which it did not
+// (longshot, Mesa's Intel driver: between the 17,242 phis of the biggest it builds and the 28,506 of the next, which it did not
 // finish within 14 GB)
 constexpr uint32_t kIntelPhiLimit = 20000;
 
-// (hookshot: between the 153 calls that build in seconds and the 251 that never finished)
+// (longshot: between the 153 calls that build in seconds and the 251 that never finished)
 constexpr uint32_t kIntelCallLimit = 200;
 
 // The OpFunctionCall instructions in a SPIR-V module: each one a copy of its function once the driver has inlined it. 0 for a
@@ -80,7 +80,7 @@ inline bool parse_limit(const char* text, uint32_t& out) {
 // for a pipeline the driver refuses.
 inline bool too_big(bool radv_gcn, uint32_t phis, uint32_t limit) { return radv_gcn && limit && phis > limit; }
 
-// (hookshot) A fallback compute stage not to give Mesa's Intel driver: more calls than the limit (0: no limit). Left out as above.
+// (longshot) A fallback compute stage not to give Mesa's Intel driver: more calls than the limit (0: no limit). Left out as above.
 inline bool too_many_calls(bool mesa_intel, uint32_t calls, uint32_t limit) { return mesa_intel && limit && calls > limit; }
 
 } // namespace fallback_size

@@ -5,7 +5,7 @@ prepare_run takes the compute programs first, each with its texture variants com
 Intel's drivers. It counted each as one program of the seed's 38,809, so the 2,186 of them, most of the time on such a PC, moved
 the programs' part of the bar by under 6%. With Compile shaders on Most (the default) the predicted pipelines' guess, half again
 the programs, also stayed in the bar's total until the programs were done, though no prediction runs. The launcher's "Prepare
-shaders" row showed 0% after 43 minutes on an Arc A730.
+shaders" row showed 0% after 43 minutes on an Arc A730 (#1522).
 
 Checks, with vk_progress.h compiled on its own and the bar as the launcher reads it (PrepareBar's fraction):
 - the compute programs, all done, are a good share of the programs' count, and their driver compiles move it variant by variant

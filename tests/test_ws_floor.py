@@ -10,7 +10,7 @@ in a process of its own: the minimum Windows reports afterwards is the rule's an
 so it cannot hold memory the PC needs), the maximum is soft and at least the minimum; with 0 nothing is asked for and the
 minimum stays Windows' own. And the host calls it at start, with the switch's value.
 
-python -I -B tests/test_ws_floor.py [--cc <C compiler>]   (default: clang, gcc or cc on PATH; on Windows also HOOKSHOT_MINGW's
+python -I -B tests/test_ws_floor.py [--cc <C compiler>]   (default: clang, gcc or cc on PATH; on Windows also LONGSHOT_MINGW's
                                                        clang or Visual Studio's own)
 """
 import argparse
@@ -78,7 +78,7 @@ int main(void) {
 
 
 def compiler(name):
-    """the C compiler: the one asked for, else clang, gcc or cc on PATH, else (Windows) HOOKSHOT_MINGW's clang, else Visual
+    """the C compiler: the one asked for, else clang, gcc or cc on PATH, else (Windows) LONGSHOT_MINGW's clang, else Visual
     Studio's own clang"""
     for n in ([name] if name else ["clang", "gcc", "cc"]):
         found = shutil.which(n)
@@ -86,7 +86,7 @@ def compiler(name):
             return found
     if name or not WINDOWS:
         return None
-    mingw = os.environ.get("HOOKSHOT_MINGW")
+    mingw = os.environ.get("LONGSHOT_MINGW")
     if mingw and os.path.isfile(os.path.join(mingw, "bin", "clang.exe")):
         return os.path.join(mingw, "bin", "clang.exe")
     vs = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Microsoft Visual Studio"
@@ -115,7 +115,8 @@ def check_wired():
     src = (ROOT / "host" / "hos_main.c").read_text(encoding="utf-8")
     ok = True
     for needle, what in (('#include "ws_floor.h"', "the header included"),
-                         ('ws_floor_apply(getenv("HOS_WS_FLOOR_MB")', "the call with the switch's value"),
+                         ("HOS_SETTING_START(ws_floor_mb, 0)", "the setting read (HOS_WS_FLOOR_MB's)"),
+                         ('ws_floor_apply(set > 0 ? asked : NULL', "the call with the setting's value"),
                          ("ws_floor();", "the call at start")):
         if needle not in src:
             print("FAIL: hos_main.c: %s (%s)" % (what, needle))

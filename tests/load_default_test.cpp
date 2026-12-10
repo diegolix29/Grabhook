@@ -2,6 +2,7 @@
 // gpu/vk/load_default.h alone (tests/test_load_default.py)
 #include "../gpu/vk/load_default.h"
 #include <cstdlib>
+#include <initializer_list>
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "CHECK failed line %d: %s\n", __LINE__, #c); std::exit(1); } } while (0)
 
 int main(int argc, char** argv) {
@@ -29,7 +30,7 @@ int main(int argc, char** argv) {
     CHECK(!choose(nullptr, false, true).create);
     CHECK(choose("", true, false).create && choose("1", true, false).create && choose("yes", false, false).create);
     CHECK(std::strstr(choose(nullptr, false, false).why, "compute fallback"));
-    CHECK(std::strstr(choose(nullptr, true, true).why, "hookshot_load_start.txt"));
+    CHECK(std::strstr(choose(nullptr, true, true).why, "longshot_load_start.txt"));
     // without the shader preparation (RX_VK_PRECOMPILE=0) start loads nothing before the title: the marker is left aside, and
     // only the marker (the switch and the compressed cache still decide as above)
     CHECK(choose(nullptr, true, true, false, false).create && choose(nullptr, false, true, false, false).create);
@@ -56,7 +57,7 @@ int main(int argc, char** argv) {
     CHECK(waits_verdict(2000, false) == Waits::kStrike);
     // the strike: not there, written, taken once
     {
-        const std::string m = std::string(argv[1]) + "/hookshot_load_start.txt";
+        const std::string m = std::string(argv[1]) + "/longshot_load_start.txt";
         CHECK(!load_default::strike_take(m));
         CHECK(load_default::strike_write(m, 640.2) && load_default::marker_there(load_default::strike_path(m)));
         CHECK(!load_default::marker_there(m));   // (a strike is not the marker)
@@ -73,7 +74,7 @@ int main(int argc, char** argv) {
     // however long the session
     CHECK(!caches_lacked(0));
     // the marker: not there, written, there; its text says how to take it away
-    const std::string path = std::string(argv[1]) + "/hookshot_load_start.txt";
+    const std::string path = std::string(argv[1]) + "/longshot_load_start.txt";
     CHECK(!load_default::marker_there(path));
     CHECK(load_default::marker_write(path, 884.4, 2556.6) && load_default::marker_there(path));
     char text[400]{};
@@ -85,6 +86,53 @@ int main(int argc, char** argv) {
     CHECK(std::remove(path.c_str()) == 0 && !load_default::marker_there(path));
     CHECK(load_default::marker_write_lacked(path, 4189) && load_default::marker_there(path));
     CHECK(std::remove(path.c_str()) == 0);
+    // which session left it: told by its text, the waits' marker for any text but the lacked one's (a marker by hand)
+    {
+        using load_default::Marker;
+        using load_default::marker_counts;
+        using load_default::marker_kind;
+        CHECK(marker_kind(path) == Marker::kNone);
+        CHECK(load_default::marker_write(path, 884.4, 2556.6) && marker_kind(path) == Marker::kWaits);
+        CHECK(load_default::marker_write_lacked(path, 502) && marker_kind(path) == Marker::kLacked);
+        FILE* hand = std::fopen(path.c_str(), "wb");
+        CHECK(hand && std::fputs("x", hand) >= 0 && std::fclose(hand) == 0 && marker_kind(path) == Marker::kWaits);
+        CHECK(std::remove(path.c_str()) == 0);
+        // the lacked marker on a 16 GB PC (an Arc A750, 16,279 MB, start held 25.8 GB of private memory and the window stayed
+        // on its start-up screen) with no start measured: not followed, so the default is create again (ram_budget.h: no
+        // room for kStartMb under 28 GB)
+        CHECK(!marker_counts(Marker::kLacked, 16279) && !marker_counts(Marker::kLacked, 8192) &&
+              !marker_counts(Marker::kLacked, 24576));
+        CHECK(choose(nullptr, true, marker_counts(Marker::kLacked, 16279)).create);
+        CHECK(marker_counts(Marker::kLacked, 32768) && marker_counts(Marker::kLacked, 65536) && marker_counts(Marker::kLacked, 0));
+        // the waits' marker with no start measured: followed once on any RAM (the RX 580 that needs start had 16 GB)
+        CHECK(marker_counts(Marker::kWaits, 16384) && marker_counts(Marker::kWaits, 8192) && marker_counts(Marker::kWaits, 0));
+        CHECK(!choose(nullptr, false, marker_counts(Marker::kWaits, 16384)).create);
+        for (const Marker m : {Marker::kLacked, Marker::kWaits}) {
+            // a start that died before the title (a 16 GB laptop out of memory): never again where the RAM has no room for
+            // kStartMb; where it has (32 GB and up), or is not known, that death was not memory's, and the marker counts
+            CHECK(!marker_counts(m, 16384, load_default::kCostDied) && !marker_counts(m, 24576, load_default::kCostDied));
+            CHECK(marker_counts(m, 32768, load_default::kCostDied) && marker_counts(m, 65536, load_default::kCostDied) &&
+                  marker_counts(m, 0, load_default::kCostDied));
+            // measured: where it fits (900 MB on 16 GB; the RTX 5080's 11.7 GB on 32 GB, not 24)
+            CHECK(marker_counts(m, 16384, 900) && !marker_counts(m, 15832, 26000));
+            CHECK(marker_counts(m, 32768, 11700) && !marker_counts(m, 24576, 11700));
+        }
+        // the cost file: none, died (0), measured
+        {
+            const std::string cost = load_default::start_cost_path(path);
+            std::remove(cost.c_str());
+            CHECK(load_default::start_cost_read(cost) == load_default::kCostNone);
+            CHECK(load_default::start_cost_write(cost, 0) && load_default::start_cost_read(cost) == load_default::kCostDied);
+            CHECK(load_default::start_cost_write(cost, 11700) && load_default::start_cost_read(cost) == 11700);
+            CHECK(std::remove(cost.c_str()) == 0);
+            CHECK(load_default::start_cost_path("a/b\\longshot_load_start.txt") == "a/b\\longshot_load_start_cost.txt");
+        }
+        // no marker: nothing to follow
+        CHECK(!marker_counts(Marker::kNone, 16384) && !marker_counts(Marker::kNone, 0));
+        // the switch still wins over both
+        CHECK(!choose("start", true, marker_counts(Marker::kLacked, 16279)).create);
+        CHECK(choose("create", true, marker_counts(Marker::kWaits, 32768)).create);
+    }
     std::printf("load_default: ok\n");
     return 0;
 }

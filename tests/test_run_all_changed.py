@@ -15,22 +15,22 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("run_all_changed", ROOT / "tests" / "run_all.py")
 run_all = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(run_all)
-TESTS = sorted(d + "/" + f for d in ("tests", "nx2") for f in os.listdir(ROOT / d) if f.startswith("test_") and f.endswith(".py"))
+TESTS = sorted("tests/" + f for f in os.listdir(ROOT / "tests") if f.startswith("test_") and f.endswith(".py"))
 
 
 class ChangedTests(unittest.TestCase):
     def test_the_checks_that_name_a_changed_file(self):
-        picked, everything = run_all.reads_changed(TESTS, ["nx2/chunks.py"])
+        picked, everything = run_all.reads_changed(TESTS, ["scripts/pipeline_states.py"])
         self.assertFalse(everything)
-        self.assertIn("tests/test_chunk_split.py", picked)
-        self.assertIn("tests/test_parallel_emit.py", picked)
-        self.assertNotIn("tests/test_tested_configurations.py", picked)
+        self.assertIn("tests/test_pipeline_states.py", picked)
+        self.assertIn("tests/test_pipeline_state_sources.py", picked)
+        self.assertNotIn("tests/test_longshot_saves.py", picked)
         self.assertLess(len(picked), len(TESTS) // 4)
 
     def test_by_name_too_and_not_inside_a_longer_name(self):
-        picked, _ = run_all.reads_changed(TESTS, ["scripts/tested_configurations.py"])
-        self.assertIn("tests/test_tested_configurations.py", picked)
-        self.assertFalse(any("tested_configurations_x" in p for p in picked))
+        picked, _ = run_all.reads_changed(TESTS, ["scripts/longshot_saves.py"])   # (its check names "longshot_saves.py")
+        self.assertIn("tests/test_longshot_saves.py", picked)
+        self.assertFalse(any("longshot_saves_x" in p for p in picked))
 
     def test_a_changed_test_runs_itself(self):
         self.assertEqual(run_all.reads_changed(TESTS, ["tests/test_run_all_changed.py"])[0], ["tests/test_run_all_changed.py"])
@@ -46,7 +46,7 @@ class ChangedTests(unittest.TestCase):
         self.assertEqual(run_all.reads_changed(TESTS, [unnamed])[0], [])
 
     def test_a_module_a_test_imports_by_name(self):
-        self.assertIn("tests/test_parallel_emit.py", run_all.reads_changed(TESTS, ["nx2/chunks.py"])[0])
+        self.assertIn("tests/test_perf_report.py", run_all.reads_changed(TESTS, ["tests/test_perf_report.cpp"])[0])   # (named in it)
 
     def test_the_files_come_from_git_committed_or_not_and_untracked(self):
         answers = {("merge-base", "HEAD", "origin/main"): "abc123\n", ("diff", "--name-only", "abc123"): "nx2/a.py\nnx2/b.py\n",
@@ -57,13 +57,13 @@ class ChangedTests(unittest.TestCase):
         with mock.patch.object(run_all.subprocess, "run", git):
             self.assertEqual(run_all.changed_files("origin/main"), ["nx2/a.py", "nx2/b.py", "tests/test_new.py"])
 
-    def test_the_base_is_main_on_the_remote_that_points_at_hookshot(self):
+    def test_the_base_is_main_on_the_remote_that_points_at_longshot(self):
         # (forge.py adds forge for it unless a remote points there already; a GitHub-era clone's origin is GitHub)
-        cases = (("forge\thttps://github.com/ZuanCrisp/Zelda-OOT-Port.git (fetch)\n"
-                  "origin\thttps://github.com/ZuanCrisp/Zelda-OOT-Port.git (fetch)\n", "forge/main"),
-                 ("hookshot\thttps://github.com/ZuanCrisp/Zelda-OOT-Port.git (fetch)\n"
-                  "forge-fork\thttps://git.example.org/someone/Hookshot.git (fetch)\n", "hookshot/main"),
-                 ("origin\thttps://git.example.org/someone/Hookshot.git (fetch)\n", "origin/main"))
+        cases = (("forge\thttps://git.magicbean.dev/MagicBeanDev/Longshot.git (fetch)\n"
+                  "origin\thttps://github.com/NotRexed/Hookshot.git (fetch)\n", "forge/main"),
+                 ("longshot\thttps://git.magicbean.dev/MagicBeanDev/Longshot.git (fetch)\n"
+                  "forge-fork\thttps://git.magicbean.dev/someone/Longshot.git (fetch)\n", "longshot/main"),
+                 ("origin\thttps://git.magicbean.dev/someone/Longshot.git (fetch)\n", "origin/main"))
         for out, want in cases:
             def git(cmd, **kw):
                 self.assertEqual(cmd[3:], ["remote", "-v"])

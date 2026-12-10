@@ -1,7 +1,7 @@
-// (hookshot) The compaction's rules (on unless RX_VK_COMPACT=0; vk_texture.cpp's compact_step and the texture budget), apart from Vulkan so
+// (longshot) The compaction's rules (on unless RX_VK_COMPACT=0; vk_texture.cpp's compact_step and the texture budget), apart from Vulkan so
 // that tests/test_vram_compact.py can run them.
 //
-// The driver counts VMA's blocks whole. An evicted texture's memory stays inside its 128 MB block, so the count keeps what the
+// The driver counts VMA's blocks whole. An evicted texture's memory stays inside its block (32 MB: vk_vma.cpp's image_block), so the count keeps what the
 // cache gave up: at DLAA 2560 x 1440 on a 12 GB card the count sat at 10.0 of the 10.9 GB the driver allows with 1.4-1.7 GB of it
 // free inside the blocks. There the GPU's frame went from ~10 ms to 13-20 ms (the driver itself short, and the write-back
 // shadows given back at 95%): 34-49 frames over 33 ms in a five-minute walk across Hyrule Field, a 1% low of 26-29 fps.
@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <cstdlib>
 
 namespace vram_compact {
@@ -24,19 +25,20 @@ inline bool enabled(const char* env) { return !env || atoi(env) != 0; }
 /// The driver's count over 90% of what it allows: a run starts for less free space, and the next one sooner
 inline bool pressed(uint64_t used, uint64_t allowed) { return allowed && used > allowed / 10 * 9; }
 
-/// The free space in the textures' pool from which a run starts: proportional to `allowed` (allowed / 16, clamped to 64-512 MB)
-/// unless overridden by RX_VK_COMPACT_MB, and 192 MB while pressed.
+/// The free space in the textures' pool from which a run starts: proportional to `allowed` (allowed / 64, clamped to 64-128 MB)
+/// unless overridden by RX_VK_COMPACT_MB, and 192 MB while pressed. It was allowed / 16 up to 512 MB, set for blocks of 128 MB
+/// (4 of them); they are 32 MB now, and at 512 MB on a 16 GB card no run started in a five-zone tour while 600-1000 MB sat
+/// free in the blocks. At 128 MB: 30-38 runs a tour, the driver's count 320 MB lower on average, frames as smooth or smoother
 inline uint64_t default_min_free(uint64_t allowed) {
-    return allowed ? std::clamp<uint64_t>(allowed / 16, 64ull << 20, 512ull << 20) : (512ull << 20);}
+    return allowed ? std::clamp<uint64_t>(allowed / 64, 64ull << 20, 128ull << 20) : (128ull << 20);}
 inline uint64_t run_from(uint64_t min_free, bool is_pressed) { return is_pressed ? std::min<uint64_t>(min_free, 192ull << 20) : min_free; }
 
-/// The blocks a pool starts with (#2438: each block made in play is a vkAllocateMemory on the replay thread, ~170 ms on AMD's
+/// The blocks a pool starts with (each block made in play is a vkAllocateMemory on the replay thread, ~170 ms on AMD's
 /// Windows driver): 15% of the card's memory, 2 to 24, in the pool the sampled textures are made in (holds_textures) and in no
-/// other. They were the images' pool's, where the textures went when #2438 was measured; compacted, the textures have a pool of
-/// their own, and the images' pool is left DLSS's, the frame interpolation's and the scratch images. There the blocks stayed
-/// empty: the driver counted them (1152 MB on an 8 GB card), no texture could take them, so reclaimable() rightly left them in
-/// the count and the hold cut the texture budget by as much (#2690: an RTX 3070 in Castle Town Market, 31-36 fps against 54-56
-/// without them), and the textures' blocks were made in play as before. In the textures' pool the scene's textures fill them,
+/// other. Compacted, the textures have a pool of their own, and the images' pool is left DLSS's, the frame interpolation's and
+/// the scratch images: blocks there would stay empty, counted by the driver (1152 MB on an 8 GB card) but taken by no texture,
+/// so reclaimable() would rightly leave them in the count and the hold cut the texture budget by as much (fps far down).
+/// In the textures' pool the scene's textures fill them,
 /// and what they hold free is that pool's free space, which the budget takes off the count already.
 /// None on an integrated GPU: its heap is the PC's RAM, which the game needs too, and VMA keeps those blocks for the whole run.
 /// On a UHD Graphics with 16 GB (i3-1115G4) nine blocks (1152 MB) stayed while the textures' budget fell to 720 MB; the pool
@@ -44,7 +46,8 @@ inline uint64_t run_from(uint64_t min_free, bool is_pressed) { return is_pressed
 /// was not made and the device was lost (the Deku Tree's last cutscene)
 inline uint64_t blocks_at_start(uint64_t heap, uint64_t block, bool holds_textures, bool integrated) {
     if (!holds_textures || !block || integrated) return 0;
-    if (heap < GLOBAL_MIN_GRAPHICS_REQ) return std::clamp<uint64_t>(heap / 100 * 8 / block, 2, 12);
+    // (8 GB or less, as vma_block's: an 8 GB card reports 8176 to 8192 MB, and every one of them is an 8 GB card here)
+    if (heap <= GLOBAL_MIN_GRAPHICS_REQ) return std::clamp<uint64_t>(heap / 100 * 8 / block, 2, 12);
     return std::clamp<uint64_t>(heap / 100 * 15 / block, 2, 24);
 }
 
@@ -66,10 +69,10 @@ inline bool kept_only(uint64_t block_bytes, uint64_t kept) { return kept && bloc
 inline uint64_t count_line_pct(bool integrated) { return integrated ? 90 : 97; }
 
 /// Whether VMA's blocks hold room enough (an eighth of the allowance free) that the count line's squeeze waits: new images take
-/// that space and the count does not grow. Not past the allowance, where a dedicated card's driver pages (#2156), and not on an
+/// that space and the count does not grow. Not past the allowance, where a dedicated card's driver pages, and not on an
 /// integrated GPU: what grows there near the line is the driver's own (pipelines, command memory) and the staging arenas, which
-/// no block's free space takes. The UHD Graphics above sat at 6,709 of 7,172 MB with 1,121 MB of it free in the blocks, so the
-/// squeeze waited; Hyrule Castle's load then took the count to 7.5 GB
+/// no block's free space takes (with a GB free in the blocks the squeeze would wait while an area's load takes the count past
+/// the allowance)
 inline bool room_in_blocks(uint64_t used, uint64_t allowed, uint64_t block_free, bool integrated) {
     return !integrated && used <= allowed && block_free >= allowed / 8;
 }
@@ -84,9 +87,8 @@ inline uint64_t short_excess(uint64_t used, uint64_t count_line) {
 }
 
 /// The allowance as the rules take it, from the driver's count (used) and allowance: one the driver gives as the count itself,
-/// within kAtCount, is past: AMD's Windows driver reports a process over what it allows as allowed what it uses (an RX 6600 at
-/// 5940 of 5940 MB, another at 6.6 of 6.6 GB after 5.3 of 6.5). Taken as it is, every rule saw the count within it
-/// while the driver paged. Then a tenth under the count (kPastShare), so the rules give back until the driver says again how
+/// within kAtCount, is past: AMD's Windows driver reports a process over what it allows as allowed what it uses (5940 of
+/// 5940 MB). Taken as it is, every rule would see the count within it while the driver paged. Then a tenth under the count (kPastShare), so the rules give back until the driver says again how
 /// much it allows. An allowance under the count is past already and stays as it is; 0 (unknown) too
 inline constexpr uint64_t kAtCount = 16ull << 20;
 inline constexpr uint64_t kPastShare = 10;
@@ -115,7 +117,7 @@ inline uint64_t texture_min_floor(uint64_t allowed) {
 
 /// A texture floor as the rules may hold it: none once the driver's count is past its allowance. There the driver pages VRAM out
 /// to system memory and every frame reads some of it over PCIe, which costs more than textures made again: a GTX 1060 6 GB
-/// sat at 6128 MB of the 5231 it allowed with 1606 MB of textures, under the 1800 MB floor, so no rule could take one,
+/// (#939) sat at 6128 MB of the 5231 it allowed with 1606 MB of textures, under the 1800 MB floor, so no rule could take one,
 /// and Hyrule Field went from 31 to 14 fps until a restart. Past it the textures used in the eviction's last 60 presents are
 /// what stays (vk_texture.cpp texture_frame's min_unused); within it the floor keeps the working set from a downward ratchet
 inline uint64_t floor_within(uint64_t floor, uint64_t used, uint64_t allowed) { return allowed && used > allowed ? 0 : floor; }
@@ -186,6 +188,42 @@ inline bool hold_keeps(uint64_t unused) { return unused < kHoldUnused; }
 /// over 85% for 5%, over 87% for 0-1%, peaks of 87-88%, no more uploads
 inline constexpr uint64_t kReservePoints = 5;
 inline constexpr uint64_t kReserveUnused = 600;
+
+/// A texture's age for the hold's and the reserve's waits above (three and ten seconds at 60 fps) and for the rendered textures'
+/// keep (keep_rendered.h): its presents unused, plus, where the game ran under 60 fps since, the time those presents took beyond
+/// a 60th each. Counted as presents the waits stretch with the frame rate: at 3.5 fps (a UHD Graphics laptop, i3-1115G4) the hold
+/// let go of next to nothing (1,776 MB of textures against a budget of 1,299 MB, 0 to 13 of them retired a pass). Each texture by
+/// its own time: one rate averaged over the last seconds aged what was used after a slow stretch as if it had sat through it.
+/// A mark is taken at each look at the budget; a texture's time counts from the first mark after its last use, so its age is
+/// never more than it is. At 60 fps or more the age is the count of presents. Presents slower than kMinFps count as at kMinFps,
+/// so that a load's stall does not age every texture at once
+inline constexpr double kMinFps = 2.0;
+inline constexpr uint64_t kAgeKept = 3600;   // (the longest wait asked about: the rendered textures' keep)
+struct AgeClock {
+    struct Mark { uint64_t present; double at60; };   // (at60: the presents so far, a slow one as many as its time at 60 fps)
+    std::deque<Mark> marks;                          // (oldest first; the first is kAgeKept behind, once that much has run)
+    double last_s = 0;
+    /// At the start of the present `present`, `seconds` on a steady clock
+    void mark(uint64_t present, double seconds) {
+        double at60 = 0;
+        if (!marks.empty()) {
+            const double n = (double)(present - marks.back().present);
+            at60 = marks.back().at60 + std::clamp((seconds - last_s) * 60.0, n, n * (60.0 / kMinFps));
+        }
+        last_s = seconds;
+        marks.push_back({present, at60});
+        while (marks.size() > 1 && at60 - marks[1].at60 >= (double)kAgeKept) marks.pop_front();
+    }
+    /// The age at the present `now` of a texture last used in the present `used`; with no marks, its presents unused
+    uint64_t age(uint64_t used, uint64_t now) const {
+        const uint64_t unused = now - used;
+        const auto it = std::upper_bound(marks.begin(), marks.end(), used,
+                                         [](uint64_t u, const Mark& m) { return u < m.present; });
+        if (it == marks.end()) return unused;
+        const double slow = marks.back().at60 - it->at60 - (double)(marks.back().present - it->present);
+        return unused + (uint64_t)std::max(slow, 0.0);
+    }
+};
 inline uint64_t reserve_pct(uint64_t pct) { return pct > kReservePoints ? pct - kReservePoints : 0; }
 
 /// What the rules that are not the hold's (the budget's size, the 90% rule, the driver's limit at 97%) ask an eviction to go down
@@ -200,26 +238,11 @@ inline uint64_t rule_target(uint64_t total, uint64_t rule_budget) { return total
 /// second, all on screen again within the camera's turn, made again, over the line again: 2.5 <-> 2.95 GB every few seconds,
 /// 8-9 uploads a frame and 16-25 frames over 50 ms in 30 s, where the same scene loaded from a save (just under the line) had
 /// none. So for them what goes is the excess and kExcessSlack more, so that not every pass is one; the budget's size still asks
-/// for its 7/8.
-/// But only a small excess: that is the cache sitting at the line. One of more than a sixteenth of the rule's budget (half of
-/// what the cut to 7/8 takes) is not that: an area has come in, or the textures are made again as fast as a pass lets them
-/// go, and trimmed to the line the cache stays at it, every pass an eviction. Lake Hylia reached from Kakariko on a 10 GB card
-/// with a 4 GB budget set by hand and the hold at 90% (issue 2780) sat 383 MB over the line at each pass, 4,022 MB of textures
-/// in 8,288 MB and 6.3 uploads a frame at 12.7 fps, where the cut to 7/8 held 2,946 MB in 6,639 MB with no uploads at 42.4 fps
-/// (likely because the passes count presents: the slower the frame, the longer "unused for 60" is and the surer what goes is
-/// wanted again, and the trim never took the count far enough under the line for that to stop). So a large excess is cut to
-/// 7/8, as before. The bound is a share of the budget and not less: with 128 MB the Market on the 8 GB card had 22-102 passes
-/// in 60 s over it (181-199 MB on average) and let go of 11,100 textures, against 6,500 with the sixteenth and 14,500 with the
-/// cut at every pass
+/// for its 7/8
 inline constexpr uint64_t kExcessSlack = 64ull << 20;
-inline constexpr uint64_t kExcessSmall = 16;   // (the excess is small up to rule_budget / kExcessSmall)
-inline bool excess_small(uint64_t total, uint64_t rule_budget) {
-    return total > rule_budget && total - rule_budget <= rule_budget / kExcessSmall;
-}
 inline uint64_t rule_target(uint64_t total, uint64_t size_budget, uint64_t rule_budget) {
     uint64_t to = rule_target(total, size_budget);
-    if (rule_budget < size_budget && total > rule_budget)
-        to = std::min(to, excess_small(total, rule_budget) ? rule_budget - std::min(rule_budget, kExcessSlack) : rule_budget / 8 * 7);
+    if (rule_budget < size_budget && total > rule_budget) to = std::min(to, rule_budget - std::min(rule_budget, kExcessSlack));
     return to;
 }
 

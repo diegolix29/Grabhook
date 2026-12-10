@@ -6,7 +6,7 @@
 HLE(_ZN2nn4diag6detail7PutImplERKNS0_11LogMetaDataEPKcm) {
     uint64_t n = ARG(2) > 4000 ? 4000 : ARG(2);
     char buf[4001];
-    const void *from = hos_guest_range(ARG(1), n);   /* (hookshot: guest memory only, not the host's, into the log) */
+    const void *from = hos_guest_range(ARG(1), n);   /* (longshot: guest memory only, not the host's, into the log) */
     if (!from) n = 0;
     else memcpy(buf, from, n);
     buf[n] = 0;

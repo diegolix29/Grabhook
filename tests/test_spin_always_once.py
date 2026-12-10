@@ -2,7 +2,7 @@
 
 host/nn_os_sync.c's spin_begin (x86-64: before an event, queue or mutex wait sleeps) skips the spin on an object whose
 spins keep missing (4 misses: one wait in 32 spins) unless HOS_SPIN_ALWAYS is on. It reads the switch at the first spin.
-The fixture runs the real spin_begin cut from the source (tests/srccut.py), with hookshot_env.h's env_on, over a stub
+The fixture runs the real spin_begin cut from the source (tests/srccut.py), with longshot_env.h's env_on, over a stub
 spin length (hos_spin_ns: 20 us); getenv is the fixture's, which counts the reads of the switch and holds each read until
 every racing thread has reached the cold lock or getenv. A missed rendezvous fails the fixture. One child process
 per case, with HOS_SPIN_ALWAYS set in the child's environment:
@@ -20,7 +20,7 @@ under ThreadSanitizer and require that a plain outer load is detected as a data 
 fails that invocation; the default suite does not require it.
 
 python -I -B tests/test_spin_always_once.py [--cc <C compiler>] [--tsan]   (default compiler: $CC, else on Windows
-    HOOKSHOT_MINGW's or the clone's llvm-mingw clang, else clang, gcc or cc on PATH)
+    LONGSHOT_MINGW's or the clone's llvm-mingw clang, else clang, gcc or cc on PATH)
 """
 import argparse
 import os
@@ -39,13 +39,13 @@ SWITCH = "HOS_SPIN_ALWAYS"
 
 
 def compiler(given):
-    """--cc, else $CC, else the configured llvm-mingw's clang (HOOKSHOT_MINGW, Windows: run_all.py sets it to the
+    """--cc, else $CC, else the configured llvm-mingw's clang (LONGSHOT_MINGW, Windows: run_all.py sets it to the
     clone's folder), else clang, gcc or cc on PATH"""
     for c in (given, os.environ.get("CC")):
         if c:
             return shutil.which(c) or c
     if os.name == "nt":
-        for mingw in (os.environ.get("HOOKSHOT_MINGW", ""), str(ROOT / "llvm-mingw")):
+        for mingw in (os.environ.get("LONGSHOT_MINGW", ""), str(ROOT / "llvm-mingw")):
             if mingw and os.path.isfile(os.path.join(mingw, "bin", "clang.exe")):
                 return os.path.join(mingw, "bin", "clang.exe")
     for n in ("clang", "gcc", "cc"):
@@ -103,7 +103,7 @@ static char *fixture_getenv(const char *name) {
     return getenv(name);
 }
 #define getenv fixture_getenv
-#include "hookshot_env.h"
+#include "longshot_env.h"
 typedef struct Obj { int spin_misses, spin_waits; } Obj;
 static int64_t hos_spin_ns(void) { return 20000; }
 #define AcquireSRWLockExclusive fixture_lock

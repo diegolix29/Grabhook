@@ -3,14 +3,16 @@
    (debug output, ticks, info queries) or a sign that an SDK function above it wants an HLE. Unknown ones stop the
    run with the svc number and the caller, so the log says what to do next. Numbers: switchbrew.org "SVC". */
 #include "hos.h"
-#include "hos_guestpages.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef LONGSHOT_ENV_H   /* (env_on: the switches' one rule) */
+#include "../gpu/vk/compat/longshot_env.h"
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #ifdef TRACY_ENABLE
-#define HT_WRAP_LOCKS   /* (HOOKSHOT_TRACY: this file's locks that have to wait are zones) */
+#define HT_WRAP_LOCKS   /* (LONGSHOT_TRACY: this file's locks that have to wait are zones) */
 #include "hos_tracy.h"
 #endif
 
@@ -20,6 +22,13 @@
 #define HOS_NX2_REGION_BASE 0x3000000000ULL
 #define HOS_NX2_REGION_SIZE 0x2000000000ULL
 #define R_INVALID_ENUM 0xF001   /* svc::ResultInvalidEnumValue */
+#define R_INVALID_COMBINATION 0xE801   /* svc::ResultInvalidCombination: an empty core mask */
+int hos_svc_set_thread_core_mask(HosThread *t, int ideal, uint64_t mask) {
+    if (!t) return 0xE401;               /* svc::ResultInvalidHandle */
+    if (!mask) return R_INVALID_COMBINATION;
+    hos_thread_affinity(t, ideal, mask);
+    return R_OK;
+}
 
 static uint64_t get_info(uint32_t id0, uint64_t id1, int *ok) {
     *ok = 1;
@@ -39,8 +48,8 @@ static uint64_t get_info(uint32_t id0, uint64_t id1, int *ok) {
     case 14: return HOS_SYSTEM_BASE;                       /* StackRegionAddress */
     case 15: return HOS_SYSTEM_END - HOS_SYSTEM_BASE;      /* StackRegionSize */
     case 16: case 17: return 0;                            /* SystemResourceSize total / used */
-    case 18: return hos_program_id;                        /* ProgramId (main.npdm's, gen/hos_image.c) */
-    case 20: {   /* UserExceptionContextAddress: (hookshot) OoT's nn::os::SetDyingMessageRegionPrivate writes its
+    case 18: return hos_program_id;                        /* ProgramId (main.npdm's, gen/image.c) */
+    case 20: {   /* UserExceptionContextAddress: (longshot) the game's nn::os::SetDyingMessageRegionPrivate writes its
                     dying-message region into it; a zeroed page, made once */
         static uint64_t ctx_page;
         if (!ctx_page) ctx_page = hos_sys_alloc(0x1000, 0x1000);
@@ -154,9 +163,7 @@ static uint32_t arbitrate_lock(uint32_t owner, uint64_t mutex, uint32_t tag) {
     waiters[nwaiters++] = (Waiter){self, mutex, 0, tag, 0};
     ReleaseSRWLockExclusive(&klock);
     int to;
-    HOS_JT(JT_K_WAIT_B, mutex, hos_jt_lr());
     hos_thread_wait(self, -1, &to);   /* woken once release_locked made us the owner */
-    HOS_JT(JT_K_WAIT_E, mutex, 2);
     return 0;
 }
 
@@ -181,9 +188,7 @@ static uint32_t wait_key(uint64_t mutex, uint64_t key, uint32_t tag, int64_t tim
     release_locked(mutex);
     ReleaseSRWLockExclusive(&klock);
     int to;
-    HOS_JT(JT_K_WAIT_B, key, hos_jt_lr());
     hos_thread_wait(self, timeout, &to);
-    HOS_JT(JT_K_WAIT_E, key, to ? 6 : 2);
     if (!to) return 0;
     AcquireSRWLockExclusive(&klock);
     int i = find_thread(self);
@@ -228,8 +233,8 @@ static void signal_key(uint64_t key, int32_t count) {
     ReleaseSRWLockExclusive(&klock);
 }
 
-/* ---- (hookshot) the address arbiter: svcWaitForAddress / svcSignalToAddress -----------------------------------
-   OoT's SDK (22.2.8) uses them; MKW's never did. Waiters share the table above (on_key 2, key = the address) and klock,
+/* ---- (longshot) the address arbiter: svcWaitForAddress / svcSignalToAddress -----------------------------------
+   the game's SDK (22.2.8) uses them; MKW's never did. Waiters share the table above (on_key 2, key = the address) and klock,
    so the condition check and the sleep are atomic against a signal, as in Horizon's KAddressArbiter (mesosphere).
    Wait types: 0 WaitIfLessThan, 1 DecrementAndWaitIfLessThan, 2 WaitIfEqual (32-bit), 3 WaitIfEqual64 (21.0+).
    Signal types: 0 Signal, 1 SignalAndIncrementIfEqual, 2 SignalAndModifyByWaitingCountIfEqual. */
@@ -276,9 +281,7 @@ static uint32_t wait_address(uint64_t addr, uint32_t type, uint64_t value, int64
     waiters[nwaiters++] = (Waiter){self, 0, addr, 0, 2};
     ReleaseSRWLockExclusive(&klock);
     int to;
-    HOS_JT(JT_K_WAIT_B, addr, hos_jt_lr());
     hos_thread_wait(self, timeout, &to);
-    HOS_JT(JT_K_WAIT_E, addr, to ? 6 : 2);
     if (!to) return 0;
     AcquireSRWLockExclusive(&klock);
     int i = find_thread(self);
@@ -333,25 +336,52 @@ void hos_kernel_dump(void) {
     hos_thread_log_handles();
 }
 
-/* svcQueryMemory: MemoryInfo { u64 addr, size; u32 state, attr, perm, ipc_refs, device_refs, pad } */
-extern const uint64_t hos_image_end;
+/* svcQueryMemory: MemoryInfo { u64 addr, size; u32 state, attr, perm, ipc_refs, device_refs, pad }.
+   The image is one region per module segment (gen/image.c's table, copied at load). A module finds the game's main
+   by walking down from its own address, as it does on a console. HOS_QUERY_MEMORY_OLD=1 answers the whole image as
+   one executable region, as before. An address the table does not hold, inside the image, gets that same answer. */
+static int image_region(uint64_t addr, uint64_t *base, uint64_t *size, uint32_t *state, uint32_t *perm) {
+    for (int i = 0; i < hos_region_count; i++) {
+        if (addr < hos_region_addr[i] || addr - hos_region_addr[i] >= hos_region_size[i]) continue;
+        *base = hos_region_addr[i];
+        *size = hos_region_size[i];
+        *perm = hos_region_perm[i];
+        *state = hos_region_perm[i] == 3 ? 0x04 : 0x03;  /* CodeMutable : CodeStatic */
+        return 1;
+    }
+    return 0;
+}
+
 static void query_memory(uint64_t out, uint64_t addr) {
+    static int whole_cache = -1;
+    int whole = __atomic_load_n(&whole_cache, __ATOMIC_RELAXED);
+    if (whole < 0) {
+        const int value = env_on("HOS_QUERY_MEMORY_OLD");
+        if (__atomic_compare_exchange_n(&whole_cache, &whole, value, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            whole = value;
+    }
     uint64_t base = 0, size = 0;
     uint32_t state = 0, perm = 0;   /* Free */
-    uint64_t stack, stack_size;
+    uint64_t stack, stack_size, output, output_size;
     hos_thread_stack(hos_self(), &stack, &stack_size);
+    hos_output_boot_region(&output, &output_size);
     if (addr >= stack && addr < stack + stack_size) { base = stack; size = stack_size; state = 0x0B; perm = 3; }   /* Stack */
-    else if (addr >= hos_image_base && addr < hos_image_end) { base = hos_image_base; size = hos_image_end - base; state = 0x03; perm = 5; }   /* Code */
+    else if (addr >= hos_image_base && addr < hos_image_end) {
+        if (whole || !image_region(addr, &base, &size, &state, &perm)) {
+            base = hos_image_base; size = hos_image_end - base; state = 0x03; perm = 5;
+        }
+    }
     else if (addr >= HOS_HEAP_BASE && addr < HOS_HEAP_BASE + hos_heap_size) { base = HOS_HEAP_BASE; size = hos_heap_size; state = 0x05; perm = 3; }   /* Normal */
     else if (addr >= HOS_SYSTEM_BASE && addr < HOS_SYSTEM_END) { base = HOS_SYSTEM_BASE; size = HOS_SYSTEM_END - HOS_SYSTEM_BASE; state = 0x05; perm = 3; }
+    else if (addr >= output && addr < output + output_size) { base = output; size = output_size; state = 0x05; perm = 3; }
     else if (addr >= HOS_GUEST_SPACE) { base = HOS_GUEST_SPACE; size = 0 - HOS_GUEST_SPACE; state = 0x10; }   /* Inaccessible: past the address space, to its end, as the kernel answers */
     else {   /* Free: the whole gap, from the end of the region before addr to the start of the one after it, as the kernel
                 answers (free blocks are merged). A walk over the address space region by region, base + size each step,
                 reaches every mapping in a few steps; at one page a step it never got past the system region */
-        const uint64_t lo[] = {HOS_SYSTEM_BASE, hos_image_base, HOS_HEAP_BASE, stack};
-        const uint64_t hi[] = {HOS_SYSTEM_END, hos_image_end, HOS_HEAP_BASE + hos_heap_size, stack + stack_size};
+        const uint64_t lo[] = {HOS_SYSTEM_BASE, hos_image_base, HOS_HEAP_BASE, stack, output};
+        const uint64_t hi[] = {HOS_SYSTEM_END, hos_image_end, HOS_HEAP_BASE + hos_heap_size, stack + stack_size, output + output_size};
         uint64_t end = HOS_GUEST_SPACE;
-        for (int i = 0; i < 4; i++) {
+        for (size_t i = 0; i < sizeof lo / sizeof *lo; i++) {
             if (hi[i] <= lo[i]) continue;
             if (hi[i] <= addr && hi[i] > base) base = hi[i];
             if (lo[i] > addr && lo[i] < end) end = lo[i];
@@ -369,18 +399,25 @@ static void query_memory(uint64_t out, uint64_t addr) {
 #define CUR_THREAD 0xFFFF8000u
 static HosThread *thread_handle(uint32_t h) { return h == CUR_THREAD ? hos_self() : hos_thread_by_handle(h); }
 
-int hos_core_count_on(void);
-void hos_core_count_svc(void);
 void a64_svc(Ctx *c, uint32_t imm) {
     hos_vcore_checkpoint();
     switch (imm) {
     case 0x01: { /* SetHeapSize(-, size) -> (result, heap address) */
-        int hos_heap_size_fits(uint64_t size);   /* (hookshot, hos_mem.c: the heap stays in the guest window) */
+        int hos_heap_size_fits(uint64_t size);   /* (longshot, hos_mem.c: the heap stays in the guest window) */
+        if (!hos_output_page_change_begin(HOS_HEAP_BASE, c->x[1])) {
+            c->x[0] = 0xCA01;
+            return;
+        }
         if (!hos_heap_size_fits(c->x[1])) {
+            hos_output_page_change_end();
             c->x[0] = 0xCA01;   /* svc::ResultOutOfMemory */
             return;
         }
+        if (c->x[1] < hos_heap_size)   /* (longshot: as nn::os::SetMemoryHeapSize, hos_mem.c) */
+            hos_pages_mark_given_back(HOS_HEAP_BASE + c->x[1], hos_heap_size - c->x[1], 1);
+        else if (c->x[1] > hos_heap_size) hos_pages_mark_given_back(HOS_HEAP_BASE + hos_heap_size, c->x[1] - hos_heap_size, 0);
         hos_heap_size = c->x[1];
+        hos_output_page_change_end();
         c->x[0] = R_OK;
         c->x[1] = HOS_HEAP_BASE;
         return;
@@ -398,6 +435,8 @@ void a64_svc(Ctx *c, uint32_t imm) {
         return;
     case 0x07:   /* ExitProcess */
         hos_log("svcExitProcess");
+        void hos_sdl_vibration_shutdown(void);
+        hos_sdl_vibration_shutdown();   /* (no trigger, speaker or grip mode left on: ExitProcess skips atexit) */
         hos_log_flush();
         void hos_crash_clean_end(void);
         hos_crash_clean_end();
@@ -423,9 +462,7 @@ void a64_svc(Ctx *c, uint32_t imm) {
         return;
     }
     case 0x0F: { /* SetThreadCoreMask(handle, ideal core, mask): -1 keeps the ideal core, -2/-3 defaults */
-        HosThread *t = thread_handle((uint32_t)c->x[0]);
-        if (t) hos_thread_affinity(t, (int)c->x[1], c->x[2]);
-        c->x[0] = t ? R_OK : 0xE401;
+        c->x[0] = hos_svc_set_thread_core_mask(thread_handle((uint32_t)c->x[0]), (int)c->x[1], c->x[2]);
         return;
     }
     case 0x24:   /* GetProcessId(-, handle) -> (result, id) */
@@ -446,10 +483,10 @@ void a64_svc(Ctx *c, uint32_t imm) {
     case 0x1C:   /* WaitProcessWideKeyAtomic(mutex, key, tag, timeout) */
         c->x[0] = wait_key(c->x[0], c->x[1], (uint32_t)c->x[2], (int64_t)c->x[3]);
         return;
-    case 0x34:   /* WaitForAddress(address, type, value, timeout) (hookshot) */
+    case 0x34:   /* WaitForAddress(address, type, value, timeout) (longshot) */
         c->x[0] = wait_address(c->x[0], (uint32_t)c->x[1], c->x[2], (int64_t)c->x[3]);
         return;
-    case 0x35:   /* SignalToAddress(address, type, value, count) (hookshot) */
+    case 0x35:   /* SignalToAddress(address, type, value, count) (longshot) */
         c->x[0] = signal_address(c->x[0], (uint32_t)c->x[1], (int32_t)c->x[2], (int32_t)c->x[3]);
         return;
     case 0x1D:   /* SignalProcessWideKey(key, count) */
@@ -465,7 +502,6 @@ void a64_svc(Ctx *c, uint32_t imm) {
         return;
     }
     case 0x10:   /* GetCurrentProcessorNumber */
-        if (hos_core_count_on()) hos_core_count_svc();   /* (TICK-062 A10, HOS_CORE_COUNT) */
         c->x[0] = (uint32_t)hos_thread_core(hos_self());
         return;
     case 0x1E:   /* GetSystemTick */
@@ -485,7 +521,7 @@ void a64_svc(Ctx *c, uint32_t imm) {
     case 0x27: { /* OutputDebugString(str, size) */
         uint64_t n = c->x[1] > 4096 ? 4096 : c->x[1];
         char buf[4097];
-        const void *from = hos_guest_range(c->x[0], n);   /* (hookshot: guest memory only, not the host's, into the log) */
+        const void *from = hos_guest_range(c->x[0], n);   /* (longshot: guest memory only, not the host's, into the log) */
         if (!from) n = 0;
         else memcpy(buf, from, n);
         buf[n] = 0;
@@ -494,25 +530,42 @@ void a64_svc(Ctx *c, uint32_t imm) {
         return;
     }
     case 0x2C:   /* MapPhysicalMemory(address, size) */
-        hos_commit(c->x[0], c->x[1]);
+        if (!hos_output_page_change_begin(c->x[0], c->x[1])) {
+            c->x[0] = 0xCA01;
+            return;
+        }
+        if (hos_commit(c->x[0], c->x[1])) hos_pages_mark_given_back(c->x[0], c->x[1], 0);   /* (longshot: mapped, the game's) */
+        hos_output_page_change_end();
         if (hos_trace) hos_log("MapPhysicalMemory(%#llx, %#llx)", (unsigned long long)c->x[0], (unsigned long long)c->x[1]);
         c->x[0] = R_OK;
         return;
     case 0x2D:   /* UnmapPhysicalMemory(address, size): the pages read as zero if mapped again */
-        if (!hos_guest_range(c->x[0], c->x[1])) {   /* (hookshot: guest pages only) */
+        /* A zero-length MEM_DECOMMIT at the allocation base frees the entire Windows reservation. (longshot) Whole pages only,
+           as Horizon: part of a page would be zeroed or decommitted, and not marked given back (hos_mem.c) */
+        if (c->x[0] & 0xFFF) {
+            c->x[0] = 0xCC01;   /* svc::ResultInvalidAddress */
+            return;
+        }
+        if (!c->x[1] || (c->x[1] & 0xFFF)) {
+            c->x[0] = 0xCA01;   /* svc::ResultInvalidSize */
+            return;
+        }
+        if (!hos_guest_range(c->x[0], c->x[1]) || !hos_output_page_change_begin(c->x[0], c->x[1])) {
             c->x[0] = 0xCA01;
             return;
         }
-        {   /* (pages under a Vulkan import stay committed, zeroed: hos_mem.c FreeMemoryPages) */
+        {   /* (pages under a Vulkan import stay committed, zeroed: hos_mem.c FreeMemoryPages. Zeroed and marked written
+               (hos_guest_fill): the renderer's copies of them are the old bytes until it is told) */
             extern int rx_guest_imported(uint64_t lo, uint64_t hi);
-            if (rx_guest_imported(c->x[0], c->x[0] + c->x[1])) memset(GP(c->x[0]), 0, (size_t)c->x[1]);
-            else if (hos_gp_ready() && hos_gp_touches(GP(c->x[0]), (size_t)c->x[1])) hos_gp_decommit(GP(c->x[0]), (size_t)c->x[1]);
-            else hos_gp_hold(1), VirtualFree(GP(c->x[0]), (SIZE_T)c->x[1], MEM_DECOMMIT), hos_gp_hold(0);
+            hos_pages_mark_given_back(c->x[0], c->x[1], 1);   /* (longshot: before the zeros, hos_mem.c) */
+            if (rx_guest_imported(c->x[0], c->x[0] + c->x[1])) hos_guest_fill(c->x[0], 0, c->x[1]);
+            else VirtualFree(GP(c->x[0]), (SIZE_T)c->x[1], MEM_DECOMMIT);
         }
+        hos_output_page_change_end();
         c->x[0] = R_OK;
         return;
-    case 0x1F: { /* ConnectToNamedPort(-, name) -> (result, session handle): (hookshot) SDK code that resolves a
-                    service through "sm:" (nn::sm::Initialize, from nn::nsd's HIPC client in OoT) gets a session
+    case 0x1F: { /* ConnectToNamedPort(-, name) -> (result, session handle): (longshot) SDK code that resolves a
+                    service through "sm:" (nn::sm::Initialize, from nn::nsd's HIPC client in the game) gets a session
                     whose requests svc 0x21 answers empty, as for any service the runtime does not emulate. */
         static volatile LONG next = 0;
         const char *name = c->x[1] ? (const char *)GP(c->x[1]) : "";

@@ -1,8 +1,8 @@
 """HOS_HLE_STATS=1 counts every HLE function's calls (host/hos.h's HLE macro), every host call and every call of the sdk's
 NVN exports (host/nvn_native.c nvn2_dispatch), and logs every 5 s how often each ran (host/hos_hostcall.c), in the lines
-scripts/cpu_report.py --calls reads. Off (the default) nothing is counted and host calls keep their direct path. The real
+scripts/perf.py cpu --calls reads. Off (the default) nothing is counted and host calls keep their direct path. The real
 macro and the real host-call and dispatch code are compiled with stubs for the rest of the runtime; the report is read
-with cpu_report.py's own parser, with another thread's line logged in between. Long overloads keep distinct counts.
+with the cpu report's own parser (scripts/profiling/cpu.py), with another thread's line logged in between. Long overloads keep distinct counts.
 Nine C++ broken variants and the old cross-window report formula must fail.
 
 python -I -B tests/test_hle_stats.py [--cxx clang++]
@@ -25,7 +25,7 @@ RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
 ROOT = Path(__file__).resolve().parents[1]
 # (env_on, the switches' rule, before the code cut out of the sources)
-ENV_ON_H = str(ROOT / "gpu" / "vk" / "compat" / "hookshot_env.h")
+ENV_ON_H = str(ROOT / "gpu" / "vk" / "compat" / "longshot_env.h")
 LONG_NAME = "_ZN2nn5audio42SetI3dl2ReverbLateReverbDecayHighFrequencyRatioEPNS0_15I3dl2ReverbTypeEf"
 OVERLOAD_A = "_ZN2nn2os25InitializeMultiWaitHolderEPNS0_19MultiWaitHolderTypeEPNS0_9EventTypeE"
 OVERLOAD_B = "_ZN2nn2os25InitializeMultiWaitHolderEPNS0_19MultiWaitHolderTypeEPNS0_10ThreadTypeE"
@@ -214,14 +214,19 @@ int main(int argc, char **argv) {
 
 def load_parser():
     sys.path.insert(0, str(ROOT / "scripts"))
-    spec = importlib.util.spec_from_file_location("cpu_report", ROOT / "scripts" / "cpu_report.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return importlib.import_module("profiling.cpu")
+
+
+def cpu_args(argv):
+    """the cpu subcommand's arguments, as scripts/perf.py parses them"""
+    spec = importlib.util.spec_from_file_location("profile_cli", ROOT / "scripts" / "perf.py")
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    return cli.parser().parse_args(["cpu"] + argv)
 
 
 def parse(hle_calls, folder, block):
-    """the report as cpu_report.py reads it: (head numbers, {name: calls in the 5 s}, names in printed order)"""
+    """the report as the cpu report reads it: (head numbers, {name: calls in the 5 s}, names in printed order)"""
     head = re.search(r"hle: (\d+) calls of (\d+) functions in ([0-9.]+) s", block)
     (folder / "game.log").write_text(block, encoding="utf-8")
     rates, secs = hle_calls(str(folder), blocks=1)
@@ -363,7 +368,7 @@ def check_windows(report, folder):
         raise AssertionError("legacy counters without clock boundaries were normalized")
     (folder / "game.log").write_text(log)
     stack = "# t0_ns %d\n" % origin + "".join(
-        "%d MainThread|hookshot.exe+%s\n" % (ms, "2000" if 15000 <= ms <= 30000 else "2100")
+        "%d MainThread|longshot.exe+%s\n" % (ms, "2000" if 15000 <= ms <= 30000 else "2100")
         for ms in range(0, 35001, 500))
     (folder / "all.txt").write_text(stack)
 
@@ -372,7 +377,7 @@ def check_windows(report, folder):
 
         def of(self, frame):
             sym = name if frame.endswith("2000") else OVERLOAD_B
-            return "imp_" + sym, "nn_os_sync.o", "hookshot.exe", "os/sync"
+            return "imp_" + sym, "nn_os_sync.o", "longshot.exe", "os/sync"
 
         def blocked(self, _):
             return False
@@ -381,24 +386,18 @@ def check_windows(report, folder):
     assert set(costs) == {name} and abs(costs[name] - 15000000 / 900) < 1e-8, costs
     (folder / "all.txt").write_text(stack.replace("# t0_ns %d\n" % origin, ""))
     assert not report.hle_sampled_costs(str(folder), Names(), measured), "stacks with no clock origin were used"
-    (folder / "all.txt").write_text("# t0_ns %d\n0 MainThread|\n20000 MainThread|hookshot.exe+2000\n"
+    (folder / "all.txt").write_text("# t0_ns %d\n0 MainThread|\n20000 MainThread|longshot.exe+2000\n"
                                    "35000 MainThread|\n" % origin)
     assert not report.hle_sampled_costs(str(folder), Names(), measured), "empty stacks supplied false clock coverage"
     (folder / "all.txt").write_text(stack)
     (folder / "load.json").write_text(json.dumps(dict(window_present_s=[12, 32])))
-    (folder / "hookshot.map").write_text(
+    (folder / "longshot.map").write_text(
         "Preferred load address is 0000000140000000\n"
         " 0001:00001000 imp_%s 0000000140002000 f nn_os_sync.o\n"
         " 0001:00001100 imp_%s 0000000140002100 f nn_os_sync.o\n" % (name, OVERLOAD_B))
-    args = sys.argv
-    try:
-        sys.argv = ["cpu_report.py", str(folder), "--maps", str(folder), "--calls", str(folder),
-                    "--out", str(folder / "report.md")]
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            report.main()
-    finally:
-        sys.argv = args
+    args = cpu_args([str(folder), "--maps", str(folder), "--calls", str(folder), "--out", str(folder / "report.md")])
+    with contextlib.redirect_stdout(io.StringIO()):
+        report.run(args)
     text = (folder / "report.md").read_text()
     assert "estimated occupancy us/call" in text and "30 | 16666.67 |" in text, "CLI used another window's ms/frame"
 
@@ -419,17 +418,17 @@ def main():
     # (an HLE body the compiler did not inline is the symbol hle_<sym> in the linker map: the report names it as its
     # imp_<sym> entry, so its samples meet its call counts)
     with tempfile.TemporaryDirectory(prefix="hle-map-") as temporary:
-        path = Path(temporary) / "hookshot.map"
+        path = Path(temporary) / "longshot.map"
         path.write_text("Preferred load address is 0000000140000000\n"
                         " 0001:00001000       hle__ZN2nn2os9LockMutexEPNS0_9MutexTypeE 0000000140002000 f   nn_os_sync.o\n"
                         " 0001:00001100       imp__ZN2nn2os9LockMutexEPNS0_9MutexTypeE 0000000140002100 f   nn_os_sync.o\n",
                         encoding="utf-8")
         names = [n for n, _ in report.load_map(str(path))[1]]
     if names != ["imp__ZN2nn2os9LockMutexEPNS0_9MutexTypeE"] * 2:
-        raise SystemExit("FAIL: cpu_report.py names an HLE body not inlined %r, not as its imp_ entry" % names)
+        raise SystemExit("FAIL: profiling/cpu.py names an HLE body not inlined %r, not as its imp_ entry" % names)
     header = (ROOT / "host" / "hos.h").read_text(encoding="utf-8")
     hostcall = cut((ROOT / "host" / "hos_hostcall.c").read_text(encoding="utf-8"), "#define HOS_HOSTCALL_BASE",
-                   "/* Call guest code from inside a host function", "host/hos_hostcall.c")
+                   "/* HOS_HOSTCALL_STATS=1: at exit, how often each host call ran", "host/hos_hostcall.c")
     dispatch = cut((ROOT / "host" / "nvn_native.c").read_text(encoding="utf-8"), "static void nvn2_counted(",
                    "/* nvnBootstrapLoader", "host/nvn_native.c")
     main_c = (ROOT / "host" / "hos_main.c").read_text(encoding="utf-8")
@@ -485,7 +484,7 @@ def main():
         else:
             raise SystemExit("FAIL: the CLI check accepted the old cross-window per-call formula")
     print("PASS: HOS_HLE_STATS off counts nothing and keeps host calls direct; on, every HLE function, host call and NVN "
-          "export call is counted, and each timed report, read by cpu_report.py with another line in between, has every "
+          "export call is counted, and each timed report, read by perf.py cpu with another line in between, has every "
           "function's calls since the last (across the 32-bit wrap), most called first, full names kept distinct; "
           "creation failure keeps counting off; concurrent callers/report, complete blocks, matched native/sample "
           "windows and the CLI pass; %d broken variants caught" % len(edits))

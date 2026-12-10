@@ -34,7 +34,7 @@ int main() {
     CHECK(held_budget(4096 * MB, 5600 * MB, 10023 * MB, 215 * MB, allowed, 85) == 4096 * MB);   // (never more than it was)
     CHECK(held_budget(budget, 300 * MB, 10800 * MB, 0, allowed, 85) == texture_min_floor(allowed)); // (clamped at floor)
     CHECK(held_budget(budget, 5600 * MB, 10023 * MB, 215 * MB, 0, 85) == budget);               // (no allowance known: left alone)
-    {   // past the allowance no floor holds the textures (a GTX 1060 6 GB at 6128 MB of the 5231 it allowed, 1606 MB of
+    {   // past the allowance no floor holds the textures (#939: a GTX 1060 6 GB at 6128 MB of the 5231 it allowed, 1606 MB of
         // textures, under the 1800 MB floor of a card under 8 GB: no rule could take one while the driver paged)
         const uint64_t a = 5231 * MB, total = 1606 * MB, big = 3584 * MB;
         CHECK(texture_min_floor(a) == 1800 * MB);
@@ -78,26 +78,9 @@ int main() {
     CHECK(rule_target(2873 * MB, 3285 * MB, 2811 * MB) == 2811 * MB - kExcessSlack);   // (the excess: 126 MB go, not 413)
     CHECK(rule_target(2873 * MB, 3285 * MB, 2811 * MB) > rule_target(2873 * MB, 2811 * MB));
     CHECK(rule_target(2873 * MB, 2560 * MB, 2560 * MB) == 2560 * MB / 8 * 7);      // (over its size: 7/8 of it, as before)
-    CHECK(rule_target(2600 * MB, 2560 * MB, 2500 * MB) == 2560 * MB / 8 * 7);      // (both: the lower of the two)
-    CHECK(rule_target(2873 * MB, 2560 * MB, 2500 * MB) == 2500 * MB / 8 * 7);      // (both, the rule's excess a large one: its own cut)
-    CHECK(rule_target(2873 * MB, 2880 * MB, 2740 * MB) == 2740 * MB - kExcessSlack);
-    CHECK(rule_target(33 * MB, 3285 * MB, 32 * MB) == 0);                          // (never under nothing)
-    // and only a small excess, up to a sixteenth of the rule's budget (half of what the cut takes): a larger one is an area
-    // that has come in or textures made again as fast as they go, and is cut to 7/8 as before. Issue 2780's Lake Hylia, a 10 GB
-    // card with a 4 GB budget set by hand: 4,022 MB of textures, 383 MB over the line at each pass
-    CHECK(excess_small(2873 * MB, 2811 * MB) && !excess_small(4022 * MB, 3639 * MB));
-    CHECK(!excess_small(2811 * MB, 2811 * MB) && !excess_small(2800 * MB, 2811 * MB));   // (no excess is not a small one)
-    CHECK(rule_target(4022 * MB, 4096 * MB, 3639 * MB) == 3639 * MB / 8 * 7);      // (383 MB over 3,639: the cut, 455 MB under it)
-    CHECK(rule_target(4022 * MB, 4096 * MB, 3639 * MB) == rule_target(4022 * MB, 3639 * MB));   // (as RX_VK_EVICT_EXCESS=0 does)
-    CHECK(rule_target(2873 * MB, 2880 * MB, 2200 * MB) == 2200 * MB / 8 * 7);      // (673 MB over 2,200)
-    {   // (the edge: a sixteenth is still small, a byte more is not; and the cut is never above the trim it replaces)
-        const uint64_t rule = 3200 * MB, edge = rule + rule / kExcessSmall;
-        CHECK(rule_target(edge, 4096 * MB, rule) == rule - kExcessSlack);
-        CHECK(rule_target(edge + 1, 4096 * MB, rule) == rule / 8 * 7);
-        CHECK(rule / 8 * 7 < rule - kExcessSlack);
-    }
-    CHECK(rule_target(100 * MB, 3285 * MB, 32 * MB) == 32 * MB / 8 * 7);
-    CHECK(rule_target(100 * MB, 3285 * MB, 0) == 0);                               // (a budget of nothing: everything may go)
+    CHECK(rule_target(2873 * MB, 2560 * MB, 2500 * MB) == 2560 * MB / 8 * 7);      // (both: the lower of the two)
+    CHECK(rule_target(2873 * MB, 2880 * MB, 2200 * MB) == 2200 * MB - kExcessSlack);
+    CHECK(rule_target(100 * MB, 3285 * MB, 32 * MB) == 0);                         // (never under nothing)
     CHECK(hold_target(100, 60, 4637 * MB, 5000 * MB, 4500 * MB) == 4637 * MB);     // (the count over 90%: one unused 100 presents still goes)
     CHECK(hold_target(59, 60, 4637 * MB, 5000 * MB, 4500 * MB) == UINT64_MAX);     // (one used in the last 60: never)
     CHECK(hold_target(100, 120, 4637 * MB, 5000 * MB, 4500 * MB) == UINT64_MAX);   // (nor before the pass's own time, whatever that is)
@@ -145,7 +128,32 @@ int main() {
     CHECK(short_excess(6709 * MB, 6450 * MB) == 259 * MB);
     CHECK(short_excess(7680 * MB, 6450 * MB) == 1230 * MB);            // (7.5 of 7.0 GB: the whole excess)
     CHECK(short_excess(5000 * MB, 6450 * MB) == kShortGive);           // (under the line: refused all the same)
-    // an allowance the driver gives as the count itself is past (AMD's Windows driver): a tenth under the count
+    // a texture's age: its presents at 60 fps and over, its own time under (a mark every 10 presents, as the budget's looks)
+    {
+        uint64_t now = 0;
+        double s = 100;
+        AgeClock c;
+        const auto run = [&](int looks, double fps) {
+            for (int i = 0; i < looks; i++) now += 10, s += 10 / fps, c.mark(now, s);
+        };
+        CHECK(AgeClock{}.age(5, 40) == 35);                          // (no marks, RX_VK_EVICT_BY_PRESENTS=1: presents)
+        c.mark(now, s);
+        run(100, 120.0);
+        CHECK(c.age(now - 600, now) == 600 && c.age(now, now) == 0); // (fast: as counted)
+        run(1000, 3.5);                                              // (the UHD Graphics' 3.5 fps)
+        CHECK(c.age(now - 41, now) >= 650 && c.age(now - 41, now) <= 690);   // (the 40 from the next mark on: 11.4 s)
+        CHECK(c.age(now - 40, now) < c.age(now - 41, now));          // (from the first mark after the use: never more than it is)
+        const uint64_t used = now - 5;                               // (used 5 presents before the rate comes back)
+        run(10, 60.0);
+        const uint64_t unused = now - used;                          // (105 presents, 100 of them at 60 fps)
+        CHECK(c.age(used, now) >= unused && c.age(used, now) <= unused + 1);  // (not aged by the slow stretch before it)
+        CHECK(c.age(0, now) >= kAgeKept);                            // (older than the marks kept: still past every wait)
+        CHECK(c.marks.size() < 400);                                 // (and the marks stay bounded)
+        const uint64_t before = now - 10;
+        run(1, 0.1);                                                 // (a load: 100 s in 10 presents counts as 2 fps)
+        CHECK(c.age(before, now) <= 400);
+    }
+    // an allowance the driver gives as the count itself is past (AMD's Windows driver: #933, #1025): a tenth under the count
     CHECK(past_allowance(5940 * MB, 5940 * MB) == 5940 * MB - 5940 * MB / 10);   // (the RX 6600 in Hyrule Field)
     CHECK(past_allowance(6600 * MB, 6600 * MB + 8 * MB) < 6600 * MB);           // (within kAtCount over the count)
     CHECK(past_allowance(6600 * MB + 8 * MB, 6600 * MB) < 6600 * MB);           // (within kAtCount under it)

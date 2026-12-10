@@ -18,7 +18,7 @@ import tempfile
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 ROOT = Path(__file__).resolve().parents[1]
 SPIRV = ROOT / "gpu/vk/eden/shader_recompiler/backend/spirv"
-ENV_H = ROOT / "gpu/vk/compat/hookshot_env.h"   # (env_value_off)
+ENV_H = ROOT / "gpu/vk/compat/longshot_env.h"   # (env_value_off)
 DRIVER_IDS = {"VK_DRIVER_ID_MESA_RADV": 3, "VK_DRIVER_ID_NVIDIA_PROPRIETARY": 4,   # (as the Vulkan headers number them)
               "VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS": 5, "VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA": 6}
 
@@ -47,7 +47,7 @@ def switch(cxx):
     if not call:
         raise SystemExit("coopmat_init does not set mesh_fallback_global_attributes from mesh_pages_wanted")
     args = " ".join(call.group(1).split())
-    for needed in ("dev.driver_id", '"RX_VK_MESH_GLOBAL_ATTRS"'):
+    for needed in ("dev.driver_id", 'settings_start().mesh_global_attrs'):
         if needed not in args:
             raise SystemExit(f"mesh_pages_wanted is not given {needed} for mesh_fallback_global_attributes")
     mesa, windows = "VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA", "VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS"

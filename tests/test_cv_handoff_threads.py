@@ -48,6 +48,12 @@ With HOS_NO_HANDOFF=1 there are no reservations, and B gets the mutex first in a
 - Semaphore: a release made while a 60 s TimedAcquireSemaphore sleeps wakes it (not its timeout); a
   TimedAcquireLightSemaphore of 30 ms with no release times out after 30 ms; TryAcquireLightSemaphore takes a count only
   when there is one; four threads timed-acquire 2,000 counts released one at a time, all taken, none left.
+- The host's lock of a guest mutex (hos_guest_mutex_lock and hos_guest_mutex_unlock, the sound stop queue's fix,
+  game_core::fixes::sound_queue): free, it takes the mutex and says it did not wait; while another thread holds the
+  mutex through the game's LockMutex, the host's lock sleeps on it until UnlockMutex, then says it waited; it is
+  recursive for its own thread (a second lock counts 2, one unlock leaves it held); and while the host's lock holds it,
+  the game's LockMutex sleeps on it until the host's unlock (each unlock made once the other thread is asleep). Broken
+  variants: a host lock that does not wait for the owner, and one that says it did not wait.
 - bury_locked (its own fixture, the real struct and code over a fake clock): an object dead 30 s with a condition
   variable waiter still in is not made a spare (its lock and condition variable made again under the waiter); it is
   looked at again, and made a spare once the waiter is out.
@@ -57,11 +63,19 @@ counted when the object is made again, a waiter from an earlier life counted out
 on its own mutex, not passing its wake on while a hand-off is owed, passing on only one, or moving the generation as it
 does, or (Wait, TimedWait) sleeping on at a wake, a TimedWait not passing its life, a Wait passing generation 0, a
 release that does not wake the timed acquire, and bury_locked without its guard.
+- HOS_MUTEX_TRACE (mutex_lock's log of a long wait), a fresh process for each value, two waits of about 20 ms
+  each with the variable flipped after the first (it is read once): only a number of milliseconds from 1 to
+  2147483647 logs them (unset, 0, -1, 1x and an oversized number do not), and the log names the thread that held the
+  mutex when the wait started to sleep, after that thread has unlocked and ended (its record dead: hos_thread_name
+  refuses it).
 
-python -I -B tests/test_cv_handoff_threads.py [--cc gcc]
+python -I -B tests/test_cv_handoff_threads.py [--cc <C compiler>]   (default: $CC, else on Windows LONGSHOT_MINGW's
+                                                                     clang, else clang, gcc or cc on PATH)
 """
 import argparse
+import concurrent.futures
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -70,7 +84,21 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # (python -I leaves the check's own folder off the path)
 from srccut import between, block  # noqa: E402
 
-RUN_ALL_ARGS = ["--cc", "gcc"]
+
+def compiler(given):
+    """--cc, else $CC, else the configured llvm-mingw's clang (LONGSHOT_MINGW, Windows: run_all.py sets it to the
+    clone's folder), else clang, gcc or cc on PATH"""
+    for c in (given, os.environ.get("CC")):
+        if c:
+            return shutil.which(c) or c
+    mingw = os.environ.get("LONGSHOT_MINGW", "") if os.name == "nt" else ""
+    if mingw and os.path.isfile(os.path.join(mingw, "bin", "clang.exe")):
+        return os.path.join(mingw, "bin", "clang.exe")
+    for n in ("clang", "gcc", "cc"):
+        if shutil.which(n):
+            return shutil.which(n)
+    raise SystemExit("test_cv_handoff_threads: no C compiler (pass --cc or set CC)")
+
 
 ROOT = Path(__file__).resolve().parents[1]
 HLE = {"@LOCK@": "HLE(_ZN2nn2os9LockMutexEPNS0_9MutexTypeE) {",
@@ -88,16 +116,16 @@ FUNCS = ["static int handoff_on(void) {", "static int cv_signal_always(void) {",
          "static int cv_leave(Obj *cv, Obj *m, uint64_t gen, unsigned life) {", "static void cv_reserve(Obj *cv) {",
          "static int wait_until(Obj *o, int64_t deadline) {",
          "static int mutex_take(Obj *m, HosThread *self) {", "static int mutex_take_owed(Obj *m, HosThread *self) {",
-         "static void mutex_give(Obj *m) {", "static void mutex_lock(Obj *m, uint64_t guest, Ctx *c) {",
+         "static void mutex_give(Obj *m) {", "static void mutex_lock(Obj *m, uint64_t guest, uint64_t lr) {",
          "static void mutex_lock_owed(Obj *m, uint64_t guest, int owed) {", "static int mutex_unlock(Obj *m) {",
          "static int mutex_release_all(Obj *m) {", "static void sema_release(Obj *s, int n) {",
          "static int sema_acquire_for(Obj *s, int64_t ns) {"]
+# (the host's lock of a guest mutex: game_core::fixes::sound_queue's)
+HOSTLOCK = ["static void host_watch(const char *what, uint64_t guest, uint64_t lr, Obj *m) {",
+            "int hos_guest_mutex_lock(uint64_t guest, uint64_t lr) {",
+            "void hos_guest_mutex_unlock(uint64_t guest, uint64_t lr) {"]
 # (obj_lookup's branch for an address made again, run by the fixture as remake_tomb(o, kind))
-TOMB = "if (!o && (at = find_slot_locked(key, 0)) != ~0ull) {"
-# (main's table keeps a live byte a slot: the branch finds the slot and takes its object; in the fixture the object is
-# given, and its live byte is its kind)
-TOMB_SLOT = ("        o = table[at];\n", "alive_set(at, kind, __ATOMIC_RELEASE);",
-             "__atomic_store_n(&o->kind, kind, __ATOMIC_RELEASE);")
+TOMB = "if (!o && (o = find_dead_locked(key))) {"
 LIFE = "__atomic_store_n(&o->life, o->life + 1, __ATOMIC_SEQ_CST);"
 
 
@@ -117,7 +145,7 @@ FIXTURE = r'''#define _POSIX_C_SOURCE 200809L
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include "hookshot_env.h"   /* (env_on: the switches' one rule) */
+#include "longshot_env.h"   /* (env_on: the switches' one rule) */
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL:%d %s\n", __LINE__, #x); exit(1); } } while (0)
 typedef unsigned DWORD;
 typedef long LONG;
@@ -204,11 +232,18 @@ static int cv_sleep(CONDITION_VARIABLE *cv, SRWLOCK *lk, unsigned ms) {   /* 1 w
     return woken;
 }
 static LONG InterlockedIncrement(volatile LONG *v) { return __atomic_add_fetch(v, 1, __ATOMIC_SEQ_CST); }
-struct HosThread { int id; };
+/* (a thread's record: its name, and dead once the thread has ended, when the host would have freed it) */
+struct HosThread { int id, dead; const char *name; };
 typedef struct HosThread HosThread;
 static _Thread_local HosThread me;
 static HosThread *hos_self(void) { return &me; }
-static const char *hos_thread_name(HosThread *t) { (void)t; return "thread"; }
+static const char *hos_thread_name(HosThread *t) {
+    CHECK(!__atomic_load_n(&t->dead, __ATOMIC_SEQ_CST));   /* (a freed record read) */
+    return t->name ? t->name : "thread";
+}
+static void hos_thread_name_copy(HosThread *t, char *out, size_t cap) {
+    snprintf(out, cap, "%s", hos_thread_name(t));
+}
 static void hos_log(const char *fmt, ...) { va_list a; va_start(a, fmt); vfprintf(stderr, fmt, a); va_end(a); fputc('\n', stderr); }
 static int hos_chain_on;
 static void hos_chain_note(int kind, uint64_t key, uint64_t lr) { (void)kind, (void)key, (void)lr; }
@@ -228,6 +263,9 @@ static Obj *obj(uint64_t key, int kind) {
     CHECK(o->kind == kind);
     return o;
 }
+/* (LockMutex's and UnlockMutex's lookup, here obj's own; HOS_MUTEX_GUEST_ID's guest word, on by default, and the HLE
+   bodies' use of obj_mutex are test_obj_guest_id.py's) */
+static Obj *obj_mutex(uint64_t key, int kind) { return obj(key, kind); }
 static void spin_until_free(Obj *o) { (void)o; }
 @TOMB@
 static void poke_multiwait(Obj *o) { (void)o; }
@@ -241,9 +279,18 @@ static void watch_log(const char *w, uint64_t m, uint64_t cv, Ctx *c, Obj *o) { 
    (a waiter woken and not yet run), then takes cv->lk again and returns */
 static _Thread_local int gated;
 static int gate_open, in_gate, sema_woken = -1;
+static HosThread *trace_holder;   /* (the HOS_MUTEX_TRACE cases: the thread that held mo, made dead once it has unlocked) */
 static int hos_cv_sleep(void *cv, void *lk, unsigned ms) {
     const int r = cv_sleep((CONDITION_VARIABLE *)cv, (SRWLOCK *)lk, ms);
     if (cv == (void *)&so.cv) __atomic_store_n(&sema_woken, r, __ATOMIC_SEQ_CST);
+    HosThread *h = __atomic_load_n(&trace_holder, __ATOMIC_SEQ_CST);
+    if (h && cv == (void *)&mo.cv && !__atomic_load_n(&mo.owner, __ATOMIC_SEQ_CST)) {   /* (woken by its unlock) */
+        const int64_t until = hos_now_ns() + 15000000000ll;
+        while (!__atomic_load_n(&h->dead, __ATOMIC_SEQ_CST)) {   /* (the waiter logs after the holder has ended) */
+            CHECK(hos_now_ns() < until);
+            sleep_ms(1);
+        }
+    }
     if (gated && cv == (void *)&cvo.cv && !__atomic_load_n(&gate_open, __ATOMIC_SEQ_CST)) {
         __atomic_add_fetch(&in_gate, 1, __ATOMIC_SEQ_CST);
         pthread_mutex_unlock((pthread_mutex_t *)lk);
@@ -277,6 +324,7 @@ static int wake_hook(CONDITION_VARIABLE *cv) {   /* 1 for the hooked wake */
 @TACQUIRE@
 @TLACQUIRE@
 @TRYLACQUIRE@
+@HOSTLOCK@
 
 static void lock_k(uint64_t m) { Ctx c = {{m}}; _ZN2nn2os9LockMutexEPNS0_9MutexTypeE(&c); }
 static void unlock_k(uint64_t m) { Ctx c = {{m}}; _ZN2nn2os11UnlockMutexEPNS0_9MutexTypeE(&c); }
@@ -850,10 +898,111 @@ static void read_switches(void) {
     pthread_join(t, NULL);
 }
 
+/* HOS_MUTEX_TRACE (the "trace" group, run alone, its value set by the caller): main waits about 20 ms for mo, held by
+   a thread named "holder", which unlocks it and is dead (its record freed, in the host) before main's wait ends
+   (hos_cv_sleep's hook); twice, the variable flipped between the two (it is read once). The caller counts the logs */
+static int trace_held, trace_done;
+static void *hold_then_end(void *p) {
+    (void)p;
+    me.name = "holder";
+    lock_m();
+    __atomic_store_n(&trace_holder, &me, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&trace_held, 1, __ATOMIC_SEQ_CST);
+    const int64_t until = hos_now_ns() + 60000000000ll;
+    while (!__atomic_load_n(&mo.mwait, __ATOMIC_SEQ_CST)) {   /* (main is asleep on mo) */
+        CHECK(hos_now_ns() < until);
+        sleep_ms(1);
+    }
+    sleep_ms(20);
+    unlock_m();
+    __atomic_store_n(&me.dead, 1, __ATOMIC_SEQ_CST);
+    CHECK(wait_for(&trace_done, 15000));   /* (the record itself kept until main is done: dead is what is checked) */
+    return NULL;
+}
+static void trace_wait(void) {
+    reset();
+    __atomic_store_n(&trace_held, 0, __ATOMIC_SEQ_CST), __atomic_store_n(&trace_done, 0, __ATOMIC_SEQ_CST);
+    pthread_t t;
+    pthread_create(&t, NULL, hold_then_end, NULL);
+    CHECK(wait_for(&trace_held, 15000));
+    lock_m();
+    unlock_m();
+    __atomic_store_n(&trace_done, 1, __ATOMIC_SEQ_CST);
+    pthread_join(t, NULL);
+    __atomic_store_n(&trace_holder, (HosThread *)NULL, __ATOMIC_SEQ_CST);
+}
+static void set_trace(const char *v) {
+#ifdef _WIN32
+    char s[64];
+    snprintf(s, sizeof s, "HOS_MUTEX_TRACE=%s", v);
+    CHECK(_putenv(s) == 0);
+#else
+    CHECK(setenv("HOS_MUTEX_TRACE", v, 1) == 0);
+#endif
+}
+static void trace_cases(void) {
+    const char *e = getenv("HOS_MUTEX_TRACE");
+    const int on = e && !strcmp(e, "1");
+    trace_wait();
+    set_trace(on ? "0" : "1");
+    trace_wait();
+}
+
+/* the host's lock (hos_guest_mutex_lock) against the game's LockMutex, both ways */
+static int hl_entered, hl_said;
+static void *hl_adder(void *arg) {   /* (the adder: the host's lock, while the game's update may hold the mutex) */
+    (void)arg;
+    hl_said = hos_guest_mutex_lock(0x2000, 0x1234);
+    __atomic_store_n(&hl_entered, 1, __ATOMIC_SEQ_CST);
+    CHECK(__atomic_load_n(&mo.owner, __ATOMIC_SEQ_CST) == hos_self() && mo.count == 1);
+    CHECK(hos_guest_mutex_lock(0x2000, 0x1234) == 0 && mo.count == 2);   /* (recursive: its own) */
+    hos_guest_mutex_unlock(0x2000, 0x1234);
+    CHECK(__atomic_load_n(&mo.owner, __ATOMIC_SEQ_CST) == hos_self() && mo.count == 1);   /* (still held) */
+    hos_guest_mutex_unlock(0x2000, 0x1234);
+    return NULL;
+}
+static int gl_entered;
+static void *gl_update(void *arg) {   /* (the game's update: LockMutex while the host's lock holds the mutex) */
+    (void)arg;
+    lock_m();
+    __atomic_store_n(&gl_entered, 1, __ATOMIC_SEQ_CST);
+    unlock_m();
+    return NULL;
+}
+static void host_lock_cases(void) {
+    reset();
+    CHECK(hos_guest_mutex_lock(0x2000, 0) == 0);   /* (free: taken, no wait) */
+    CHECK(owns_m());
+    hos_guest_mutex_unlock(0x2000, 0);
+    CHECK(!__atomic_load_n(&mo.owner, __ATOMIC_SEQ_CST));
+    lock_m();   /* (the game's update holds it) */
+    pthread_t t;
+    __atomic_store_n(&hl_entered, 0, __ATOMIC_SEQ_CST);
+    CHECK(pthread_create(&t, NULL, hl_adder, NULL) == 0);
+    CHECK(wait_sleepers(&mo.cv, 1));   /* (the adder asleep on the mutex) */
+    CHECK(!__atomic_load_n(&hl_entered, __ATOMIC_SEQ_CST));   /* (the host's lock waits for UnlockMutex) */
+    unlock_m();
+    CHECK(pthread_join(t, NULL) == 0);
+    CHECK(hl_entered && hl_said == 1);
+    CHECK(!__atomic_load_n(&mo.owner, __ATOMIC_SEQ_CST));
+    CHECK(hos_guest_mutex_lock(0x2000, 0) == 0);   /* (the host's lock holds it) */
+    __atomic_store_n(&gl_entered, 0, __ATOMIC_SEQ_CST);
+    CHECK(pthread_create(&t, NULL, gl_update, NULL) == 0);
+    CHECK(wait_sleepers(&mo.cv, 1));   /* (the update asleep on the mutex) */
+    CHECK(!__atomic_load_n(&gl_entered, __ATOMIC_SEQ_CST));   /* (the game's LockMutex waits for the host's unlock) */
+    hos_guest_mutex_unlock(0x2000, 0);
+    CHECK(pthread_join(t, NULL) == 0);
+    CHECK(gl_entered && !__atomic_load_n(&mo.owner, __ATOMIC_SEQ_CST));
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 2 || argc == 3);
     const int handoff = atoi(argv[1]);   /* (HOS_NO_HANDOFF set by the caller) */
-    const char *only = argc == 3 ? argv[2] : NULL;   /* (one group of cases: a broken variant's) */
+    const char *only = argc == 3 ? argv[2] : NULL;   /* (one group of cases: a broken variant's, or "trace") */
+    if (only && !strcmp(only, "trace")) {   /* (alone: the switch's first read is its own) */
+        trace_cases();
+        return 0;
+    }
 #define GROUP(name) (!only || !strcmp(only, name))
     read_switches();
     if (GROUP("ordering")) {
@@ -878,6 +1027,7 @@ int main(int argc, char **argv) {
     if (GROUP("steal") && handoff) for (int i = 0; i < 2; i++) remade_steal();
     if (GROUP("many")) many_rounds();
     if (GROUP("sema")) semaphores();
+    if (GROUP("hostlock")) for (int i = 0; i < 3; i++) host_lock_cases();
     return 0;
 }
 '''
@@ -888,7 +1038,7 @@ int main(int argc, char **argv) {
 BURY_FIXTURE = r"""#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include "hookshot_env.h"
+#include "longshot_env.h"
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL:%d %s\n", __LINE__, #x); exit(1); } } while (0)
 typedef struct { int x; } SRWLOCK;
 typedef struct { int x; } CONDITION_VARIABLE;
@@ -921,8 +1071,9 @@ int main(void) {
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--cc", default="gcc")
+    p.add_argument("--cc", help="C compiler (default: $CC, else LONGSHOT_MINGW's clang on Windows, else clang, gcc or cc)")
     a = p.parse_args()
+    cc = compiler(a.cc)
 
     path = ROOT / "host" / "nn_os_sync.c"
     src = path.read_text(encoding="utf-8")
@@ -931,10 +1082,9 @@ def main():
     lookup = block(src, "static Obj *obj_lookup(uint64_t key, int kind) {")
     tomb = between(lookup, TOMB, "    if (!o) {")
     tomb = "static void remake_tomb(Obj *o, int kind) {\n" + tomb[tomb.index("\n") + 1:]
-    check(TOMB_SLOT[0] in tomb and TOMB_SLOT[1] in tomb, "obj_lookup's branch for an address made again changed shape")
-    tomb = tomb.replace(TOMB_SLOT[0], "").replace(TOMB_SLOT[1], TOMB_SLOT[2])
     check(LIFE in tomb, "obj_lookup's branch for an address made again no longer counts its life ('%s')" % LIFE)
-    parts = {"@STRUCT@": struct, "@FUNCS@": funcs, "@TOMB@": tomb}
+    hostlock = "\n".join(block(src, marker) for marker in HOSTLOCK)
+    parts = {"@STRUCT@": struct, "@FUNCS@": funcs, "@TOMB@": tomb, "@HOSTLOCK@": hostlock}
     parts.update({key: block(src, marker) for key, marker in HLE.items()})
     env = {k: v for k, v in os.environ.items() if not k.startswith("HOS_")}
 
@@ -944,7 +1094,7 @@ def main():
             text = text.replace(key, changed.get(key, part))
         c, exe = Path(tmp) / (name + ".c"), Path(tmp) / (name + ".exe")
         c.write_text(text, encoding="utf-8")
-        subprocess.run([a.cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-value",
+        subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-value",
                         "-pthread", "-I", str(ROOT / "gpu" / "vk" / "compat"), str(c), "-o", str(exe)], check=True)
         return exe
 
@@ -964,7 +1114,7 @@ def main():
                 text = text.replace(key, part)
             c, exe = Path(tmp) / (name + ".c"), Path(tmp) / (name + ".exe")
             c.write_text(text, encoding="utf-8")
-            subprocess.run([a.cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-I",
+            subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-I",
                             str(ROOT / "gpu" / "vk" / "compat"), str(c), "-o", str(exe)], check=True)
             r = subprocess.run([str(exe)], env=env, capture_output=True, text=True, timeout=60)
             if name == "bury":
@@ -980,7 +1130,23 @@ def main():
             r = run(exe, no_handoff, 1 - handoff)
             check(r.returncode != 0 and "FAIL:" in r.stderr, "HOS_NO_HANDOFF %r passes both ways" % no_handoff)
 
-        def broken(name, key, old, new, at, what, group):   # (group: the cases it runs, the ones that catch it)
+        # HOS_MUTEX_TRACE, a fresh process for each value: two waits of about 20 ms, the variable flipped between them
+        for value, logs in ((None, 0), ("0", 0), ("1", 2), ("-1", 0), ("1x", 0), ("2147483648", 0), ("99999999999", 0)):
+            e = dict(env) if value is None else dict(env, HOS_MUTEX_TRACE=value)
+            r = subprocess.run([str(exe), "1", "trace"], env=e, capture_output=True, text=True, timeout=300)
+            waited = [line for line in r.stderr.splitlines() if ": waited " in line]
+            check(r.returncode == 0 and len(waited) == logs and all(w.endswith("held by holder") for w in waited),
+                  "HOS_MUTEX_TRACE %r: expected %d logged waits, each held by holder; got rc %d:\n%s"
+                  % (value, logs, r.returncode, r.stderr.strip()[-600:]))
+
+        # (the broken variants run side by side: most fail only when a wait runs out, 15 s of sleeping, and one after
+        # another they were most of this check's time; each has its own source, program and process)
+        variants = []
+
+        def broken(*variant):
+            variants.append(variant)
+
+        def broken_run(name, key, old, new, at, what, group):   # (group: the cases it runs, the ones that catch it)
             check(parts[key].count(old) == 1, "%s no longer has the line the broken variant '%s' changes" % (key, name))
             r = run(build(tmp, name, **{key: parts[key].replace(old, new)}), None, 1, group)
             check(r.returncode != 0 and any(x in r.stderr for x in at.split(" | ")),
@@ -1038,6 +1204,15 @@ def main():
                "a TimedWait not telling cv_leave the life it came in at passes", "remade")
         broken("release-no-wake", "@FUNCS@", "    WakeAllConditionVariable(&s->cv);\n    poke_multiwait(s);",
                "    poke_multiwait(s);", "acq_done", "a semaphore release that does not wake a timed acquire passes", "sema")
+        broken("host-lock-no-wait", "@HOSTLOCK@", "        else mutex_lock(m, guest, lr);", "        else m->count = 1;",
+               "wait_sleepers(&mo.cv, 1) | __atomic_load_n(&mo.owner, __ATOMIC_SEQ_CST) == hos_self() && mo.count == 1",
+               "a host lock that goes on while the game's update holds the mutex passes",
+               "hostlock")
+        broken("host-lock-no-say", "@HOSTLOCK@", "            if (!took) seen = none;", "", "hl_said == 1",
+               "a host lock that waited for another owner and says it did not passes", "hostlock")
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:   # (all must end before the folder goes)
+            for done in [pool.submit(broken_run, *v) for v in variants]:
+                done.result()   # (the first failed variant, in the order above)
 
 
 if __name__ == "__main__":

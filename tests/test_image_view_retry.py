@@ -8,8 +8,8 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: python -I leaves this folder off the path)
 from srccut import block   # noqa: E402
 
-# (env_on, the switches' rule, before the code cut out of the sources: gpu/vk/compat/hookshot_env.h)
-ENV_ON_H = str(Path(__file__).resolve().parents[1] / "gpu" / "vk" / "compat" / "hookshot_env.h")
+# (env_on, the switches' rule, before the code cut out of the sources: gpu/vk/compat/longshot_env.h)
+ENV_ON_H = str(Path(__file__).resolve().parents[1] / "gpu" / "vk" / "compat" / "longshot_env.h")
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}", "--headers", "{vulkan_headers}"]
 
@@ -27,7 +27,7 @@ def main():
     names = ["VkFormat widened(", "VkFormat storage_view_format(", "VkFormat view_format_of(", "VkComponentSwizzle component(",
              "VkImageView make_view(", "template<class Make>\nVkImageView cached_image_view(",
              "VkImageView astc_target_view(", "VkImageView astc_level_view(", "unsigned view_level(",
-             "unsigned image_level(", "unsigned view_layer(", "VkImageView texture_view("]
+             "unsigned image_level(", "unsigned view_layer(", "void sampled_swizzle(", "VkImageView texture_view("]
     actual = "\n".join(block(source, n) for n in names)
     upload = block(source, "bool upload_unswizzle_gpu(")
     start = upload.index("        const uint64_t key = mix(0x5B1Cu")

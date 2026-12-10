@@ -61,8 +61,7 @@ struct Info {
 }
 #include "cache_types.inc"
 
-struct { uintptr_t device = 123; uint32_t denorm_preserve_widths = 7, denorm_flush_widths = 7; } dev;
-std::vector<uint32_t> strip_float_controls(const std::vector<uint32_t>&, uint32_t, uint32_t) { return {}; }   // (every mode here)
+struct { uintptr_t device = 123; } dev;
 // the made-up driver: a module's handle says which code it was made of (the SPIR-V's second word) and how long it was
 unsigned created = 0, destroyed = 0;
 std::map<VkShaderModule, std::pair<uint32_t, size_t>> made_of;
@@ -91,9 +90,19 @@ void disk_init() {}
 void logf(const char*, ...) {}
 bool whole_variants = false;   // (RX_VK_LOAD_ALL_VARIANTS=1: the way before)
 bool env_on(const char* name) { return !std::strcmp(name, "RX_VK_LOAD_ALL_VARIANTS") && whole_variants; }
+// (ray tracing's hooks in program_cache_save and _read, vk_rt.h: ray tracing off here, so neither patches a module)
+namespace rt {
+enum : int { kAO = 1, kShadow = 2, kGI = 4, kRefl = 8 };
+inline int mode() { return 0; }
+inline bool on() { return false; }
+template <class P, class S> inline void scene_program_translated(const P&, const S&) {}   // (the ray tracing scene's capture: off here)
+inline bool gi_patch_fragment(std::vector<uint32_t>&) { return false; }
+inline uint32_t refl_patch_fragment(std::vector<uint32_t>&, bool) { return 0; }
+}
 bool disk_on = true, disk_listing = true;
 FILE* disk_in = nullptr;
 FILE* disk_out = nullptr;
+bool disk_write_failed = false;   // (a record that could not be written stops the saves: no write fails here)
 FILE* disk_idx = nullptr;
 std::mutex disk_mu;
 std::unordered_map<uint64_t, std::vector<DiskRecord>> disk_records;
@@ -105,6 +114,16 @@ std::atomic<int64_t> st_cache_hits{0};
 bool disk_zstd = false;
 constexpr size_t kZstdHead = 20;
 constexpr uint32_t kCompressedKind = 16;
+// (the shader store, gpu/vk/spirv_pack.h, as vk_progcache.cpp has it: on when the runner names a folder for it, a second
+// argument. Each stage's SPIR-V is then a reference to it, and every read takes it from there)
+#define SPIRV_PACK_NO_ZSTD   // (the store keeps its blobs as they are here: tests/spirv_pack_test.cpp has zstd's)
+#include "../gpu/vk/spirv_pack.h"
+// (never destroyed, as vk_progcache.cpp's: destroyed at exit, after the main thread's read handle, it would close that handle
+// a second time)
+spirv_pack::Store* store = new spirv_pack::Store;
+bool store_on = false;
+constexpr uint64_t kStoreWords = 1ull << 63;
+constexpr int64_t kInStore = 1ll << 62;
 extern "C" {
 size_t ZSTD_compressBound(size_t n) { return n + 64; }
 size_t ZSTD_compress(void*, size_t, const void*, size_t, int) { return (size_t)-1; }
@@ -173,8 +192,13 @@ static Program* pick(std::vector<std::unique_ptr<Program>>& variants, uint8_t bo
     return nullptr;
 }
 int main(int argc, char** argv) {
-    CHECK(argc == 2);
+    CHECK(argc == 2 || argc == 3);
     whole_variants = !std::strcmp(argv[1], "whole");
+    if (argc == 3) {
+        CHECK(store->open(argv[2]));
+        store_on = true;
+    }
+    // (with the store, the code is read from it and not from the file: bytes_read counts the file's reads alone)
     disk_in = disk_out = std::tmpfile();
     CHECK(disk_in);
     // key 7: twelve variants. Two fit a texture of type 4 (the first of them in the file is the one taken); one has a head past
@@ -200,9 +224,11 @@ int main(int argc, char** argv) {
         CHECK(st.info.texture_descriptors.size() == 2 && st.info.image_descriptors.size() == 1);
         CHECK(st.info.handle_programs.size() == 1 && st.info.handle_programs[0] == (std::vector<uint32_t>{mark, 2, 3}));
         CHECK(st.c1 == (std::vector<uint8_t>{(uint8_t)mark, (uint8_t)(mark + 1)}));
+        // (a whole read's stage code: a place in the store, marked so, with the store; else a place in the file)
+        CHECK(!whole_variants || (st.code_words == kWords && ((st.code_at & kInStore) != 0) == store_on));
     }
     if (whole_variants) {
-        CHECK(load_modules == 11 && load_bytes > 11 * kWords * 4);
+        CHECK(load_modules == 11 && (store_on || load_bytes > 11 * kWords * 4));
     } else {
         // no code read: the long-headed variant alone is read whole (and made), the others by their head and descriptors
         // (and the record cut short is read once more, whole, to be refused as before)
@@ -243,7 +269,7 @@ int main(int argc, char** argv) {
     if (!whole_variants) {
         // six different variants were taken (types 4, 1, 11, 9, 3, and 4 and 1 again): five modules made after the load, one each
         CHECK(created == load_modules + 5);
-        CHECK(bytes_read - load_bytes - busy_bytes == 5 * kWords * 4);
+        CHECK(bytes_read - load_bytes - busy_bytes == (store_on ? 0 : 5 * kWords * 4));
     }
     // a key that is not a compute program's, and a compute key borrowed whole (the prepare's): as before, either way
     {
@@ -282,8 +308,11 @@ int main(int argc, char** argv) {
         CHECK(cut);
         std::FILE* was = disk_in;
         disk_in = cut;   // (an empty file in its place)
+        const std::string folder = store->folder();
+        if (store_on) store->close();   // (and the store gone: its code is there)
         CHECK(!program_cache_complete(*v[0]) && v[0]->failed && !v[0]->stages[0].module);
         CHECK(!program_cache_complete(*v[0]));
+        if (store_on) CHECK(store->open(folder));
         disk_in = was;
         std::fclose(cut);
     }

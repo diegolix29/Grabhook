@@ -1,16 +1,15 @@
-// (hookshot) AMD FSR 3.1's inputs (vk_fsr3_inputs.cpp): everything FSR 3.1's upscaler (vk_fsr3.h) and its frame
+// (longshot) AMD FSR 3.1's inputs (vk_fsr3_inputs.cpp): everything FSR 3.1's upscaler (vk_fsr3.h) and its frame
 // interpolation (vk_fsr3fi.h) are given besides the picture, in one place, so they can move onto the renderer's shared
-// temporal inputs (#1008) by changing this file alone.
+// temporal inputs by changing this file alone.
 //
-// What comes from #841 (NVIDIA DLSS's own inputs, now vk_temporal.cpp: the frame chain DLSS and FSR 4 share) and what does
-// not yet:
-//  - the camera jitter: #841's, the one jitter in the game (nx2/oot_jitter.py, host/rx_backend.c hos_dlss_jitter_clip),
+// What comes from the frame chain DLSS and FSR 4 share (vk_temporal.cpp) and what does not yet:
+//  - the camera jitter: the chain's, the one jitter in the game (the hook sites jitter.view*, host/rx_backend.c hos_dlss_jitter_clip),
 //    switched on for FSR by jitter_size() as vk_temporal.cpp's temporal_jitter_size switches it on for DLSS and FSR 4, and
 //    read back here from the camera's uniform buffer as vk_temporal.cpp reads it;
 //  - the camera: the same uniform buffer and the same checks as vk_temporal.cpp's temporal_note_scene_draw; the near plane and the
 //    field of view are read from its projection (fsr3_math.h), so nothing in the game is hooked for them;
-//  - the motion: the camera's, from the scene depth with dlss_prep.comp's math (shaders/fsr3_prep.comp). #841's actor motion
-//    (the skinned draws drawn again with last frame's bones) is in vk_temporal.cpp, in every build since: FSR 3.1's
+//  - the motion: the camera's, from the scene depth with dlss_prep.comp's math (shaders/fsr3_prep.comp). The actor motion
+//    (the skinned draws drawn again with last frame's bones) is in vk_temporal.cpp, in every build: FSR 3.1's
 //    upscaler takes it on the chain, and its frame interpolation from the chain's motion copied over this file's
 //    (take_motion), whether an engine draws or not (vk_temporal.h temporal_fg_inputs).
 #pragma once
@@ -44,7 +43,7 @@ struct Frame {
 bool wanted();
 
 /// Matching scene/network formats for the independent input path. RGBA16F is limited to
-/// opt-in Native PsychoV35 frame interpolation; it does not enable the legacy upscaler.
+/// frame interpolation of the RGBA16F scene (settings/options.h scene_rgba16f); it does not enable the legacy upscaler.
 bool scene_format(VkFormat format);
 bool colour_pair(VkFormat input, VkFormat output);
 
@@ -66,7 +65,7 @@ bool prepare(VkCommandBuffer cmd, Texture* in, VkImageView in_view, Frame& out);
 /// (or it is older than the frame before), so a present never interpolates with another frame's depth and motion
 bool take(Frame& out);
 
-/// (hookshot) The temporal chain's motion for this frame (vk_temporal.cpp: an engine's, or temporal_fg_inputs' with none), the
+/// (longshot) The temporal chain's motion for this frame (vk_temporal.cpp: an engine's, or temporal_fg_inputs' with none), the
 /// skinned draws' own in it, copied over the camera's alone that prepare made: the same units (render pixels toward the frame
 /// before, the jitter taken off) from the same camera, so only the actors change. Taken only for the frame prepare made at
 /// this dispatch, at the same size, with a frame before (false otherwise, and the camera's motion stays)
@@ -78,7 +77,7 @@ uint64_t motions_taken();
 void upscaled(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh);
 
 /// The scene's width (axis 0) or height (1) for the host's camera jitter while FSR 3.1's upscaler draws, 0 otherwise or
-/// with RX_VK_FSR_JITTER=0; axis 2: the jitter sequence's length (dlss_jitter_phases). vk_replay.cpp's rx_option gives
+/// with RX_VK_FSR_JITTER=0; axis 2: the jitter sequence's length (dlss_jitter_phases). vk_replay.cpp's renderer_status gives
 /// the host this or vk_temporal.cpp's temporal_jitter_size, whichever upscaler draws
 uint32_t jitter_size(int axis);
 MkwVkJitter jitter_sample();

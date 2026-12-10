@@ -21,6 +21,9 @@ FIXTURE = r"""
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "/* ROOT */host/game_settings.h"
+/* No game: the start's snapshot is none, so HOS_SETTING_START gives its default */
+const LsSettings *game_settings_at_start(void) { return NULL; }
 typedef struct rec_node { uint64_t ctl; struct rec_node *next; } rec_node;
 static rec_node *slots[1], **rec_buckets = slots;
 enum { REC_BUCKETS = 1, SWEEP_EVERY = 1024 };
@@ -35,6 +38,8 @@ static size_t sweep_overwritten_copies(void) { return debug_sweep ? 3 : 0; }
 #define hos_log_at(level, ...) hos_log(__VA_ARGS__)
 static void AcquireSRWLockExclusive(int *lock) { if ((*lock)++) abort(); }
 static void ReleaseSRWLockExclusive(int *lock) { if (--*lock) abort(); }
+static int drains;
+static void copy_unlock_let_go(void) { drains++; ReleaseSRWLockExclusive(&copy_lock); }   /* (no let-go copies' serials here) */
 static int hos_vcore_away(void) {
     if (copy_lock) abort();
     int held = core;
@@ -61,6 +66,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i <= limit; i++) {
         publish(&node, &node);
         if (core != atoi(argv[1]) || copy_lock) return 2;
+        if (drains != i) return 4;   /* (copy_lock let go through copy_unlock_let_go: the let-go copies counted down) */
         if (i < limit && (away_calls || back_calls)) return 3;
     }
     return ncopies != (size_t)limit || away_calls != 1 || back_calls != atoi(argv[1]);
@@ -77,7 +83,7 @@ def main():
     publish = between(func, "    AcquireSRWLockExclusive(&copy_lock);", "    if (watch_draw_cmd")
     with tempfile.TemporaryDirectory() as tmp:
         c, exe = Path(tmp) / "fixture.c", Path(tmp) / "fixture.exe"
-        c.write_text(FIXTURE.replace("/* PUBLISH */", publish))
+        c.write_text(FIXTURE.replace("/* PUBLISH */", publish).replace("/* ROOT */", f"{ROOT.as_posix()}/"))
         subprocess.run([args.cc, "-std=gnu11", str(c), "-o", str(exe)], check=True)
         for held, sweep in ((1, 0), (0, 0), (1, 1), (0, 1)):
             with subprocess.Popen([str(exe), str(held), str(sweep)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
