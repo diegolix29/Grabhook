@@ -52,6 +52,15 @@ pub fn action(live: i32) -> (i32, bool) {
     }
 }
 
+/// Record a cancellation handled by a pause editor while the game pad was held.
+pub fn pause_cancel() {
+    #[cfg(not(feature = "fake"))]
+    // SAFETY: the recorder guards its own state and takes no pointers.
+    unsafe {
+        crate::ffi::hos_input_movie_pause_cancel();
+    }
+}
+
 /// The action the game took at Link's update, for a recording (0 none).
 pub fn action_taken(action: i32) {
     #[cfg(not(feature = "fake"))]
@@ -63,21 +72,51 @@ pub fn action_taken(action: i32) {
     let _ = action;
 }
 
-/// Link's position after his update, recorded as a mark or held to the recording's: where to put him back, when a
-/// replay asks for it.
+/// Link's position, facing (radians, `atan2` of his facing's x and z; `None` when not read) and velocity after his
+/// update, recorded as a mark or held to the recording's: where to put him, and how, when a replay asks for it.
 #[must_use]
-pub fn link(pos: [f32; 3]) -> Option<[f32; 3]> {
+pub fn link(pos: [f32; 3], face: Option<f32>, vel: Option<[f32; 3]>) -> Option<Put> {
     #[cfg(not(feature = "fake"))]
     {
         let mut to = [0f32; 3];
-        // SAFETY: both point at three floats of ours.
-        (unsafe { crate::ffi::hos_input_movie_link(pos.as_ptr(), to.as_mut_ptr()) } != 0).then_some(to)
+        let mut to_face = f32::NAN;
+        let mut to_vel = [0f32; 3];
+        let mut exact = 0;
+        // SAFETY: pos, vel (or null), to and to_vel point at three floats of ours, to_face and exact at one.
+        let put = unsafe {
+            crate::ffi::hos_input_movie_link(
+                pos.as_ptr(),
+                face.unwrap_or(f32::NAN),
+                vel.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+                to.as_mut_ptr(),
+                &raw mut to_face,
+                to_vel.as_mut_ptr(),
+                &raw mut exact,
+            )
+        };
+        (put != 0).then_some(Put {
+            to,
+            face: to_face.is_finite().then_some(to_face),
+            vel: (exact != 0).then_some(to_vel),
+        })
     }
     #[cfg(feature = "fake")]
     {
-        let _ = pos;
+        let _ = (pos, face, vel);
         None
     }
+}
+
+/// Where a replay puts Link ([`link`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Put {
+    /// His position.
+    pub to: [f32; 3],
+    /// His facing, radians, when he is turned too.
+    pub face: Option<f32>,
+    /// Follow: his velocity, metres a second, set with an exact set of his position (the actor's own direct set);
+    /// `None`: Verify, his controller's move.
+    pub vel: Option<[f32; 3]>,
 }
 
 /// The game clock in 60ths of a second while a recording is recorded or played (decisions by time then fall on the
@@ -118,12 +157,12 @@ pub fn menu(screen: u64, choice: &MenuChoice) {
 
 /// The next of a playing recording's menu choices for this screen at this frame; answer each with [`menu_done`].
 #[must_use]
-pub fn menu_take(screen: u64) -> Option<MenuChoice> {
+pub fn menu_take(screen: u64, pause: bool) -> Option<MenuChoice> {
     #[cfg(not(feature = "fake"))]
     {
         let mut m = crate::ffi::MovieMenu { f: 0, kind: 0, used: 0, screen: 0, button: 0, key: [0; 64] };
         // SAFETY: m is ours; the host fills it.
-        if unsafe { crate::ffi::hos_input_movie_menu_take(screen, &raw mut m) } == 0 {
+        if unsafe { crate::ffi::hos_input_movie_menu_take(screen, i32::from(pause), &raw mut m) } == 0 {
             return None;
         }
         m.key[63] = 0;
@@ -136,7 +175,7 @@ pub fn menu_take(screen: u64) -> Option<MenuChoice> {
     }
     #[cfg(feature = "fake")]
     {
-        crate::fake::movie_menu_take(screen)
+        crate::fake::movie_menu_take(screen, pause)
     }
 }
 

@@ -1,4 +1,5 @@
-// (longshot) Native matrix multiplies: the game's networks (the movie upscaler, the gameplay TAAU) are HMMA.16816.F16
+// (longshot) Native matrix multiplies: the game's networks (the movie upscaler, the 75% spatial gameplay network
+// preceded by SMAA, and the 100% gameplay pass) are HMMA.16816.F16
 // programs, which the shuffle expansion in lower_to_maxwell.h runs at a fraction of the speed. With
 // VK_KHR_cooperative_matrix offering 16x8x16 f16 on the subgroup, HMMA lowers to HMMA_nx2 and the SPIR-V back end
 // emits one OpCooperativeMatrixMulAddKHR, moving each lane's fragment registers in and out of its elements.
@@ -766,7 +767,7 @@ void software_multiplies(const char* why) {
 }
 /// (longshot, mma_layout.h global_table_loop) Intel's Mesa driver only for now (Mesa inlines DontInline; Windows not tried); env is
 /// the global_table_loop setting as RX_VK_GM_LOOP's text, 0 or 1 over the default. A table indexed by the loop's counter needs dynamic indexing of storage buffer arrays
-/// (tests/test_global_table_loop.py)
+/// (gpu/vk/tests/shader/global_table_loop.cpp)
 bool table_loop_wanted(VkDriverId driver, bool dynamic_indexing, const char* env) {
     return (env ? !env_value_off(env) : driver == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA) && dynamic_indexing;
 }
@@ -815,7 +816,7 @@ void wmma16_init() {
          mma_wmma16_fused ? "fused" : "unfused", mma_wmma16_fast ? "fast K=16" : "exact K=8");
 }
 /// (longshot, mma_layout.h graphics_table_loads) 1 by default, RX_VK_GP_TABLE's 0, 1 or 2 over it (anything else 0); 0 where the
-/// table cannot hold the pools: the guest's memory not imported, or no device addresses (tests/test_mesh_fallback_pages.py)
+/// table cannot hold the pools: the guest's memory not imported, or no device addresses (gpu/vk/tests/recompiler/mesh_fallback_pages.cpp)
 int table_loads_wanted(const char* env, bool host_import, bool device_addresses) {
     int v = env ? std::atoi(env) : 1;
     if (v != 1 && v != 2) v = 0;
@@ -823,7 +824,7 @@ int table_loads_wanted(const char* env, bool host_import, bool device_addresses)
 }
 /// (longshot, mma_layout.h mesh_fallback_shared_warp) the policy's default (device_policy.h mesh_shared_warp: Mesa's Intel
 /// driver, and AMD's Windows driver on GPUs whose compute stages run only wider than 32 lanes, GCN); env is RX_VK_MESH_SHARED_WARP, unset or empty the
-/// default, an off word off, anything else on (tests/test_mesh_fallback_shared_warp.py, tests/test_gcn_mesh_shared_warp.py)
+/// default, an off word off, anything else on (gpu/vk/tests/recompiler/mesh_fallback_shared_warp.cpp, gpu/vk/tests/device/gcn_mesh_shared_warp.cpp)
 bool shared_warp_wanted(bool by_policy, const char* env) {
     return env && *env ? !env_value_off(env) : by_policy;
 }
@@ -885,7 +886,15 @@ void coopmat_init() {
     // (dev.features.robustBufferAccess: on exactly when robustBufferAccess2 is, vk_main.cpp create_device)
     Shader::Backend::SPIRV::fetch_bounds_buffers = dev.policy.fetch_bounds && !dev.features.robustBufferAccess;
     Shader::Backend::SPIRV::nan_bits = dev.policy.nan_bits;
-    Shader::Backend::SPIRV::mesh_fallback_strict_fmul = dev.policy.mesh_fallback_strict_fmul;
+    // (the fallback's strict multiplies only where a fallback runs. The flag is in the program cache's stamp, and a changed stamp
+    // throws the whole cache away, every program's and not only the fallback's: so a device where no fallback runs keeps the
+    // cache it had on NVIDIA, LLPC and Intel's Windows driver. The one it changes there is an RDNA 2 card on AMD's older Windows
+    // compiler with no fallback running (Mesh shaders on Native, Navi 24, the integrated GPUs), whose stamp had the bit before
+    // this gate: its cache is made once again. The ray-traced scene capture's fallback stages on such a device keep the plain
+    // multiply: they draw nothing a colour pass tests EQUAL against)
+    Shader::Backend::SPIRV::mesh_fallback_strict_fmul = dev.policy.mesh_fallback_strict_fmul && (dev.mesh_fallback || dev.task_mesh_fallback);
+    if (Shader::Backend::SPIRV::mesh_fallback_strict_fmul)
+        logf("vk: the mesh fallback's NoContraction multiplies as fma(a, b, -0.0) (mesh_strict_fmul Off: OpFMul)");
     // (longshot) RX_VK_MMA_SOFTWARE=1: HMMA_nx2 in a shader function on subgroup shuffles, no cooperative matrices
     // (emit_spirv_warp.cpp, from Lichii): the lowering still gives HMMA_nx2 (dev.native_mma)
     if (const char* sw = std::getenv("RX_VK_MMA_SOFTWARE"); sw && std::atoi(sw)) {

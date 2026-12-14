@@ -17,7 +17,7 @@ struct Found {
     json: PathBuf,
     /// Its crate's name in Rust, `sysmod_<name>` with `_` for `-`; `None` for declarations alone.
     krate: Option<String>,
-    /// Its `src/hooks.rs` has `ENGINE_CALLBACKS` (engine callbacks on its outcome sites).
+    /// Its `src/hooks.rs` has `ENGINE_CALLBACKS` (callbacks installed at startup).
     engine: bool,
 }
 
@@ -147,8 +147,12 @@ fn render_reshade(packs: &[ReShade]) -> String {
 fn read(folder: &Path, name: String, at: &str, json: PathBuf) -> Found {
     let cargo = folder.join("Cargo.toml");
     let hooks = folder.join("src/hooks.rs");
+    // (only the files there: cargo runs a build script again each time a file it names is missing, and the walk of
+    // game/mods above (its rerun-if-changed) sees one added)
     for f in [&cargo, &folder.join("mod.toml"), &hooks] {
-        println!("cargo::rerun-if-changed={}", f.display());
+        if f.exists() {
+            println!("cargo::rerun-if-changed={}", f.display());
+        }
     }
     let package = format!("sysmod-{name}");
     let krate = cargo.is_file().then(|| {
@@ -210,7 +214,7 @@ fn render(found: &[Found]) -> String {
         .collect();
     let _ = writeln!(
         o,
-        "/// The built-in mods' engine callbacks on their outcome sites (each crate's `hooks::ENGINE_CALLBACKS`).\n\
+        "/// The built-in mods' engine callbacks (each crate's `hooks::ENGINE_CALLBACKS`).\n\
          pub static NATIVE_ENGINE: [&[(&str, game_sites::SiteFn)]; {}] = [{}];",
         engine.len(),
         engine.join(", ")

@@ -20,6 +20,7 @@
 //!   sources/<hash>/                a release's carried tree, unpacked (crate::sources), its tools linked in
 //!   tools/<name>-<hash>/           each carried tool once, for every release that carries it
 //!   runtimes/                      the upscalers' vendor files, by their SHA-256 (crate::runtimes)
+//!   re/<build>-<n>/                `mod re index`'s code indexes of the player's game (re-index crate), and `current`
 //!   mods/                          the mod store (game/crates/mod-store): sources' mods, fetched again when cleared
 //!     blobs/<h[..2]>/<sha256>        each file once, by its SHA-256 (the blobstore crate)
 //!     versions/<id>/<version>.json   one record per installed version: its files' paths and blobs, source, hash
@@ -81,7 +82,7 @@ pub(crate) fn cache_root_for<S: Into<std::ffi::OsString>>(windows: bool, get: im
 /// `\\server\share\...` for `\\?\UNC\server\share\...`; and paths requiring verbatim semantics as given. clang finds no header beside a source
 /// nor in an include folder spelt `\\?\...`, so a cache given so (a launcher's chosen folder, canonicalized) failed every
 /// compile of the sources unpacked in it.
-fn plain(p: PathBuf) -> PathBuf {
+pub(crate) fn plain(p: PathBuf) -> PathBuf {
     let Some(s) = p.to_str() else { return p };
     let Some(rest) = s.strip_prefix(r"\\?\") else { return p };
     let candidate = if let Some(unc) = rest.strip_prefix(r"UNC\") {

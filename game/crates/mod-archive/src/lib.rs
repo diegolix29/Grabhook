@@ -29,7 +29,8 @@
 //! - an entry, or all of them together, unpacks to more than the limits, or an entry larger than `ratio_floor`
 //!   unpacks to more than `max_ratio` times its compressed size;
 //! - an entry is an archive itself, by its name (.zip, .lsmod, .7z, .rar, .tar and its compressed forms, .jar, .cab)
-//!   or, when it is unpacked, by its first bytes (zip, 7z, RAR, tar).
+//!   or, when it is unpacked, by its first bytes (zip, 7z, RAR, tar); but a mod's package where the limits take one
+//!   (`mod_pack`: a .lsmodpack's `mods/*.lsmod`; `packages`: any `.lsmod`, a download that ships one).
 //!
 //! An entry's bytes are never more than its central header's size, and their CRC-32 is checked (as miniz did).
 //!
@@ -110,6 +111,11 @@ pub const RATIO_FLOOR: u64 = 1 << 20;
 pub struct Limits {
     /// Entries in the central directory, folders included.
     pub max_entries: u32,
+    /// Only for a local .lsmodpack. A direct mods/*.lsmod member is read as another, ordinary archive.
+    pub mod_pack: bool,
+    /// An entry named `*.lsmod` anywhere is taken, its bytes not looked at for an archive's: a download that ships a
+    /// mod's package (`hud.zip` holding `hud.lsmod` and a readme), the package read on its own later.
+    pub packages: bool,
     /// Bytes all entries unpack to together.
     pub max_total: u64,
     /// Bytes one entry unpacks to.
@@ -126,6 +132,8 @@ impl Default for Limits {
     fn default() -> Limits {
         Limits {
             max_entries: MAX_ENTRIES,
+            mod_pack: false,
+            packages: false,
             max_total: MAX_TOTAL,
             max_entry: MAX_ENTRY,
             max_ratio: MAX_RATIO,
@@ -638,7 +646,8 @@ impl Archive {
         self.manifest.is_some()
     }
 
-    /// Whether it has no manifest and a folder named romfs or exefs (any case) among the first four parts of a path:
+    /// Whether it has no manifest and a folder named romfs, romfslite, romfs_ext or exefs (any case) among the first
+    /// four parts of a path:
     /// an emulator mod's layout (docs/dev/reference/mods.md).
     #[must_use]
     pub fn is_emulator_mod(&self) -> bool {
@@ -650,7 +659,7 @@ impl Archive {
             parts.iter().take(4).enumerate().any(|(depth, p)| {
                 // (a folder: a part with more after it, or a folder entry's last part)
                 let folder = depth + 1 < parts.len() || e.folder;
-                folder && (*p == "romfs" || *p == "exefs")
+                folder && matches!(*p, "romfs" | "romfslite" | "romfs_ext" | "exefs")
             })
         })
     }
@@ -667,6 +676,14 @@ impl Archive {
             Ok(())
         })?;
         Ok(out)
+    }
+
+    /// Entry `i`'s bytes (a file), unpacked in order into `write` a part at a time, as [`Self::unpack`] unpacks it:
+    /// never more than its size says, its CRC checked, refused when its first bytes are another archive's. An error
+    /// `write` gives stops it.
+    pub fn extract(&self, i: usize, write: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> Result<(), ArchiveError> {
+        let e = self.entries.get(i).filter(|e| !e.folder).ok_or(ArchiveError::NoSuchFile)?;
+        zip::extract(&self.src, self.length, e, write)
     }
 
     /// The SHA-256 of the archive's bytes, as 64 lower-case hex digits.
@@ -1097,6 +1114,12 @@ mod tests {
         assert_eq!(refusal(&[file("A.txt", b"x"), file("a.TXT", b"y")]), "archive.two_named");
         assert_eq!(refusal(&[file("a", b"x"), file("A/b", b"y")]), "archive.file_and_folder");
         assert_eq!(refusal(&[file("inner.lsmod", b"x")]), "archive.nested");
+        // (a package in a download: taken where the limits say so, its zip bytes too; another archive still not)
+        let lim = Limits { packages: true, ..Limits::default() };
+        let a = Archive::open_memory(zip(&[file("hud/hud.LSMOD", b"PK\x03\x04 and more")], b""), Some(&lim)).unwrap();
+        assert_eq!(a.read(0, 100).unwrap(), b"PK\x03\x04 and more");
+        let inner = zip(&[file("inner.zip", b"x")], b"");
+        assert_eq!(Archive::open_memory(inner, Some(&lim)).unwrap_err().code(), "archive.nested");
         let mut enc = file("a", b"x");
         enc.flags = 1;
         assert_eq!(refusal(&[enc]), "archive.encrypted");

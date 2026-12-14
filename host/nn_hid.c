@@ -41,6 +41,8 @@
 #include "../gpu/vk/vk_api.h"   /* (the controls' names: HOS_SW_*, HOS_PAD_*) */
 #include "hos_motion.h"
 #include "hold_toggle.h"
+#include "stick_filter.h"   /* (stick_max, hos_filter_stick) */
+#include "kmap_down.h"
 #include "input_movie.h"   /* (MoviePad, MovieMotion: input recordings) */
 _Static_assert(sizeof(HosMotionState) == sizeof(((MovieMotion *)0)->v), "a motion reading is 18 floats in a recording");
 #include "hos_atomic_file.h"   /* (the sensitivity is written whole or not at all) */
@@ -420,10 +422,6 @@ static int mouse_stick(int32_t *rx, int32_t *ry, int pointing) {
     return 1;
 }
 
-/* A bound key is down: Enter held with Alt is no button (Alt+Enter is fullscreen, host/display.c and
-   host/posix/display_sdl.c). tests/test_alt_enter.py */
-static int kmap_down(int vk, int (*down)(int)) { return down(vk) && !(vk == VK_RETURN && down(VK_MENU)); }
-
 static int game_in_front(void) {
     DWORD pid = 0;
     HWND w = GetForegroundWindow();
@@ -666,11 +664,6 @@ static void host_taps(void) {
     if (text[0]) parse_presses(text, script_elapsed_ms(hos_now_ns()), 2);
 }
 
-static void stick_max(int32_t stick[4], const int32_t v[4]) {
-    for (int i = 0; i < 4; i++)
-        if ((v[i] < 0 ? -v[i] : v[i]) > (stick[i] < 0 ? -stick[i] : stick[i])) stick[i] = v[i];
-}
-
 /* ---- (longshot) the controls: the gamepad inputs (by position, HOS_PAD_*) and the keys (Windows key codes) that press
    each control (HOS_SW_*, then HOS_KEY_*). They are the game's (game/crates/binds, longshot-game's binds): it loads them
    from the settings, changes them (the Insert menu's Controls page, Sprint's row, the Layout preset) and saves them.
@@ -745,17 +738,6 @@ static volatile LONG pad_raw_now;   /* the gamepads' inputs at the last read, 1 
 static uint64_t pad_after_menu;     /* (the pads' inputs the Insert menu had, 1 << HOS_PAD_*: each waits until let go) */
 static uint64_t pad_raw_game;       /* (pads_read: the last read's inputs without the menu's Back+Start chord) */
 uint32_t hos_pad_raw(void) { return (uint32_t)pad_raw_now; }
-
-/* Apply the Insert menu's Stick dead zone to each stick as a pair, for XInput and SDL.
-   Keep both components outside the circle so the filter does not snap toward an axis. */
-void hos_filter_stick(int16_t x, int16_t y, int zone, int32_t out[2]) {
-    static const int32_t cut[6] = {7849, 1638, 3277, 4915, 6553, 9830};
-    const int32_t a = x < -32767 ? -32767 : x, b = y < -32767 ? -32767 : y;
-    const int32_t t = cut[(unsigned)zone < 6 ? zone : 0];
-    const int active = a * a + b * b > t * t;   /* both components are clamped, so the sum fits in int32_t */
-    out[0] = active ? a : 0;
-    out[1] = active ? b : 0;
-}
 
 /* Apply the Insert menu's Stick range to a pad's two sticks (left x, y, right x, y), for XInput and SDL, once, after the
    dead zone: percent of the pad's own range at which a stick counts as fully tilted, 70 to 100 (100, the default: as the
@@ -851,7 +833,7 @@ static int xinput_poll(int64_t now, uint64_t *out_raw, int32_t s[4]) {
         if (xs.Gamepad.bRightTrigger > 64) raw |= 1ULL << HOS_PAD_RTRIGGER;
         const int16_t thumb[4] = {xs.Gamepad.sThumbLX, xs.Gamepad.sThumbLY, xs.Gamepad.sThumbRX, xs.Gamepad.sThumbRY};
         int32_t v[4];
-        const int zone = HOS_SETTING(stick_dead_zone, 0);   /* (the menu's Stick dead zone) */
+        const int zone = HOS_SETTING(stick_dead_zone_percent, 20);   /* (the menu's Stick dead zone, in percent) */
         hos_filter_stick(thumb[0], thumb[1], zone, v);
         hos_filter_stick(thumb[2], thumb[3], zone, v + 2);
         hos_stick_range(HOS_SETTING(stick_range, 100), v);
@@ -930,7 +912,7 @@ static void xinput_read(int64_t now, uint64_t *raw, int32_t s[4], int *pads) {
    and its SDL3 opens them but reads them at rest whichever way it asks (XInput, Windows.Gaming.Input, GameInput), so
    nothing pressed reached the game (#3399: an MSI Claw 8 EX; an Xbox pad the same). The game, in front, gets XInput's
    presses, so pads_read reads XInput beside SDL while it is on. Through its API set, loaded once: a Windows without it is
-   never in Xbox mode. On pads_read's thread, as its own statics. tests/test_xinput_xbox_mode.py */
+   never in Xbox mode. On pads_read's thread, as its own statics. host/tests/input/xinput_xbox_mode.c */
 typedef int(WINAPI *XboxModeFn)(void);
 #define XBOX_MODE_ASK_NS 1000000000LL
 static int xbox_mode_on(int64_t now) {
@@ -990,6 +972,8 @@ static uint64_t pad_left_stick_way(int32_t x, int32_t y, uint64_t held) {
     return 1ULL << (ax > ay ? (x > 0 ? HOS_PAD_LS_RIGHT : HOS_PAD_LS_LEFT) : (y > 0 ? HOS_PAD_LS_UP : HOS_PAD_LS_DOWN));
 }
 
+static void ff_pad_poll(uint64_t raw);   /* (Fast-forward toggle's pad presses, below hos_fast_forward_held's latch) */
+
 static void pads_read(uint64_t *buttons, int32_t stick[4], int *deck_builtin_input) {
     static int64_t next_read;
     static uint64_t cached_buttons;
@@ -1034,6 +1018,7 @@ static void pads_read(uint64_t *buttons, int32_t stick[4], int *deck_builtin_inp
     /* (while the ocarina waits for a note and the stick plays them: the stick is the notes', not the camera's) */
     if (oc_consumed_pads & HOS_PAD_RS_MASK) s[2] = s[3] = 0;
     InterlockedExchange(&pad_raw_now, (LONG)raw);
+    ff_pad_poll(raw);   /* (a trigger going down at this poll is a press of Fast-forward toggle's) */
     __atomic_store_n(&pad_count_now, (LONG)controlled, __ATOMIC_RELEASE);
     /* Back and Start together open the Insert menu (gpu/vk/settings/, for pads whose Home button the system
        keeps): they reach the game only one at a time */
@@ -1055,21 +1040,118 @@ static int pads_in_background(const char *env, int menu) {
     return env ? !env_value_off(env) : menu != 0;
 }
 
+/* Fast-forward toggle's latch (gameplay's Fast-forward toggle row, on with any trigger): a press of the trigger turns
+   fast-forward on, the next one turns it off. It is driven by the trigger's own presses as they come, not by sampling
+   it at a present, so a tap within one long frame still counts and a focus lost and won back between two presents
+   still clears it. ff_events is one word so the present that reads it knows which came last: its high half counts the
+   game window's focus losses (host/display.c's WM_KILLFOCUS, host/posix/display_sdl.c's focus-lost event), its low
+   half the presses since the last one, with the trigger they were made for (FF_FOR) and how many times that changed
+   (FF_ERA): the present counts only those for its trigger, so a press made just before another trigger is chosen
+   never counts for it, and one made just after does. A press is F3's first key-down in the game window (WM_KEYDOWN, SDL's key-down:
+   never a held key's repeats) or, for ZL, ZR and ZL + ZR, the poll of the pads where the trigger goes down (both, for
+   ZL + ZR: ff_pad_poll, from pads_read), so a key or trigger held through a clear or across a focus regained is no
+   press. One counts only while it is gameplay's: the toggle on with that trigger chosen, Enable cheats on, neither the
+   menu nor a mod holding input, and the trigger the game's (the Keyboard row for F3; for a pad, the hold's own masks
+   and the pads read at all, so behind another window only with Controller in background).
+   host/tests/input/fast_forward_toggle.c */
+static uint64_t ff_events;
+#define FF_COUNT(low) ((low) & 0xFFFFFFu)    /* (the presses: parity is all the present reads) */
+#define FF_ERA(low) ((low) >> 24 & 0xFu)     /* (the times the trigger changed since the last focus loss, wrapping) */
+#define FF_FOR(low) ((low) >> 28)            /* (the trigger they were made for, 1 to 4) */
+/* A press for trigger t (any thread): counted, or the first for a new trigger, in its new era */
+static void ff_press(uint32_t t) {
+    uint64_t was = __atomic_load_n(&ff_events, __ATOMIC_RELAXED), now;
+    do {
+        const uint32_t low = (uint32_t)was;
+        now = FF_FOR(low) == t ? (was & ~0xFFFFFFull) | FF_COUNT(low + 1)
+                               : (was >> 32 << 32) | t << 28 | ((FF_ERA(low) + 1) & 0xFu) << 24 | 1u;
+    } while (!__atomic_compare_exchange_n(&ff_events, &was, now, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+/* (Fast-forward is one of the cheats (its rows are on Debug's Cheats page, after Movement speed): it works only while
+   Enable cheats is on, as Damage taken; the cheats system mod's setting, game/game.h by key) */
+static int ff_cheats_on(void) { return game_setting_get("debug_tools") != 0; }
+static int ff_toggle_trigger(void) {   /* (the trigger the toggle is on for, 0 none: Off, the row off, or cheats off) */
+    const int mode = HOS_SETTING(fast_forward_trigger, 0);
+    return mode >= 1 && mode <= 4 && HOS_SETTING(fast_forward_toggle, 0) && ff_cheats_on() ? mode : 0;
+}
+void hos_fast_forward_key_down(void) {   /* (F3's first key-down in the game window, the window's thread) */
+    if (ff_toggle_trigger() != 4 || hos_input_held()) return;
+    ff_press(4);
+}
+void hos_fast_forward_focus_lost(void) {   /* (the presses before it are dropped with it) */
+    uint64_t was = __atomic_load_n(&ff_events, __ATOMIC_RELAXED);
+    while (!__atomic_compare_exchange_n(&ff_events, &was, ((was >> 32) + 1) << 32, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    }
+}
+/* A poll of the pads (pads_read, the input thread; raw: 1 << HOS_PAD_*): the chosen trigger going down is a press. Its
+   held state is followed whatever the rows say, so turning the toggle on, or choosing the trigger, with it held is no
+   press: it has to be let go and pressed. So is the first poll after a focus loss (the pads aren't read behind
+   another window without Controller in background: a trigger pressed meanwhile, or held while coming back, is no
+   press) and the first after the menu let go of the input (read_input keeps what was down then from the game until it
+   is let go, as it is here). */
+static void ff_pad_poll(uint64_t raw) {
+    static int was, menu_was;
+    static uint64_t was_want, was_lost;   /* (the inputs was is for, and the focus losses it has seen) */
+    const int mode = ff_toggle_trigger(), pad = HOS_SETTING(fast_forward_trigger, 0), menu = hos_input_held();
+    const uint64_t zl = 1ULL << HOS_PAD_LTRIGGER, zr = 1ULL << HOS_PAD_RTRIGGER;
+    const uint64_t want = pad == 1 ? zl : pad == 2 ? zr : pad == 3 ? zl | zr : 0;
+    const uint64_t lost = __atomic_load_n(&ff_events, __ATOMIC_ACQUIRE) >> 32;
+    raw &= ~(__atomic_load_n(&pad_after_menu, __ATOMIC_RELAXED) | hud_pad_mask());
+    const int held = want && (raw & want) == want;
+    if (want != was_want) was = held, was_want = want;
+    if (lost != was_lost) was = held, was_lost = lost;
+    if (menu_was) was = held;
+    if (held && !was && mode >= 1 && mode <= 3 && !menu) ff_press((uint32_t)mode);
+    was = held, menu_was = menu;
+}
+/* The latch, stepped by the game thread alone, once a present (nn_vi.c, through hos_fast_forward_percent). clear: the
+   trigger can't be the game's now (the menu or a mod holding input, the Keyboard row dropping the keyboard for F3): off,
+   and the presses so far are dropped. Choosing another trigger, or turning the toggle on, turns it off too; the presses
+   since the last present made for this trigger still count (one made at once after the change), those for the one
+   before never do. A focus loss since the last present turns it off too, and only the
+   presses after it count. So it never stays on behind the menu or another window, and a menu closed or a window come
+   back finds it off. */
+static int ff_toggle_on, ff_toggle_for;
+static uint64_t ff_events_seen;
+static int ff_toggle(int trigger, int clear) {
+    static const char *const names[] = {"", "ZL", "ZR", "ZL + ZR", "F3"};
+    const uint64_t now = __atomic_load_n(&ff_events, __ATOMIC_ACQUIRE), seen = ff_events_seen;
+    ff_events_seen = now;
+    const int was_on = ff_toggle_on, was_for = ff_toggle_for, lost = (now >> 32) != (seen >> 32);
+    const int changed = trigger != ff_toggle_for;
+    if (changed) ff_toggle_for = trigger;
+    if (clear || lost || changed) ff_toggle_on = 0;
+    const uint32_t low = (uint32_t)now, low_seen = (uint32_t)seen;
+    const uint32_t presses = clear || FF_FOR(low) != (uint32_t)trigger ? 0
+                             : lost || low >> 24 != low_seen >> 24  ? FF_COUNT(low)
+                                                                    : FF_COUNT(low - low_seen);
+    if (presses & 1) ff_toggle_on = !ff_toggle_on;
+    if (ff_toggle_on != was_on)
+        hos_log("hid: fast-forward %s (toggle, %s%s)", ff_toggle_on ? "on" : "off", names[ff_toggle_on ? trigger : was_for],
+                ff_toggle_on ? "" : clear || changed ? ", cleared" : lost ? ", cleared: the window lost the focus" : "");
+    return ff_toggle_on;
+}
+
 /* Fast-forward trigger/key state (#2800). Defined here, after pads_in_background(), so it can share the same
    background-pad gate as read_input() and motion_counts() without a forward declaration.
    Modes:
-   0 = Off, 1 = ZL, 2 = ZR, 3 = ZL + ZR, 4 = F2 key (VK_F2 = 0x71).
-   Returns 1 while the configured input is held, the menu/mods are not holding
-   input, and the input counts in the current window-focus state. */
+   0 = Off, 1 = ZL, 2 = ZR, 3 = ZL + ZR, 4 = F3 key (VK_F3 = 0x72); any but Off with the Fast-forward toggle row on:
+   ff_toggle's latch.
+   Returns 1 while the configured input is held (or, with the toggle, while the latch is on), the menu/mods are not
+   holding input, and the input counts in the current window-focus state. */
 int hos_fast_forward_held(void) {
-    const int mode = HOS_SETTING(fast_forward_trigger, 0);
+    const int mode = HOS_SETTING(fast_forward_trigger, 0), toggled = ff_toggle_trigger();
+    /* (the toggle: the latch, stepped by the trigger's presses as they came; F3's only while the Keyboard row gives the
+       game the keyboard) */
+    if (toggled) return ff_toggle(toggled, hos_input_held() || (toggled == 4 && !keyboard_counts(0x72)));
+    ff_toggle(0, 1);   /* (no toggle, or cheats off: off, its presses dropped) */
     /* Suppress fast-forward while the menu or a mod owns input (replaces the
-       pre-mod-api rx_option(1, 0) check). */
-    if (mode <= 0 || hos_input_held()) return 0;
+       pre-mod-api rx_option(1, 0) check), and while Enable cheats is off. */
+    if (mode <= 0 || hos_input_held() || !ff_cheats_on()) return 0;
     const int front = game_in_front();
-    /* F2 is a keyboard shortcut, so it only counts while the game window is in
+    /* F3 is a keyboard shortcut, so it only counts while the game window is in
        front (avoid triggering fast-forward from another application). */
-    if (mode == 4) return front && key(0x71);
+    if (mode == 4) return front && key(0x72);
     /* Controller triggers follow the same foreground / Controller-in-background
        gate as read_input(); otherwise pad_raw_now retains stale bits from
        before the window lost focus. */
@@ -1088,7 +1170,7 @@ int hos_fast_forward_held(void) {
     }
 }
 
-/* Effective fast-forward speed multiplier in percent (100 = normal, 150..400 while held). */
+/* Effective fast-forward speed multiplier in percent (100 = normal, 150..400 while held or toggled on). */
 int hos_fast_forward_percent(void) {
     if (!hos_fast_forward_held()) return 100;
     const int pct = HOS_SETTING(fast_forward_speed, 200);
@@ -1097,7 +1179,7 @@ int hos_fast_forward_percent(void) {
 
 /* (longshot) Whether a pad's motion counts: when its buttons do, with the game's window in front, or behind another
    window when the player asked for the pads there. Otherwise GetSixAxisSensorStates hands out the pad at rest, so a
-   gyro moved while the player is in another window does not turn the camera. tests/test_motion_background.py */
+   gyro moved while the player is in another window does not turn the camera. host/tests/input/motion_background.cpp */
 static int motion_counts(int front, const char *env, int menu) {
     return front || pads_in_background(env, menu);
 }
@@ -1166,12 +1248,15 @@ static void mouse_buttons_arm_screen(int captured, int menu, int screen, uint32_
     else mouse_carried = counted;
 }
 static void mouse_buttons_arm(int captured, int menu) { mouse_buttons_arm_screen(captured, menu, 0, 0, 0); }
+/* The pause reorder chord reserves Space even for the HUD shortcut, which normally owns its bindings. */
+static int pause_space_reserved;
 /* whether a control's key is down: a key always (kmap_down: not Enter with Alt), a mouse button only with mouse (after
    mouse_buttons_arm, when it counts) */
 static int bound_down(int i, int mouse) {
     for (int k = 0; k < 2; k++) {
         const int vk = sampled_key(i, k);
         if (vk <= 0) continue;
+        if (vk == 0x20 && pause_space_reserved) continue;
         if (i != HOS_KEY_TOGGLE_HUD &&
             (oc_consumed_keys[vk] || vk == sampled_key(HOS_KEY_TOGGLE_HUD, 0) || vk == sampled_key(HOS_KEY_TOGGLE_HUD, 1)))
             continue;
@@ -1397,8 +1482,10 @@ static void aim_invert(uint64_t buttons, int32_t stick[4]) {
    the mouse, the controllers and scripted input keep their tilt. The host reads the key (readable 0 while the keys are
    not the game's: the menu open, the window behind another one) and hands it over; the mod decides */
 /* *taps: the host's own presses (hos_hid_tap), apart from the rest */
-static void read_input(uint64_t *buttons, uint64_t *taps, int32_t stick[4]) {
+static void read_input(uint64_t *buttons, uint64_t *taps, int32_t stick[4], int *reorder) {
+    static int pause_chord_held;
     *buttons = *taps = 0;
+    *reorder = 0;
     memset(stick, 0, 4 * sizeof *stick);
     item_row_live = item_mouse_live = 0;   /* (set below, where the player's mouse and keys are the game's) */
     sprint_now = 0;
@@ -1479,6 +1566,15 @@ static void read_input(uint64_t *buttons, uint64_t *taps, int32_t stick[4]) {
         mouse_carried = 0;
         game_walk_read(0, 0);   /* (behind: a toggled walk is kept) */
         goto done;
+    }
+    /* Record the held chord so playback can sample it after a skipped frame.
+       Losing Ctrl or keyboard focus ends the chord, but only a physical Space
+       release frees the binding and allows another pickup. */
+    if (pause_space_reserved) {
+        pause_space_reserved = (GetAsyncKeyState(0x20) & 0x8000) != 0;
+        *reorder = pause_chord_held && pause_space_reserved && key(0x11) && game_pause_page_interactive();
+    } else if (key(0x20) && key(0x11) && game_pause_page_interactive()) {
+        pause_space_reserved = *reorder = 1;
     }
     int deck_builtin_input = 0;   /* (longshot) the Deck's built-in controls give gameplay input: its mouse must not */
     uint64_t down = 0;   /* (the pads' buttons and the bound keys down at this read) */
@@ -1593,6 +1689,7 @@ static void read_input(uint64_t *buttons, uint64_t *taps, int32_t stick[4]) {
     stick_max(stick, keys);
     if (keys[0] || keys[1] || keys[2] || keys[3]) player_used();
 done:
+    pause_chord_held = *reorder;
     /* (longshot, mouse_native.c) the keys and the pads are the right stick too: while they turn the camera, its angles are
        the native mouse's new start, so the two do not undo each other. On every way out, behind another window too: there
        the pads alone (Controller in background) turned it, and the native camera put its angles back each frame, so the
@@ -1645,12 +1742,22 @@ static void npad_states(Ctx *c) {
        merge below runs, so neither the player's devices, the script, the bridge nor the toggles reach the game.
        HOS_INPUT_RECORD: a game frame has one pad, its first read's (its later reads are given the same: an input that
        changed between two reads of a frame reached the game's jobs or not as their race went) */
+    int hos_input_movie_active(void);
     int hos_input_movie_begin(MoviePad *given);
     void hos_input_movie_end(const MoviePad *p);
     MoviePad given;
-    const int played = connected && hos_input_movie_begin(&given);
+    /* Decide the source inside the handoff. A live read already merging when playback
+       starts must publish before the first recorded read can touch the menu's edge history.
+       Never hold the movie's own lock across game callbacks. */
+    static SRWLOCK movie_read_lock = SRWLOCK_INIT;
+    static uint64_t movie_word;
+    static int movie_consume_left;
+    static uint64_t stick_way[2];   /* live and recorded hysteresis are independent */
+    if (connected) AcquireSRWLockExclusive(&movie_read_lock);
+    const int movie = connected && hos_input_movie_active();
+    const int played = movie ? hos_input_movie_begin(&given) : MOVIE_MERGE;
     uint64_t axes = 0, flight = 0;   /* (the free camera and flight cheats' inputs, taken from the sticks) */
-    int height = 0;
+    int height = 0, chord = 0;
     if (connected && played) {   /* (a recording given to the game, or a recorded frame's later read: the pads still read for
                                     the Insert menu (hos_pad_raw), not the game's input; behind other windows only as the
                                     player's Controller in background row lets them) */
@@ -1664,20 +1771,25 @@ static void npad_states(Ctx *c) {
         }
     }
     if (connected && !played) {
-        read_input(&buttons, &taps, stick);
+        read_input(&buttons, &taps, stick, &chord);
         const int sprint_enabled = sprint_frame;
         const int synthetic_sprint = buttons >> B_SPRINT & 1;
         buttons &= ~(1ULL << B_SPRINT);
         hos_hid_buttons = buttons;   /* (cheats.c: the cheats' button conditions) */
         stick_witness(buttons, stick);
         const int menu_open = hos_input_held();
+        const int minimap = HOS_SETTING(minimap_button, 0);
+        /* The shortcut owns Down before the latch. A tap must never become a latched hold. */
         const uint64_t enabled = hos_hold_toggles(game_settings()) &
-                                 ~((1ULL << B_PLUS) | (1ULL << B_MINUS));
+                                 ~((1ULL << B_PLUS) | (1ULL << B_MINUS) | (minimap ? 1ULL << B_DOWN : 0));
         const int pads_behind = pads_in_background(getenv("HOS_INPUT_BACKGROUND"), PADS_IN_BACKGROUND_SETTING);
         const int reset = InterlockedExchange(&toggle_reset, 0) || menu_open || (enabled && !(sprint_excluded ? game_in_front() : input_in_front) &&
                           !pads_behind);
         /* Pause/map must release shield/aim before the game's menu reads input. */
         const uint64_t pause = buttons & ~toggles.previous & ((1ULL << B_PLUS) | (1ULL << B_MINUS));
+        /* A change of source cancels a pending Down even when background pads are enabled and the keyboard drops. */
+        const int source = menu_open ? 0 : sprint_excluded ? 3 : input_in_front ? 1 : pads_behind ? 2 : 0;
+        buttons = game_minimap_input(buttons, minimap, HOS_SETTING(minimap, 0), source);
         buttons = hold_toggle_apply(&toggles, buttons, enabled, reset || pause) | taps;
         /* (the item carousel's presses, by the L and R the game is given: a Toggle's second press closes the row in this
            report, with no press in it. After the toggles, so none latches them) */
@@ -1744,6 +1856,7 @@ static void npad_states(Ctx *c) {
        sticks' directions from the axes themselves) */
     /* (what the game is given: recorded here, or the recording's; HOS_INPUT_RECORD / HOS_INPUT_PLAY) */
     uint64_t word = played ? 0 : oc_pad_word(buttons);   /* (while the game waits for a note button, the five are the controls: oc_notes) */
+    const int reorder = played ? given.reorder : chord;
     if (played) {   /* (the frame's pad, with the cheats' inputs as it had them) */
         word = given.bits;
         memcpy(stick, given.stick, sizeof given.stick);
@@ -1751,13 +1864,36 @@ static void npad_states(Ctx *c) {
         __atomic_store_n(&move_stick_held, abs(stick[0]) > 4096 || abs(stick[1]) > 4096, __ATOMIC_RELAXED);
         __atomic_store_n(&free_camera_axes, given.axes, __ATOMIC_RELAXED);
         __atomic_store_n(&free_camera_height, given.height, __ATOMIC_RELAXED);
-    } else if (connected) {
-        const MoviePad pad = {word, {stick[0], stick[1], stick[2], stick[3]}, flight, axes, height};
+    } else if (movie) {
+        const MoviePad pad = {word, {stick[0], stick[1], stick[2], stick[3]}, flight, axes, height, 0, reorder};
         hos_input_movie_end(&pad);   /* (recording: the frame's pad) */
     }
-    if (connected) oc_track(word);   /* (the note buttons of the try, for the songs: game-core's ocarina) */
-    game_menu_input(word);
-    if (connected) __atomic_store_n(&hos_hid_given, word, __ATOMIC_RELAXED);   /* (read as an AtomicU64: host-sys's buttons_given) */
+    if (connected) {
+        oc_track(word);   /* (the note buttons of the try, for the songs: game-core's ocarina) */
+        int consume_left;
+        if (played == MOVIE_REPEAT_PAD) {
+            word = movie_word;
+            consume_left = movie_consume_left;
+        } else {
+            /* Apply the Insert menu's stick thresholds to the actual pad, including movement keys and playback.
+               Only the page receives this direction. The native controller never gets synthetic D-pad bits. */
+            const int playback = played == MOVIE_PLAY_PAD;
+            if (!playback) stick_way[1] = 0;
+            const uint64_t way = pad_left_stick_way(stick[0], stick[1], stick_way[playback]);
+            stick_way[playback] = way;
+            const uint64_t left = way >> HOS_PAD_LS_UP & 1 ? 1ULL << B_UP :
+                                  way >> HOS_PAD_LS_DOWN & 1 ? 1ULL << B_DOWN :
+                                  way >> HOS_PAD_LS_LEFT & 1 ? 1ULL << B_LEFT :
+                                  way >> HOS_PAD_LS_RIGHT & 1 ? 1ULL << B_RIGHT : 0;
+            const GameMenuInput routed = game_menu_input(word, playback, played == MOVIE_PLAY_PAD ? given.pause_cancel : 0,
+                                                         left, reorder);
+            word = routed.buttons;
+            consume_left = routed.consume_left;
+            if (movie) movie_word = word, movie_consume_left = consume_left;
+        }
+        if (consume_left) stick[0] = stick[1] = 0;
+        __atomic_store_n(&hos_hid_given, word, __ATOMIC_RELAXED);   /* (host-sys's buttons_given) */
+    }
     int64_t s = ++sampling;
     for (int i = 0; i < count; i++) {
         uint64_t e = out + (uint64_t)i * STATE_SIZE;
@@ -1767,7 +1903,10 @@ static void npad_states(Ctx *c) {
         memcpy(GP(e + 16), stick, 16);
         G32(e + 32) = connected ? ATTR_CONNECTED : 0;
     }
-    if (connected) input_snapshot_active = 0;
+    if (connected) {
+        input_snapshot_active = 0;
+        ReleaseSRWLockExclusive(&movie_read_lock);
+    }
     RET(count);
 }
 HLE(_ZN2nn3hid13GetNpadStatesEPNS0_16NpadFullKeyStateEiRKj) { npad_states(c); }

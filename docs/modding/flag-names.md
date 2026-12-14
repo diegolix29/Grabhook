@@ -29,12 +29,24 @@ One flag a line, tab-separated, sorted by name; lines starting with `#` are note
 | `enum` | `flags.enumValue` (the value's name), `flags.enumValues` (their order); `flags.get`, `has` and `flagChanged` give the value's hash | a step, such as `"Complete"` |
 | `boolexp` | `flags.evaluate` | a rule over other flags that the game works out when asked; `get` and `has` do not find it |
 | `string` | `flags.text` | a text, such as an equipped item's name |
+| `float` | `flags.getFloat` | a floating-point number in the game's own units |
 | `struct` | — | a group: its members are the names below it (`DungeonInfo.<dungeon>.IsGetMap`) |
-| the others (`float`, the arrays, `vector3`...) | — | kept by the game, not read by the API yet |
+| the others (arrays, `vector3`...) | — | kept by the game, not read by the API yet |
 
 A name the player's game does not have (another build, or a line that is wrong) is refused with `UnknownNameError`.
-`flags.has(name)` tells first, for the kinds `get` reads (bool, int, uint, enum) only: it is false for a boolexp or a
-string the game has, so ask `evaluate` (null when it cannot answer) or `text` for those.
+`flags.has(name)` checks the kinds `get` reads (bool, int, uint, enum). It returns false for floats, strings and
+BoolExps. `flags.exists(name)` checks for any supported kind. `flags.kind(name)` returns `boolean`, `integer`,
+`natural` (uint), `enumeration`, `floatingPoint`, `text` (string) or `boolExp`. For a missing flag or an unsupported
+kind such as an array, `exists` returns false and `kind` returns null. The same applies before the game makes its
+flags, except that a BoolExp is known once the game's list is read.
+
+`getFloat` returns the game's raw value. In [one reported boss rush](https://git.magicbean.dev/MagicBeanDev/Longshot/issues/4017),
+`DreamWorld_BossRushBestTime` held 216000 for 30 minutes, consistent with 120 units per second. The conversion
+for rematches (`DreamWorld_TimeTrial.<foe>.BestTimeFrame`) is unverified. Check the corresponding
+`HaveRecordedTime` switch before displaying a rematch record. See [reading a flag](scripting.md#reading-a-flag).
+
+`flagsChanged`'s `prefix` ([the game's moments](game-events.md#flagschanged)) watches the names of this list beginning
+with it (`"IsGet."`), the bool, int, uint and enum ones the game has.
 
 ## Categories
 
@@ -169,7 +181,7 @@ A name goes in when it hashes to an entry of the game's flag list: the name's Mu
 in name order, with its kind (the `kind` `mod data` gives that hash, in lower case), a category and what is known of
 it; not a name that carries a placement's id. A name found by trying many words against
 many hashes needs more than its hash (one 32-bit match in thousands of tries can be chance): its meaning has to fit
-what the flag holds, or a struct member has to match on its own too. `tests/test_flag_names.py` checks the file's form
+what the flag holds, or a struct member has to match on its own too. `game/crates/modtool/tests/flag_names.rs` checks the file's form
 and that no two names share a hash.
 
 ## Credits

@@ -12,6 +12,7 @@
    wheel for that menu (hos_mouse_game_pointer). */
 #include "hos.h"
 void hos_input_clear_toggles(void);
+void hos_fast_forward_key_down(void), hos_fast_forward_focus_lost(void);   /* (Fast-forward toggle, host/nn_hid.c) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -219,6 +220,10 @@ static void pointer_publish_to(HWND w, POINT at, uint32_t pressed, uint32_t rele
     const int over = valid && WindowFromPoint(screen) == w;
     MkwVkPointer sample = {0};
     sample.x = at.x, sample.y = at.y, sample.width = rc.right, sample.height = rc.bottom;
+    static POINT last_screen;
+    static uint32_t moves;
+    if (valid && (!moves || screen.x != last_screen.x || screen.y != last_screen.y)) last_screen = screen, moves++;
+    sample.moves = moves;
     sample.held = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? HOS_MOUSE_LEFT : 0) |
                   ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) ? HOS_MOUSE_RIGHT : 0) |
                   ((GetAsyncKeyState(VK_MBUTTON) & 0x8000) ? HOS_MOUSE_MIDDLE : 0) |
@@ -972,6 +977,7 @@ static LRESULT CALLBACK wndproc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
            either way, the menu still honours its Insert-shortcut row when it takes them) */
         if (first && (counts || way_out)) hos_vk_note_key_press((unsigned)wp);
         if (first && !counts && !way_out) hos_keyboard_note_dropped();
+        if (first && counts && wp == VK_F3) hos_fast_forward_key_down();   /* (Fast-forward toggle: this window's presses alone) */
         if (wp == VK_ESCAPE && counts) {   /* (it may open the Insert menu too: a capture let go here comes back. Suppressed, it must not let the capture go: nothing would open the menu to give it back) */
             if (!menu_open && !game_menu_open && __atomic_load_n(&mouse_captured, __ATOMIC_RELAXED)) esc_had_capture = 1;
             mouse_capture(w, 0);
@@ -1061,6 +1067,7 @@ static LRESULT CALLBACK wndproc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_KILLFOCUS:
         gm_focus_changed(0);
+        hos_fast_forward_focus_lost();
         /* fall through */
     case WM_CANCELMODE:
         hos_input_clear_toggles();
@@ -1342,7 +1349,8 @@ int hos_display_popouts(const struct MkwUiPopoutAsk *want, uint32_t nwant, MkwVk
         if (p->made && !p->wanted) p->made = 0, sync = 1;   /* (no longer asked: closed by the window's thread) */
         if (!p->made || !p->w || (uint32_t)n >= max) continue;
         MkwVkPopout *g = &got[n++];
-        memset(g, 0, sizeof *g);
+        memset(g, 0, sizeof *g);   /* (size 0, 0: the player cannot resize these, frameless WS_POPUP windows whose
+                                       WM_NCHITTEST says only HTCAPTION or HTCLIENT and whose size is the picture's) */
         g->key = p->key, g->scale = pop_scale(p->w), g->close = (uint32_t)p->close;
         /* (a button pressed or let go in it since the last report was over it, whatever came after: a quick click's
            WM_MOUSELEAVE, posted as its capture ended, would otherwise lose the click) */

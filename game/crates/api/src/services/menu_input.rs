@@ -592,7 +592,14 @@ impl Menu {
                 shell.pad_used = true;
             }
         }
-        self.debug_keys(mod_keys, take);
+        // (#2501: a benchmark run takes no input: the menu's keys and buttons, taken above, do nothing, and no mod's
+        // debug page opens)
+        if crate::benchmark::run().is_some() && !self.open {
+            toggle = false;
+            esc = false;
+        } else {
+            self.debug_keys(mod_keys, take);
+        }
 
         match self.prompt.tick(i.prompt, self.open) {
             Prompt::Open => {
@@ -760,6 +767,11 @@ static MENU: Mutex<Option<Menu>> = Mutex::new(None);
 pub fn with<R>(f: impl FnOnce(&mut Menu) -> R) -> R {
     let mut held = MENU.lock().unwrap_or_else(PoisonError::into_inner);
     f(held.get_or_insert_with(|| Menu::new(Script::env().as_deref())))
+}
+
+/// Offscreen captures fill their target, unlike a window present with bars around the picture.
+pub(super) fn offscreen() -> bool {
+    with(|m| m.offscreen)
 }
 
 /// Whether the Insert menu is open. Any thread.

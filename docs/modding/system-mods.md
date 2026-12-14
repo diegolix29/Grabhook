@@ -11,7 +11,7 @@ The first one is [`system/mod-inspector`](#the-mod-inspector), a debugger and pr
 (docs/dev/reference/settings-declarations.md): plain UI code that reads the game with `useHost` (`longshot/ui`), again
 when the engine says something it shows changed; the engine compares, caches and slices the rendering, so a system mod
 never polls or counts frames. So are the CRT filter (`system/crt`) and Colour vision
-(`system/colour-vision`), each an output effect of `longshot/gfx` with its shaders in `effects/`, and Area names
+(`system/colour-vision`), and Picture adjustment (`system/colour-adjust`: brightness, contrast, saturation and gamma), each an output effect of `longshot/gfx` with its shaders in `effects/`, and Area names
 (`system/area-names`), a HUD banner over `longshot/game`'s state: their settings keep the Insert menu's keys and rows
 (`store = "options"` and a `"place"`, as any mod's may: [settings](settings.md#the-options-file)). A built-in mod is
 TypeScript unless it truly needs native code ([Built-in Rust mods](#built-in-rust-mods) says which do, and why).
@@ -279,13 +279,14 @@ the 4 ms all of them may take, red past it) and over a second with a mod's most 
 one), the mods running and those stopped, the faults and the frames over the 2 ms warning, and the mods' heap together.
 Every label is one line, cut with an ellipsis where its column is narrower; the table's numbers are right-aligned in
 columns of their own. The focus runs from the header to the tabs, the table and the mod beside it, and the table has it as
-the window opens. Three tabs:
+the window opens. The inspector has three regular tabs and an additional one in developer mode.
 
 | Tab | Shows |
 |---|---|
 | **Mods** | every mod in a table: its name, its state (running, starting, waiting for permissions, stopped by faults, did not start, off, not loaded), its script's time this frame, over a second and the most, a bar of the frame's budget it used, its faults / frames over the 2 ms warning, its heap; a totals row (the mods' time against the 4 ms all of them may take). A column's header sorts by it, the most first (a name: A first), an arrow beside its title saying which way; again turns the order round; again is the load order. Beside the table, the mod chosen in it (moving the table's selection with the arrows or the D-pad shows each in turn): its state and why, **Restart** for a mod stopped by its faults, **Turn off** or **Turn on** (not the inspector's own, nor a required system mod off), **Reload** for a folder mod; its last fault; its numbers as tiles (this frame, over a second, the most, the budget used, heap, collector, faults, slow frames: over the warning); a graph of its last 120 frames, a bar each, amber past the 2 ms warning and red past the 50 ms a callback may, with the warning and the 50 ms callback/fault lines; a click on the graph marks the frame under it; for the keyboard and the controller, **Frames ago** (a slider), **Slowest** and **Newest** mark a frame and say its time; its subscriptions, UI nodes and ops, claims and switch; its native code's time (a native mod); its last slow frame (`lastSlow`: over the warning or a fault for time) as bars: each of the API's costliest calls by name, the API's other calls, the collector, its own JavaScript, with its CPU and wall-clock time and major page faults; its log, level-coloured, with **Show** (everything, info and up, warnings and errors, errors) |
 | **Log** | every mod's last lines together by frame (the newest 200; each mod keeps its last 50), with **Mod** and **Show** filters |
 | **Frame** | every mod's last 120 frames stacked across the screen, the six of the most time over a second by name and the rest together, with the 4 ms all-mods warning; a click or **Frames ago** marks a frame, and beside the graph the marked frame's total and each mod's time in it |
+| **Pause** (developer mode) | [Pause menu pages](pause-menu.md#checking-a-page-in-the-game) in order, including hidden registrations and each mod's footer actions. Selecting a row inspects it. **Jump** requests a turn in the open pause menu and closes the inspector when accepted. See [`inspectPause()` and `selectPausePage(key)`](mods-together.md#pause-menu-inspection). |
 
 It remembers its tab, sort, the mod chosen and the filters, in its own `storage.global` (the key `view`).
 
@@ -344,7 +345,7 @@ switch decides and the line is not looked at.
 | `modsMaySet`, Let mods set my Discord status | off | (new: [other mods](#other-mods-and-the-discord-status)) |
 
 The old lines are not read: a player's texts from before the mod start again at their defaults. The Insert menu's row
-is gone: its key `discord_status` is retired, never reused (`tests/test_menu_ini_keys.py`'s `RETIRED`). It has no menu
+is gone: its key `discord_status` is retired, never reused (`game/crates/api/tests/settings_keys.rs`'s `RETIRED`). It has no menu
 row and no place:
 the Mods tab switches the mod (`game/mods/discord/README.md`). `HOS_SYSTEM_MODS_OFF=discord` keeps the mod off for the run, and
 `LONGSHOT_SET=system/discord:appId=<id>` sets the application id for the run, over the `appId` setting.
@@ -457,7 +458,7 @@ core's site through its manifest's `sites`, and the shared game access stays in 
 | `camera.lens` | the camera API (Field of view, TypeScript, is its `setFovScale`) | The core's engine callback there is the camera API's lens (`game_core::camera::lens`): it applies every mod's field-of-view factor, tells a mod's camera the angle and puts an override's in place. No mod has a handler there |
 | `player.lifeHit`, `player.lifeWrite` | heart protection (the Cheats mod's Debug row, input movies, the test runs' switch); the mods' last damage rules (Damage taken, TypeScript, is one) | The core's engine callbacks there are heart protection, and at `player.lifeWrite` Link's last rules (`rules.damageTaken`'s `last`). `rules.lifeHit`, the mods' damage rules at the same instruction, is the core's too. No mod has a handler there |
 
-A built-in mod may declare as many settings as it has (a player's mod at most 64). A built-in mod's settings are any mod's ([settings](settings.md)): `store` (`"options"`: kept in the player's `settings.toml`
+A built-in mod may declare as many settings as it has (a player's mod at most 512). A built-in mod's settings are any mod's ([settings](settings.md)): `store` (`"options"`: kept in the player's `settings.toml`
 under its id, which never changes; `"run"`: never kept), `place`, `presetExempt`, `shownIf`, `lockedBy`, `defaultText` and `hints`
 are fields every mod's setting may have, and a script mod's and a Rust mod's are read and kept by the same code. What a
 built-in mod's alone may have is a `"button"`, `hidden = true` (no row anywhere, neither in the Insert menu nor on the

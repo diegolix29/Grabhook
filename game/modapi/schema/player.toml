@@ -85,12 +85,11 @@ name = "set"
 since = "0.1"
 permission = "state.write"
 contexts = ["mod"]
-doc = """Changes Link's life and rupees, each the flag its field is (the reference's Writes, Ranges), with the same \
+doc = """Changes Link's heart containers (`maxLife`), life and rupees, each the flag its field is (the reference's Writes, Ranges), with the same \
 checks as `flags.set`: in play only (outside play nothing is written and the call returns false), and a value outside \
 its range is refused, not clamped. Every field given is checked first, and all are written or none. The writes are \
 made after this frame's `update` listeners: `state()` keeps this frame's values, and the next frame's has the new \
-ones. A life of 0 leaves him at 1 (a quarter heart): his life is written as the game writes it, which leaves a defeat \
-to the game's own hit. To defeat him, `kill()`."""
+ones. A life of 0 defeats him, as `kill()` does, and is not undone. Setting `maxLife` below his life lowers his life to it too."""
 params = [{ name = "changes", type = "PlayerChanges", doc = "The fields to change; a field left out is not changed." }]
 returns = { type = "bool", doc = "True when the writes are taken (made after this frame's update); false when the game is not in play now." }
 throws = ["WriteRefusedError"]
@@ -109,7 +108,10 @@ finite, is refused. A later write to him wins, in the frame or while an earlier 
 write, made with it. A move he does not take within three frames is dropped; a later write that joins it \
 starts the three frames again for the whole write, so its earlier fields wait longer too. Not a change of \
 map: that is the game's own event's."""
-params = [{ name = "position", type = "Vec3", doc = "Where he goes, in metres." }]
+params = [
+  { name = "position", type = "Vec3", doc = "Where he goes, in metres." },
+  { name = "options", type = "PositionOptions", optional = true, doc = "How: `exact` sets him there at once, with no collision; left out, his controller's move." },
+]
 returns = { type = "bool", doc = "True when the move is taken (made at his next update); false when it cannot be now." }
 
 [[function]]

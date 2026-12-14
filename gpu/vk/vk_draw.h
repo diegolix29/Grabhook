@@ -5,9 +5,17 @@
 #include <vector>
 
 #include "vk_internal.h"
+#include "vk_present_rect.h"
 #include "vk_state.h"
 
 namespace mkwvk {
+/// Reserve a clean screenshot or try inserting the body at the native marker (replay_mu).
+bool pause_body_in_scene(uint64_t display);
+/// Only a recorded draw can cancel the fallback for this present.
+void pause_body_recorded();
+/// After a clean capture or a missed marker, present can restore the published surface before output grading.
+bool record_pause_body(VkCommandBuffer cmd, VkImageView view, VkFormat format, PresentSourceRect picture, uint64_t value,
+                       uint64_t display, bool after_capture = false);
 /// Something other than the draw path pushed or bound descriptors in the recording (its next push is whole)
 void descriptors_disturbed();
 /// Something other than the draw path bound its own pipeline, layout and descriptors in the recording (a screen effect):
@@ -52,6 +60,7 @@ struct DrawArgs {
     int itype = 0;            // NVNindexType: byte, short, int
     int count = 0, first = 0, base_vertex = 0, base_instance = 0, instances = 1;
     uint64_t ibuf = 0;
+    uint64_t pause_body = 0;   // displayed page at the native header draw, zero on ordinary draws
     // indirect: arguments at indirect (stride, up to max), their count at count_addr (or 0)
     uint64_t indirect = 0, count_addr = 0;
     int max = 0, stride = 0;
@@ -74,6 +83,8 @@ void draw_flush_recording(int slot);
 bool stream_holds(const uint8_t* base, uint64_t at, uint64_t n);
 /// The open render pass ends (before transfers, clears, barriers and the recording's end)
 void end_pass(VkCommandBuffer cmd);
+/// (RX_VK_CLEAR_LOAD_OP) Clears waiting for a pass go out now, in one of their own; an open pass stays open
+void flush_pending_clears(VkCommandBuffer cmd);
 void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d);
 /// (longshot) the occlusion queries draw() left unbegun since the last call, by why: the draw returned before drawing, its
 /// vertex input was not all bound, a mesh fallback's task batches (vk_replay.cpp's RX_VK_OCC_LOG line)
@@ -82,7 +93,7 @@ void occ_draw_counts(uint64_t out[3]);
 void clear_color_target(VkCommandBuffer cmd, NvnState& s, int index, const float rgba[4], uint32_t mask);
 void clear_depth_stencil(VkCommandBuffer cmd, NvnState& s, float depth, bool depth_mask, uint32_t stencil,
                          uint32_t stencil_mask);
-void clear_stats(int64_t* clears, int64_t* masked);
+void clear_stats(int64_t* clears, int64_t* masked, int64_t* load_op = nullptr);
 /// (longshot, RX_VK_MESH_CONV: mesh_conv.h) Whether this recording converts the indirect mesh draws after each barrier of the
 /// game's at once (2, with mesh shaders); its value; the batch's conversion right after such a barrier, of the draws scanned
 /// after it (none: the last batch let go); and the counts since the last call (vk_draw.cpp mesh_conv_stats)

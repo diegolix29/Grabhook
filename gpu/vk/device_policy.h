@@ -2,7 +2,7 @@
 // PC's RAM and CPU count, the OS. DeviceFacts is what create_device (vk_main.cpp) learns of the PC, once, before the device
 // is made. device_policy() turns the facts into the defaults, with no switch read: what each rule gives this PC unset.
 // device_policy_log() prints both at the start ("vk: policy:" lines), so one log shows everything a PC got for being what
-// it is. Plain code with no Vulkan calls (the headers for the enums only), so tests/test_device_policy.py runs it on
+// it is. Plain code with no Vulkan calls (the headers for the enums only), so gpu/vk/tests/device/device_policy.cpp runs it on
 // made-up PCs and pins every field on each.
 //
 // The rules are moving here in steps. A field marked "read" is what its site uses: the default by the facts, then its
@@ -13,7 +13,7 @@
 // draws; 5, device creation; 7, the mirrors' family and what is known only after the device is made. (Step 6, the shader
 // translation's, is done: vk_shader.cpp reads its fields here. That file is in the translator's stamp and this one is
 // not, so a rule changed here reaches the program cache only through the values translator_stamp folds: a field the
-// translation reads must be folded there, and tests/test_device_policy.py checks that each one is.)
+// translation reads must be folded there, and gpu/vk/tests/device/device_policy.cpp checks that each one is.)
 // The sizes that go by the driver's allowance are worked out from the allowance at the start (allowed_at_start); their
 // sites ask the same rule (policy_rule) with the allowance at their own first call, after the renderer has allocated, so
 // a site's number can be lower than the log's.
@@ -363,6 +363,30 @@ inline bool queue_priority_listed(uint32_t level, const VkQueueGlobalPriorityKHR
 inline bool queue_priority_refused(VkResult made) {
     return made == VK_ERROR_NOT_PERMITTED_KHR || made == VK_ERROR_INITIALIZATION_FAILED;
 }
+/// Whether the mesh fallback's NoContraction f32 multiplies are emitted as fma(a, b, -0.0) (mesh_fallback_strict_fmul):
+/// every compiler but Mesa's. The grass's depth pre-pass and its colour pass are two fallback programs; a compiler that
+/// contracts or reassociates one pass's position multiply and not the other's moves a blade tip by an ulp, and the colour
+/// pass's EQUAL depth test fails there: white blades flicker over the floor grass (AMD's older Windows compiler, #2086; an
+/// RTX 5080 on NVIDIA's Windows driver at Zora's Fountain, 10.5% of the frame's pixels, 0% with it on). The other
+/// proprietary compilers (AMD's LLPC, Intel's Windows driver) were not seen doing it: on for them as a precaution, the fma
+/// being bit-exact with the multiply. Mesa's spirv_to_nir makes a NoContraction result exact, no pass contracts or
+/// reassociates an exact one, and it folds fma(a, b, -0.0) back to that exact multiply: the same code either way, so off
+/// keeps those drivers' program caches. Venus, Dozen and KosmicKrisp hand their code to another compiler (the host's
+/// driver, D3D12's, Metal's) and keep it on
+inline bool mesh_strict_fmul_wanted(VkDriverId driver) {
+    switch (driver) {
+    case VK_DRIVER_ID_MESA_RADV:
+    case VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA:
+    case VK_DRIVER_ID_MESA_LLVMPIPE:
+    case VK_DRIVER_ID_MESA_TURNIP:
+    case VK_DRIVER_ID_MESA_V3DV:
+    case VK_DRIVER_ID_MESA_PANVK:
+    case VK_DRIVER_ID_MESA_NVK:
+    case VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA: return false;   // (Honeykrisp too, but its id is past the Vulkan
+                                                                    // headers older Linux systems build with: on there)
+    default: return true;
+    }
+}
 
 }  // namespace policy_rule
 
@@ -406,13 +430,14 @@ struct DevicePolicy {
     // Players of the game ports on those cards saw black and white blocks where a NaN test did not hold. The colour outputs'
     // NaN guard is such a test too. nan_bits. Read (coopmat_init)
     bool nan_bits = false;
-    // AMD's older Windows shader compiler (RDNA 1 and 2, RX 5000 and RX 6000: same driverInfo check as nan_bits): in
-    // compute-fallback mesh stages, where gl_Position cannot be decorated Invariant, the compiler ignores NoContraction
-    // (even with DISABLE_OPTIMIZATION_BIT) and reassociates fma(t, v * rsq, add) into fma(rsq * t, v, add) in depth-only
-    // passes where v * rsq has one use while keeping v * rsq in the colour pass. The 1-ULP shift on grass blade tips
-    // fails the colour pass's EQUAL depth test and flashes white (sky) triangles (issues 1710, 1799, 1934; seen on
-    // 0x800161 / 26.11.2). Emitting NoContraction f32 multiplies as fma(a, b, -0.0f) (IEEE-754 bit-exact, single
-    // v_fmaak_f32) blocks the reassociation. mesh_strict_fmul. Read (coopmat_init; in the program cache's stamp)
+    // Every compiler but Mesa's (policy_rule::mesh_strict_fmul_wanted): in compute-fallback mesh stages, where gl_Position
+    // cannot be decorated Invariant, AMD's older Windows compiler (RDNA 1 and 2) ignores NoContraction (even with
+    // DISABLE_OPTIMIZATION_BIT) and reassociates fma(t, v * rsq, add) into fma(rsq * t, v, add) in depth-only passes where
+    // v * rsq has one use while keeping v * rsq in the colour pass. The 1-ULP shift on grass blade tips fails the colour
+    // pass's EQUAL depth test and flashes white (sky) triangles (issues 1710, 1799, 1934). NVIDIA's compiler gives the same
+    // white blades (Zora's Fountain on an RTX 5080), and the same fix removes them. Emitting NoContraction f32 multiplies as
+    // fma(a, b, -0.0f) (IEEE-754 bit-exact, single v_fmaak_f32 on RDNA) blocks the reassociation. mesh_strict_fmul. Read
+    // (coopmat_init, where no fallback is in use it stays off; in the program cache's stamp)
     bool mesh_fallback_strict_fmul = false;
     // AMD's Windows driver (diagnosed on RDNA 2: RX 6700 XT, RX 6600, driver 0x800161): a single multi-layer
     // VkBufferImageCopy (layerCount > 1) into a block-compressed (BC3/BC7) mip-tail level whose extent is not a multiple
@@ -484,6 +509,11 @@ struct DevicePolicy {
     // faulted one (that driver's hang). By the driver, not the vendor: RADV's and AMDVLK's builds are not held.
     // RX_VK_DRIVER_FAULTS=2 on any GPU, read at the site. Read (vk_draw.cpp)
     bool fault_gate_serial = false;
+    // AMD's proprietary driver: its compute compiles start only as the available memory holds them (compute_gate.h
+    // weight_amd), as 12 to 24 at once, about 1.6 GB each, froze 16 GB PCs paging (#3621, #3692, #3657, #3396). On any PC:
+    // where the memory is there, as many run as before. The compute_compiles_at_once setting (RX_VK_COMPUTE_AT_ONCE) over
+    // it, read at the site. Read (vk_draw.cpp compute_compiles)
+    bool compute_gate_amd = false;
     // AMD's Windows driver on Navi 21 to 23 (mesh_mode.h's list): task + mesh draws through the compute fallback, as the
     // native path timed out (Hookshot 996; seen on driver 0x800161, and no later driver is known to end it). Where the
     // card has mesh shaders and buffer device addresses. RX_VK_TASK_MESH_FALLBACK. Site (vk_main.cpp create_device), step 5
@@ -781,7 +811,6 @@ inline DevicePolicy device_policy(const DeviceFacts& f) {
     // one driver's bug
     p.fetch_bounds = !f.nvidia();
     p.nan_bits = f.driver_id == VK_DRIVER_ID_AMD_PROPRIETARY && f.driver_info && std::strstr(f.driver_info, "proprietary shader compiler");
-    p.mesh_fallback_strict_fmul = p.nan_bits;
     p.bc_copy_per_layer = f.amd_win();
     p.a2c_in_pipeline = f.amd_win() && f.arch() == GpuArch::AmdGcn;
     p.bc_array_no_cube = p.a2c_in_pipeline;
@@ -802,6 +831,7 @@ inline DevicePolicy device_policy(const DeviceFacts& f) {
     p.frag_shuffle_fallback = f.driver_id == VK_DRIVER_ID_AMD_PROPRIETARY;
     p.position_invariant = !f.nvidia();
     p.equal_depth_bias = policy_rule::equal_depth_bias(f.driver_id, f.device_id);
+    p.mesh_fallback_strict_fmul = policy_rule::mesh_strict_fmul_wanted(f.driver_id);
     p.mesh_no_optimizer = f.amd() && !f.radv();
     // (corrected: the driver the deadlock is in, RADV, and not "AMD off Windows", which also took AMDVLK. To go back:
     // !f.windows && f.amd(), here and in create_device)
@@ -813,6 +843,7 @@ inline DevicePolicy device_policy(const DeviceFacts& f) {
     // (corrected: AMD's Windows driver, whose hang this is, and not the vendor, which also held RADV's and AMDVLK's
     // builds to one at a time. To go back: f.amd())
     p.fault_gate_serial = f.driver_id == VK_DRIVER_ID_AMD_PROPRIETARY;
+    p.compute_gate_amd = f.driver_id == VK_DRIVER_ID_AMD_PROPRIETARY;
     // (Mesa's Intel driver has its own limit: its compiler did not finish the 29,000- and 80,000-phi stages, fallback_size_policy.h)
     p.fallback_phi_limit = f.radv_gcn() ? fallback_size::kRadvGcnPhiLimit
                            : f.driver_id == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA ? fallback_size::kIntelPhiLimit : 0;
@@ -1072,7 +1103,7 @@ template <class Line> void device_policy_log(const DevicePolicy& p, const Device
         l.add(" on driver version %#x:", (unsigned)f.driver_version);
         l.flag("fetch_bounds", p.fetch_bounds, p.set(Sw::fetch_bounds));
         l.flag("nan_bits", p.nan_bits, p.set(Sw::nan_bits));
-        l.flag("mesh_fallback_strict_fmul", p.mesh_fallback_strict_fmul, p.set(Sw::mesh_fallback_strict_fmul), "0x800161");
+        l.flag("mesh_fallback_strict_fmul", p.mesh_fallback_strict_fmul, p.set(Sw::mesh_fallback_strict_fmul));
         l.flag("bc_copy_per_layer", p.bc_copy_per_layer, p.set(Sw::bc_copy_per_layer), "0x800161");
         l.flag("a2c_in_pipeline", p.a2c_in_pipeline, p.set(Sw::a2c_in_pipeline), "0x800117");
         l.flag("bc_array_no_cube", p.bc_array_no_cube);
@@ -1086,6 +1117,7 @@ template <class Line> void device_policy_log(const DevicePolicy& p, const Device
         l.flag("amd_retry_no_optimizer", p.amd_retry_no_optimizer);
         l.flag("amd_cloth_no_optimizer", p.amd_cloth_no_optimizer);
         l.flag("fault_gate_serial", p.fault_gate_serial);
+        l.flag("compute_gate_amd", p.compute_gate_amd);
         l.flag("task_mesh_fallback", p.task_mesh_fallback, false, "0x800161");
         l.add(" mesh_mode=%s fallback_phi_limit=%u", p.mesh_mode == 2 ? "compute" : "automatic", (unsigned)p.fallback_phi_limit);
         l.flag("intel_compile_gate", p.intel_compile_gate);

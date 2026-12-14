@@ -26,8 +26,14 @@ To run a repo of your own instead, signed with your own key, see [publishing](pu
 ## 1. Host the mod
 
 Put the mod in a **public git repository** of its own. GitHub or GitLab is recommended; any host that serves git
-over `https://` works the same (Codeberg, git.magicbean.dev, another Forgejo or Gitea). The index fetches your release
-over https, without credentials: a private repository can't be read.
+over `https://` works (Codeberg, git.magicbean.dev, another Forgejo or Gitea). The index fetches your release over
+https, without credentials: a private repository can't be read.
+
+On **GitHub, GitLab, Codeberg and git.magicbean.dev** players need no git: the builder downloads the host's archive of
+the commit (its `.tar.gz`) and checks it against the release's content hash. Elsewhere, or when the archive is not the
+commit's files (a `.gitattributes` with `export-ignore` or `export-subst` on a shipped file, files kept with Git LFS),
+it fetches the commit with git, which most Windows players don't have: there, attach a package (`.lsmod`) to the
+release too.
 
 - **The layout.** `mod.toml` at the repository's root, or in a folder of it (you give that folder as the release's
   `path`). `Longshot.exe mod init` makes the files a mod needs, and its `.gitignore` leaves out what the tools write
@@ -44,9 +50,15 @@ over https, without credentials: a private repository can't be read.
   ([how TypeScript runs](scripting.md#how-typescript-runs)). A player gets what [`mod pack`](tools.md#pack) would ship:
   `mod.toml`, `src/`, `vendor/`, the mod's assets, data, README and licences. Tests, `types/`, `node_modules/`, the
   npm and TypeScript project files and dot files stay in your repository and are not shipped.
-- **Never in it**: game files, keys, or anything made from the game (dumps, extracted assets, a generated
-  `*.skeleton.gltf`), not even in the repository's history. No compiled programs or bytecode either. At most 2 MiB of
-  script.
+- **Changed game files: as asset patches.** A mod may change the game's files. Ship each change as an
+  [asset patch](files.md#asset-patches) (`romfs/<path>.lspatch`, made with [`mod asset`](tools.md#asset)): it copies the
+  spans the diff finds from each player's own game and stores every other byte literally: your changes, and possibly
+  unchanged bytes beside them, up to the whole file ([what a patch stores](lspatch.md); `mod asset diff` says each
+  patch's size). A whole modified game file in `romfs/` is allowed too, and the index shows a warning beside a
+  release that ships one.
+- **Never in it**: an unmodified game file, keys, the game's code, dumps, or anything else made from the game (your
+  `extracted-assets/`, a generated `*.skeleton.gltf`), not even in the repository's history. No compiled programs or
+  bytecode either. At most 2 MiB of script.
 - **No `.gitattributes` that changes the files git checks out.** A line with `text` (`* text=auto`), `eol`, `ident`,
   a `filter` (Git LFS's too) or `working-tree-encoding`, in the mod's folder or any folder above it, is refused: the
   content hash is over the bytes as committed, and a player's builder must check out those same bytes. Remove such
@@ -96,7 +108,9 @@ Longshot.exe mod pack
 GitHub or GitLab release's file is a good place ([the CI below](#example-ci-a-release-from-a-tag) does it). The content
 hash is the same for the folder, the package and the commit ([the content hash](publishing.md#the-content-hash)).
 **Never change a file once it is submitted**: the index and every player's builder refuse one whose files differ
-from the hash. A package is at most 512 MiB.
+from the hash. A player's builder downloads a package of at most 8 GiB, and the mod's files unpacked from it are at most
+8 GiB too (each file at most 4 GiB). `mod pack` itself writes no Zip64, so the packages it makes are under 4 GiB: a mod
+larger than that is released as a git commit (its host's archive), or packed by another zip tool that writes Zip64.
 
 Every mod your mod requires (a dependency with no prefix, or `~`) must already be in the index: publish a library
 first, then the mod that needs it.
@@ -123,9 +137,11 @@ write it yourself, or let the website write it.
 3. Find its tags and pick the release's tag. For a package release, give its URL instead (one per line for mirrors).
 4. Check the release. The preview is the index's own check: the id, version, permissions, licence, content hash, any
    problem that would refuse it, and whether a Big Bean must look at it first.
-5. For a mod new to the index, give its one-line summary and its tags (up to 8: `a-z`, `0-9` and `-`). Optionally
-   give an icon and up to 8 screenshots, at `https://` addresses you host (a file in your repository works): given
-   for a mod already in the index, they replace its pictures.
+5. Check the listing. The website reads the [files named in your manifest](manifest.md#the-mods-listing).
+   The name and icon apply to every release. The description, Markdown and up to eight images describe
+   just the version you are publishing. Edit these fields in the preview. Use **Changelog** to explain
+   what changed in this version and any steps players should take before upgrading. It accepts up to
+   64 KiB of Markdown. For a new listing, give a one-line summary and up to eight tags using lower-case letters, numbers and hyphens.
 6. Open the pull request. The site opens it from your account, so the check judges it like any other.
 
 **Your mods**, on the site, lists your mods and your pull requests to the index.
@@ -141,8 +157,16 @@ Fork [MagicBeanDev/LongshotMods](https://git.magicbean.dev/MagicBeanDev/Longshot
 owner_id = 1234          # <owner>'s numeric id on git.magicbean.dev (below)
 summary  = "Your hearts on the HUD."
 tags     = ["hud"]
-icon     = "https://raw.githubusercontent.com/mooki/heart-tracker/main/icon.png"        # optional
-screenshots = ["https://raw.githubusercontent.com/mooki/heart-tracker/main/shot1.png"] # optional, up to 8
+# Optional shared overrides
+name = "Heart Tracker"
+icon = "https://example.org/heart-tracker/icon.png"
+
+# Optional overrides for this release only
+[listing."1.2.0"]
+description = "Shows a heart counter and a low-health warning."
+long_description = "## Getting started\n\nChoose a corner for the counter."
+changelog = "Added a low-health warning. Turn it on in the mod settings."
+images = ["https://example.org/heart-tracker/1.2.0/counter.png"]
 
 [[release]]
 version = "1.2.0"
@@ -160,8 +184,12 @@ git     = { url = "https://github.com/mooki/heart-tracker.git", commit = "<the f
 - `owner_id` is the numeric id of `<owner>`, the account or organisation the mod's id begins with (for a mod of an
   organisation, the organisation's id, not yours): `id` at `https://git.magicbean.dev/api/v1/users/<owner>`. The
   check says so when it is wrong.
-- Everything else a player sees about the mod (its name, description, source link, permissions, licence and
-  dependencies) is read from the release's own `mod.toml`. An unknown key in the file is refused.
+- Omit overrides to use the release's own listing. Each version can have a different gallery.
+  Put `images` under `[listing."1.2.0"]`, using the version being submitted. A name or icon at the
+  top of the file changes the shared listing. The release's source link, permissions, licence and
+  dependencies come from its `mod.toml`. An unknown key in the submission is refused.
+- For a pack, follow the [pack author guide](mod-packs.md) and use `packs/<owner>/<name>.toml`.
+  Its Markdown comes from the pack's `README.md`.
 - To run the same check on your PC before you open the pull request, from a clone of LongshotMods (Python 3.11 or
   newer, and `git`): `python3 -I tools/check_entry.py mods/<owner>/<name>.toml`.
 
@@ -182,12 +210,14 @@ Some releases also need a Big Bean's approving review
 ([the table](https://git.magicbean.dev/MagicBeanDev/LongshotMods/src/branch/main/README.md#what-a-big-bean-approves)):
 
 - **A mod new to the index**: once, for its first release.
-- **Every release** that replaces game files (`romfs/`, files in the game's formats), or is built into the game (hook
-  sites, ExeFS patches, cheats) or asks for an unsafe permission.
+- **Every release** that is built into the game (hook sites, ExeFS patches, cheats) or asks for an unsafe permission.
+  A release that ships modified game files needs no approval for that: the index shows a warning beside one that ships
+  whole files (`replaces_game_files`), and none for asset patches alone.
 - **A release that adds a permission of medium risk or more** (`state.write`, `net:...`, `items.grant`, `gfx.shader`,
   ...) that the previous published version did not have.
 
-Any other release (scripts, typed patches, texts, your own textures, sounds, models and shaders) merges once the check
+Any other release (scripts, typed patches, asset patches, modified game files, texts, your own textures, sounds, models
+and shaders) merges once the check
 passes. A merged release is signed and published **within about 10 minutes**, and players get it when their sources
 are next refreshed, on a builder that reads the index from the release mirror
 ([above](#submitting-a-mod-to-the-longshot-mods-index)).
@@ -196,6 +226,11 @@ are next refreshed, on a builder that reads the index from the release mirror
 
 - **A new version**: tag it, then submit again on the website, or add another `[[release]]` at the end of the same
   file. A published release never changes and is never removed, and a version is never released twice.
+- **A beta**: `prerelease = true` in its `[[release]]`. Only the players who turn on *Get beta versions* for the mod
+  get it ([betas and what a release needs](publishing.md#betas-and-what-a-release-needs)). Same id, plain version
+  numbers: after a beta `1.3.0` comes the stable `1.3.1`.
+- **A release for a newer Longshot**: its `mod.toml`'s `requires` (preferred) or `longshot >= x.y.z` says so, and
+  players on an older Longshot keep the newest release that loads for them. Never a second id.
 - **Co-owners**: add the numeric ids of the accounts that may submit releases with you to `co_owners`. Only the owner
   changes that list. Any public member of an organisation can submit its mods. To hand a mod to someone else, add them
   as a co-owner: a mod's id never moves to another owner.
@@ -206,9 +241,7 @@ are next refreshed, on a builder that reads the index from the release mirror
 
 **An example to copy**, as `.github/workflows/release.yml` in your mod's repository. On a `v*` tag it:
 
-- downloads Longshot's builder for Linux and checks it as the launcher does: `SHA256SUMS` against its signature, by
-  Longshot's release key (written in the workflow, so a download site can't swap both), then the builder against
-  `SHA256SUMS`;
+- downloads Longshot's builder for Linux from the release mirror and checks it against the release's `SHA256SUMS`;
 - checks your mod with it: [`mod check`](tools.md#check), with `--types` (TypeScript 7's `tsgo`) when the mod has a
   `tsconfig.json`, and [`mod test`](tools.md#test) when it has tests, run headless over the fake game. None of these
   needs the game or its files;
@@ -234,9 +267,6 @@ permissions: {}
 env:
   LONGSHOT_VERSION: v4.1.0   # the Longshot release whose builder checks and packs the mod
   MOD_DIR: .                 # the folder with mod.toml
-  # Longshot's release key, as Longshot's scripts/release_keys.json has it: the key every release's SHA256SUMS is
-  # signed with
-  LONGSHOT_RELEASE_KEY: MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE5PKAyo4V9MLugswS3bMuUstnNAeNqaQBHbrDfpyhHu58osA/N8hEFI7WXqMwFh1oUFYfLaCe+AkTQ5IlTWirCQ==
 
 jobs:
   check:
@@ -252,17 +282,13 @@ jobs:
           node-version: 24
       - name: TypeScript 7 (tsgo), for a mod with a tsconfig.json
         run: if [ -f "$MOD_DIR/tsconfig.json" ]; then npm install -g @typescript/native-preview; fi
-      - name: Longshot's builder, its signature checked
+      - name: Longshot's builder
         run: |
           file="longshot-builder-$LONGSHOT_VERSION-linux-x64"
           base="https://releases.magicbean.dev/MagicBeanDev/Longshot/releases/download/$LONGSHOT_VERSION"
           mkdir -p "$RUNNER_TEMP/longshot" && cd "$RUNNER_TEMP/longshot"
           curl -fsSLO "$base/SHA256SUMS"
-          curl -fsSLO "$base/SHA256SUMS.sig"
           curl -fsSLO "$base/$file"
-          { echo "-----BEGIN PUBLIC KEY-----"; echo "$LONGSHOT_RELEASE_KEY" | fold -w 64; echo "-----END PUBLIC KEY-----"; } > key.pem
-          base64 -d SHA256SUMS.sig > SHA256SUMS.der
-          openssl dgst -sha256 -verify key.pem -signature SHA256SUMS.der SHA256SUMS
           grep " $file\$" SHA256SUMS | sha256sum -c -
           chmod +x "$file" && mv "$file" longshot-builder
           echo "$PWD" >> "$GITHUB_PATH"
@@ -303,17 +329,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Longshot's builder, its signature checked
+      - name: Longshot's builder
         run: |
           file="longshot-builder-$LONGSHOT_VERSION-linux-x64"
           base="https://releases.magicbean.dev/MagicBeanDev/Longshot/releases/download/$LONGSHOT_VERSION"
           mkdir -p "$RUNNER_TEMP/longshot" && cd "$RUNNER_TEMP/longshot"
           curl -fsSLO "$base/SHA256SUMS"
-          curl -fsSLO "$base/SHA256SUMS.sig"
           curl -fsSLO "$base/$file"
-          { echo "-----BEGIN PUBLIC KEY-----"; echo "$LONGSHOT_RELEASE_KEY" | fold -w 64; echo "-----END PUBLIC KEY-----"; } > key.pem
-          base64 -d SHA256SUMS.sig > SHA256SUMS.der
-          openssl dgst -sha256 -verify key.pem -signature SHA256SUMS.der SHA256SUMS
           grep " $file\$" SHA256SUMS | sha256sum -c -
           chmod +x "$file" && mv "$file" longshot-builder
           echo "$PWD" >> "$GITHUB_PATH"
@@ -359,14 +381,12 @@ Notes:
   It is about 225 MB; it needs nothing else installed.
 - `mod check --types` runs in the mod's folder (`working-directory`): it writes the API's types into `types/` first,
   so they need not be committed.
-- If Longshot's release key ever changes, its releases say so: copy the new key from
-  [`scripts/release_keys.json`](../../scripts/release_keys.json).
 
 ### GitLab CI
 
 The same check as a GitLab job, in `.gitlab-ci.yml`. GitLab has none of GitHub's `RUNNER_TEMP`, `GITHUB_PATH` or
 `GITHUB_REF_NAME`: the builder goes in a folder of the job's own, on `PATH` with `export`, and the tag is
-`CI_COMMIT_TAG`. The `node:24` image has `curl`, `openssl` and Node, which reads the JSON here (it has no `jq`).
+`CI_COMMIT_TAG`. The `node:24` image has `curl` and Node, which reads the JSON here (it has no `jq`).
 The builder is Linux x86-64, so run the job on an x86-64 runner: an ARM64 runner can pull `node:24`
 but can't run the builder.
 
@@ -379,18 +399,13 @@ check:
   variables:
     LONGSHOT_VERSION: v4.1.0
     MOD_DIR: .
-    LONGSHOT_RELEASE_KEY: MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE5PKAyo4V9MLugswS3bMuUstnNAeNqaQBHbrDfpyhHu58osA/N8hEFI7WXqMwFh1oUFYfLaCe+AkTQ5IlTWirCQ==
   script:
     - |
       file="longshot-builder-$LONGSHOT_VERSION-linux-x64"
       base="https://releases.magicbean.dev/MagicBeanDev/Longshot/releases/download/$LONGSHOT_VERSION"
       mkdir -p /tmp/longshot && cd /tmp/longshot
       curl -fsSLO "$base/SHA256SUMS"
-      curl -fsSLO "$base/SHA256SUMS.sig"
       curl -fsSLO "$base/$file"
-      { echo "-----BEGIN PUBLIC KEY-----"; echo "$LONGSHOT_RELEASE_KEY" | fold -w 64; echo "-----END PUBLIC KEY-----"; } > key.pem
-      base64 -d SHA256SUMS.sig > SHA256SUMS.der
-      openssl dgst -sha256 -verify key.pem -signature SHA256SUMS.der SHA256SUMS
       grep " $file\$" SHA256SUMS | sha256sum -c -
       chmod +x "$file" && mv "$file" longshot-builder
       export PATH="/tmp/longshot:$PATH"

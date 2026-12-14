@@ -7,6 +7,8 @@
 //!   (the content module's only those it may), a `mod:` dependency, or a file of the mod that ships;
 //! - its images (PNG, as the game decodes them) and its glTF models (as the world layer reads them);
 //! - its own hook sites (`sites.toml`), by the builder's reader of them;
+//! - its typed patches (`patches/`), each read as the game reads it (one a package leaves out as a warning), and in an
+//!   event flow patch a warning for an op that names an id only a later op gives ([`content::evfl::later_ids`]);
 //! - with `--types`, its types: the API's types written (`mod types`) and TypeScript 7's `tsgo --noEmit -p <folder>`
 //!   run, when it is installed (the mod's `node_modules/.bin`, else the PATH); without it, it says so and exits 77.
 //!
@@ -107,16 +109,50 @@ pub(crate) fn check(m: &ModDir, report: &mut Report) -> Result<()> {
             }
         }
     }
+    listing(m, &shipped, report);
     assets(m, &shipped, report);
     sites(m, report);
     rules(m, report);
     textures(m, report);
     exefs(m, report);
     strings(m, report);
+    patches(m, report);
     game_languages(m, report);
     themes(m, report);
     declarations(m, report);
     Ok(())
+}
+
+/// The mod's listing (`icon`, `images`, `longDescription`, docs/modding/manifest.md#the-mods-listing): each file
+/// among the ones a package ships, each picture a PNG or JPEG of the listing's size, the Markdown UTF-8 and small
+/// enough ([`api::manifest::listing`]). Each problem names the key and the file.
+fn listing(m: &ModDir, shipped: &[files::Shipped], report: &mut Report) {
+    use api::manifest::listing as l;
+    let Ok(man) = &m.manifest else { return };
+    let pictures = man.icon.iter().map(|p| ("icon", p)).chain(man.images.iter().map(|p| ("images", p)));
+    let text = man.long_description.iter().map(|p| ("longDescription", p));
+    for (key, rel) in pictures.chain(text) {
+        if !shipped.iter().any(|f| f.rel == *rel) {
+            let why =
+                if m.dir.join(rel).is_file() { "which a package leaves out" } else { "and there is no such file" };
+            report.error("manifest.listing", Some(m.file_name()), format!("\"{key}\" is \"{rel}\", {why}"));
+            continue;
+        }
+        let max = if key == "longDescription" { l::LONG_DESCRIPTION_MAX } else { l::IMAGE_BYTES_MAX };
+        // (one byte past the limit read, so a file too big is said so)
+        let got = std::fs::File::open(m.dir.join(rel)).and_then(|f| {
+            let mut b = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::Read::take(f, max + 1), &mut b).map(|_| b)
+        });
+        let judged = match got {
+            Err(e) => Err(e.to_string()),
+            Ok(b) if key == "longDescription" => l::check_long_description(&b),
+            Ok(b) => l::check_picture(&b).map(|_| ()),
+        };
+        if let Err(why) = judged {
+            report.error("manifest.listing", Some(rel), format!("\"{key}\" is \"{rel}\": {why}"));
+        }
+    }
 }
 
 /// A texture pack's `textures/` (`gfx.textures`, docs/modding/textures.md): each image a PNG or a KTX2 that decodes, as
@@ -225,6 +261,87 @@ fn strings(m: &ModDir, report: &mut Report) {
         match std::fs::read(m.dir.join(&rel)).map_err(|e| e.to_string()).and_then(|b| i18n::parse(&b)) {
             Ok(_) => {}
             Err(why) => report.error("strings.json", Some(rel.as_str()), why),
+        }
+    }
+}
+
+/// The mod's typed patches (`patches/`, docs/modding/files.md#typed-patches-changing-keys-not-whole-files): each
+/// `.json` file there, at any depth, as the game finds them (a link or a name starting with `.` left out), read as the game reads
+/// it. An event flow patch's op that names an id only a later op gives is named too: the game leaves it out (the ops
+/// apply in order). What needs the game's own file (its keys, a flow's events) is checked as the game applies it.
+fn patches(m: &ModDir, report: &mut Report) {
+    const DIR: &str = "patches";
+    let mut found = Vec::new();
+    patch_files(&m.dir.join(DIR), DIR, 0, &mut found);
+    for rel in found {
+        // (a file a package leaves out, under node_modules: the game reads it from a folder mod, so it is told, but
+        // as a warning: it never stops a package that won't hold it)
+        let shipped = files::ships(&rel);
+        let mut say = |code: &'static str, text: String| {
+            if shipped {
+                report.error(code, Some(rel.as_str()), text);
+            } else {
+                report.warning(code, Some(rel.as_str()), format!("{text} (a package leaves it out)"));
+            }
+        };
+        let text = match read_patch(&m.dir.join(&rel)) {
+            Ok(text) => text,
+            Err(why) => {
+                say("patches.read", why);
+                continue;
+            }
+        };
+        match content::patch::Patch::parse(&text) {
+            Ok(p) if p.kind == content::patch::PatchKind::Flow => {
+                // (a warning: the patch alone can't tell whether the flow has an event of that name)
+                for (i, why) in content::evfl::later_ids(&p.ops) {
+                    report.warning("patches.flow", Some(rel.as_str()), format!("op {}: {why}", i + 1));
+                }
+            }
+            Ok(_) => {}
+            Err(e) => say("patches.json", e.to_string()),
+        }
+    }
+}
+
+/// A typed patch file's bytes, read no further than the game reads one: a file of [`content::patch::MAX`] bytes or
+/// more is refused, never read whole.
+fn read_patch(path: &Path) -> std::result::Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let max = content::patch::MAX;
+    let mut text = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(u64::try_from(max).unwrap_or(u64::MAX)).read_to_end(&mut text))
+        .map_err(|e| format!("cannot be read: {e}"))?;
+    if text.len() >= max {
+        return Err(format!("is {} KiB or more, which the game refuses (a patch is under {max} bytes)", max / 1024));
+    }
+    Ok(text)
+}
+
+/// The typed patch files under `dir` (its path in the mod's folder: `rel`), as the game's loader lists them: `.json`
+/// files (any case) at any depth to 16, a link or a name starting with `.` left out, in name order.
+fn patch_files(dir: &Path, rel: &str, depth: usize, out: &mut Vec<String>) {
+    if depth > 16 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    // (a link is left out, as the game's loader lists none)
+    let mut entries: Vec<(String, bool, bool)> = entries
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let ty = e.file_type().ok()?;
+            Some((e.file_name().into_string().ok()?, ty.is_dir(), ty.is_file()))
+        })
+        .filter(|(n, ..)| !n.starts_with('.'))
+        .collect();
+    entries.sort();
+    for (name, is_dir, is_file) in entries {
+        let sub = format!("{rel}/{name}");
+        if is_dir {
+            patch_files(&dir.join(&name), &sub, depth + 1, out);
+        } else if is_file && name.to_ascii_lowercase().ends_with(".json") {
+            out.push(sub);
         }
     }
 }
@@ -623,20 +740,24 @@ fn sites(m: &ModDir, report: &mut Report) {
     }
     match sites::modsites::parse_mod_table(&text, FILE) {
         Ok(rows) => {
-            let tier = sites::modsites::table_tier(&rows);
-            if let Ok(man) = &m.manifest
-                && !held_by_name(tier).iter().any(|p| man.asks(*p))
-            {
-                let own = rows.iter().filter(|r| r.tier() == "hooks.unsafe").count();
-                let what = if own > 0 {
-                    format!("{own} site{} of the mod's own", if own == 1 { "" } else { "s" })
-                } else {
-                    format!("{} row{} naming the game's sites", rows.len(), if rows.len() == 1 { "" } else { "s" })
+            let Ok(man) = &m.manifest else { return };
+            for need in sites::modsites::table_permissions(&rows) {
+                // (itself, or for a hooks tier one above it)
+                let itself = api::bindings::Permission::by_name(need).is_some_and(|p| man.asks(p));
+                if itself || held_by_name(need).iter().any(|p| man.asks(*p)) {
+                    continue;
+                }
+                let n = rows.iter().filter(|r| r.tier() == need).count();
+                let s = if n == 1 { "" } else { "s" };
+                let (what, user) = match need {
+                    sites::modsites::HOOKS_CALL => (format!("{n} function{s} to call"), "calling"),
+                    "hooks.unsafe" => (format!("{n} site{s} of the mod's own"), "a listener of"),
+                    _ => (format!("{n} row{s} naming the game's sites"), "a listener of"),
                 };
                 report.error(
                     "sites.permission",
                     Some(FILE),
-                    format!("{what}, and mod.toml does not ask for {tier}, the permission a listener of them needs"),
+                    format!("{what}, and mod.toml does not ask for {need}, the permission {user} them needs"),
                 );
             }
         }
@@ -650,14 +771,13 @@ fn sites(m: &ModDir, report: &mut Report) {
     }
 }
 
-/// The types (`--types`): the API's types written, then `tsgo --noEmit -p <folder>`, its errors as findings. Whether
+/// The types (`--types`): the API's types written, then `tsgo --noEmit -p .` in the mod, its errors as findings. Whether
 /// `tsgo` was there.
 fn types(m: &ModDir, report: &mut Report) -> Result<bool> {
     crate::apitypes::write(&m.dir, m.manifest.as_ref().ok())?;
     let Some(tsgo) = find_tsgo(&m.dir) else { return Ok(false) };
     let run = std::process::Command::new(&tsgo)
-        .args(["--noEmit", "--pretty", "false", "-p"])
-        .arg(&m.dir)
+        .args(["--noEmit", "--pretty", "false", "-p", "."])
         .current_dir(&m.dir)
         .output()
         .map_err(|e| Error::Failed(format!("{}: did not start: {e}", tsgo.display())))?;
@@ -714,12 +834,16 @@ mod tests {
 
     /// `check`'s findings of the mod at `dir`, each as `<code> <file>:<line>: <text>`.
     fn check_of(dir: &Path) -> Vec<String> {
+        findings_of(dir, Severity::Error)
+    }
+
+    fn findings_of(dir: &Path, severity: Severity) -> Vec<String> {
         let m = ModDir::open(dir).expect("a mod");
         let mut r = Report::default();
         check(&m, &mut r).expect("checked");
         r.findings
             .iter()
-            .filter(|f| f.severity == Severity::Error)
+            .filter(|f| f.severity == severity)
             .map(|f| {
                 let line = f.line.map(|l| format!(":{l}")).unwrap_or_default();
                 format!("{} {}{line}: {}", f.code, f.file.as_deref().unwrap_or("-"), f.text)
@@ -858,6 +982,55 @@ mod tests {
     }
 
     #[test]
+    fn the_listing_must_ship_and_be_pictures_and_markdown() {
+        use api::manifest::listing::LONG_DESCRIPTION_MAX;
+        let png = |w: u32, h: u32| {
+            let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+            b.extend_from_slice(&w.to_be_bytes());
+            b.extend_from_slice(&h.to_be_bytes());
+            b.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]); // (and the CRC)
+            b
+        };
+        let jpeg: &[u8] = &[0xFF, 0xD8, 0xFF, 0xC0, 0, 11, 8, 4, 56, 7, 128, 1, 1, 0x11, 0];
+        let man = json!({"icon": "media/icon.png", "images": ["media/cover.jpg"], "longDescription": "DESCRIPTION.md"});
+        let s = test_mod("check-listing", man, &[("DESCRIPTION.md", "# Hi\n")]);
+        std::fs::create_dir_all(s.path().join("media")).unwrap();
+        std::fs::write(s.path().join("media/icon.png"), png(512, 512)).unwrap();
+        std::fs::write(s.path().join("media/cover.jpg"), jpeg).unwrap();
+        let all = check_of(s.path());
+        assert!(!has(&all, &["manifest.listing"]), "{all:#?}");
+
+        // (bad magic, too small, too big, not UTF-8, missing, left out of a package)
+        std::fs::write(s.path().join("media/icon.png"), b"GIF89a, not a picture").unwrap();
+        std::fs::write(s.path().join("media/cover.jpg"), png(8, 8)).unwrap();
+        std::fs::write(s.path().join("DESCRIPTION.md"), b"\xff\xfe").unwrap();
+        let all = check_of(s.path());
+        assert!(has(&all, &["manifest.listing", "media/icon.png", "\"icon\"", "PNG or a JPEG"]), "{all:#?}");
+        assert!(has(&all, &["manifest.listing", "media/cover.jpg", "\"images\"", "16 to 4096"]), "{all:#?}");
+        assert!(has(&all, &["manifest.listing", "DESCRIPTION.md", "\"longDescription\"", "UTF-8"]), "{all:#?}");
+        let mut big = png(64, 64);
+        big.resize(5 << 20, 0);
+        std::fs::write(s.path().join("media/icon.png"), big).unwrap();
+        std::fs::write(s.path().join("DESCRIPTION.md"), vec![b'a'; usize::try_from(LONG_DESCRIPTION_MAX).unwrap() + 1])
+            .unwrap();
+        let all = check_of(s.path());
+        assert!(has(&all, &["\"icon\"", "4 MiB"]), "{all:#?}");
+        assert!(has(&all, &["\"longDescription\"", "64 KiB"]), "{all:#?}");
+
+        let s = test_mod(
+            "check-listing-gone",
+            json!({"icon": "media/none.png", "images": [".hidden/cover.png"]}),
+            &[(".hidden/cover.png", "x")],
+        );
+        let all = check_of(s.path());
+        assert!(
+            has(&all, &["manifest.listing", "\"icon\" is \"media/none.png\", and there is no such file"]),
+            "{all:#?}"
+        );
+        assert!(has(&all, &["manifest.listing", "\".hidden/cover.png\", which a package leaves out"]), "{all:#?}");
+    }
+
+    #[test]
     fn game_language_texts_are_checked_as_the_game_reads_them() {
         let s = test_mod(
             "check-languages",
@@ -899,6 +1072,52 @@ mod tests {
         assert!(has(&e, &["strings.json strings/pt-BR.json"]), "a number is no text: {e:#?}");
         assert!(has(&e, &["strings.file strings/english.txt"]), "{e:#?}");
         assert!(has(&e, &["strings.lang strings/x_y.json"]), "{e:#?}");
+    }
+
+    #[test]
+    fn typed_patches_are_read_as_the_game_reads_them_and_a_flow_ops_order_is_checked() {
+        let flow = |ops: &str| format!(r#"{{"target": "Event/EventFlow/A.bfevfl.zs", "flow": [{ops}]}}"#);
+        let (first, second) = (
+            r#"{"op": "action", "id": "First", "actor": "A", "action": "B", "next": "Second"}"#,
+            r#"{"op": "action", "id": "Second", "actor": "A", "action": "B", "next": "Event1"}"#,
+        );
+        let s = test_mod(
+            "check-patches",
+            json!({}),
+            &[
+                (
+                    "patches/Life/Octorok.json",
+                    r#"{"target": "Life/A.bgyml", "ops": [{"op": "set", "path": "N", "value": 1}]}"#,
+                ),
+                ("patches/Event/Good.json", &flow(&format!("{second}, {first}"))),
+                ("patches/Event/Order.JSON", &flow(&format!("{first}, {second}"))),
+                ("patches/Deep/Broken.json", r#"{"target": "Event/EventFlow/A.bfevfl.zs", "flow": [{"op": "bogus"}]}"#),
+                ("patches/NoJson.json", "{"),
+                ("patches/.hidden/Broken.json", "{"),
+                ("patches/notes.txt", "not a patch"),
+                ("patches/node_modules/dep/package.json", "{\"name\": \"dep\"}"),
+            ],
+        );
+        // (over the game's limit: refused before it is read whole)
+        let big = format!(r#"{{"target": "Life/A.bgyml", "ops": [], "pad": "{}"}}"#, "x".repeat(content::patch::MAX));
+        std::fs::write(s.path().join("patches/Big.json"), big).unwrap();
+        let e = check_of(s.path());
+        let w = findings_of(s.path(), Severity::Warning);
+        assert!(!has(&e, &["patches/Life/Octorok.json"]), "a good patch: {e:#?}");
+        assert!(!has(&e, &["patches/Event/Good.json"]), "the order that works: {e:#?}");
+        // (a warning: the patch alone can't tell whether the flow has an event "Second")
+        assert!(
+            has(&w, &["patches.flow patches/Event/Order.JSON", "op 1: its \"next\" is \"Second\", the id of op 2"]),
+            "{w:#?}"
+        );
+        assert!(!has(&e, &["patches.flow"]), "{e:#?}");
+        assert!(has(&e, &["patches.read patches/Big.json", "1024 KiB or more"]), "{e:#?}");
+        // (read as the game reads a folder mod, but a package leaves it out: never an error)
+        assert!(has(&w, &["patches.json patches/node_modules/dep/package.json", "a package leaves it out"]), "{w:#?}");
+        assert!(!has(&e, &["node_modules"]), "{e:#?}");
+        assert!(has(&e, &["patches.json patches/Deep/Broken.json", "op 1"]), "{e:#?}");
+        assert!(has(&e, &["patches.json patches/NoJson.json"]), "{e:#?}");
+        assert!(!has(&e, &[".hidden"]) && !has(&e, &["notes.txt"]), "as the game lists them: {e:#?}");
     }
 
     #[test]

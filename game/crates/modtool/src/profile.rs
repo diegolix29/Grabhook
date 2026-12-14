@@ -172,15 +172,32 @@ pub use launcher_profile::EditGuard;
 /// while it reads, changes and writes it: the launcher, the builder, these tools. It waits a moment for another edit
 /// to finish (`launcher_profile::EDIT_WAIT`), then is [`ProfileError::Locked`].
 pub fn edit_lock(profile: &Path) -> Result<EditGuard> {
-    launcher_profile::edit_lock(profile).map_err(|e| match e {
+    // A pack may have been renamed away while this editor waited on its old lock file.
+    let pack = profile.parent().is_some_and(|p| p.ends_with("modpacks"));
+    let lock = if pack {
+        EditGuard::take_existing(profile, launcher_profile::EDIT_WAIT)
+    } else {
+        launcher_profile::edit_lock(profile)
+    };
+    let guard = lock.map_err(|e| match e {
         launcher_profile::LockError::Busy => ProfileError::Locked(profile.join(LOCK_FILE)),
         launcher_profile::LockError::Io(e) => ProfileError::io(profile.join(LOCK_FILE), e),
-    })
+    })?;
+    if pack && (!profile.join("modpack.json").is_file() || !profile.join("profile.json").is_file()) {
+        return Err(ProfileError::Refused("the pack is no longer installed".into()));
+    }
+    Ok(guard)
 }
 
 /// The profile at `dir` read, changed by `f` and written back (only when `f` changed it), all under its edit lock.
 pub fn edit<T>(dir: &Path, f: impl FnOnce(&mut Profile) -> Result<T>) -> Result<T> {
-    let _lock = edit_lock(dir)?;
+    let lock = edit_lock(dir)?;
+    edit_held(dir, &lock, f)
+}
+
+/// [`edit`] by a caller that holds the profile's edit lock already (`_held`, from [`edit_lock`]): a check, the files'
+/// change and the profile's under one lock, none taking it again.
+pub fn edit_held<T>(dir: &Path, _held: &EditGuard, f: impl FnOnce(&mut Profile) -> Result<T>) -> Result<T> {
     let mut p = Profile::read(dir)?;
     let before = p.to_text();
     let out = f(&mut p)?;
@@ -382,6 +399,14 @@ impl Entry {
                 self.members.retain(|(k, _)| k != "version" && k != "hash");
                 put(&mut self.members, "path", raw(json_string(path)));
             }
+        }
+    }
+
+    /// The key `key` set to `value` in its place (after the others when new), or taken out (`None`).
+    pub fn set_value(&mut self, key: &str, value: Option<&serde_json::Value>) {
+        match value {
+            Some(v) => put(&mut self.members, key, raw(serde_json::to_string(v).unwrap_or_else(|_| "null".into()))),
+            None => self.members.retain(|(k, _)| k != key),
         }
     }
 
@@ -947,7 +972,8 @@ impl Trust {
         &self,
         open: impl FnMut(&Path, bool) -> std::io::Result<F>,
     ) -> Result<()> {
-        let data = self.text.as_deref().unwrap_or_default();
+        // (no file and nothing set: none written, never an empty one, which the loader warns is no list)
+        let Some(data) = self.text.as_deref() else { return Ok(()) };
         launcher_profile::write_file_in_place_by(&self.path, data, open).map_err(|e| ProfileError::io(&self.path, e))
     }
 }
@@ -981,6 +1007,7 @@ pub fn known_profiles(cx: &BuilderCx<'_>) -> Vec<PathBuf> {
 /// with a profile's folder and no context (the builder's storage budget).
 #[must_use]
 pub fn profiles_beside(dir: &Path) -> Vec<PathBuf> {
+    let dir = crate::packs::parent(dir).unwrap_or(dir);
     let mut out = vec![dir.to_path_buf()];
     if let Some(parent) = dir.parent()
         && let Ok(entries) = std::fs::read_dir(parent)
@@ -989,6 +1016,11 @@ pub fn profiles_beside(dir: &Path) -> Vec<PathBuf> {
             entries.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| *p != dir && p.join(FILE).is_file()).collect();
         siblings.sort();
         out.extend(siblings);
+    }
+    for i in 0..out.len() {
+        if let Ok(entries) = std::fs::read_dir(out[i].join("modpacks")) {
+            out.extend(entries.flatten().map(|e| e.path()).filter(|p| crate::packs::parent(p).is_some()));
+        }
     }
     out
 }

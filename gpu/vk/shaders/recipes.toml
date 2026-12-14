@@ -24,6 +24,12 @@ builtin = [
     { name = "clear_vert", source = "clear.vert", target = "vulkan1.3" },
     { name = "dlss_actor_frag", source = "dlss_actor.frag", target = "vulkan1.3" },
     { name = "dlss_actor_vert", source = "dlss_actor.vert", target = "vulkan1.3" },
+    { name = "dlss_capture_frag", source = "dlss_capture.frag", target = "vulkan1.3" },
+    { name = "dlss_capture_vert", source = "dlss_capture.vert", target = "vulkan1.3" },
+    { name = "dlss_flow_frag", source = "dlss_flow.frag", target = "vulkan1.3" },
+    { name = "dlss_flow_vert", source = "dlss_flow.vert", target = "vulkan1.3" },
+    { name = "dlss_scroll_frag", source = "dlss_scroll.frag", target = "vulkan1.3" },
+    { name = "dlss_scroll_vert", source = "dlss_scroll.vert", target = "vulkan1.3" },
     { name = "dlss_out_comp", source = "dlss_out.comp", target = "vulkan1.3" },
     { name = "dlss_out_rgba_comp", source = "dlss_out.comp", target = "vulkan1.3", defines = ["DLSS_RGBA16F"] },
     { name = "dlss_nr_composite_comp", source = "dlss_nr_composite.comp", target = "vulkan1.3" },
@@ -186,7 +192,7 @@ variants = [
 # reversed and the motion is at the render extent -- because the inputs are the ones the upscaler is
 # already given (gpu/vk/vk_fsr3fi.cpp). The names are interpolation's own, not the upscaler's: its
 # low-resolution motion option is LOW_RES_, where the upscaler's is LOW_RESOLUTION_. A name the SDK
-# does not read is dropped without a word, so tests/test_fsr3_shader_options.py checks each one.
+# does not read is dropped without a word, so tests/py/test_fsr3_shader_options.py checks each one.
 [fsr3.interpolation]
 passes = "third_party/fidelityfx-sdk/shaders/frameinterpolation"
 options = [

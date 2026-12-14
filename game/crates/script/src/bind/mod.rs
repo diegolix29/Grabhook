@@ -580,7 +580,7 @@ fn api_on(m: &ModState, ei: usize, args: &[Val]) -> JsResult<Val> {
         // or the filter it keeps in place of the one given: a flag named by its id, as its game name)
         let answer = match &matcher {
             Some(f) => {
-                let watched = watched_now(m, ei);
+                let watched = watched_now(m);
                 m.shared.full.with(|s| s.map(|s| m.shared.hooks.watch_refused(s, &m.id, ev.path, f, &watched)))
             }
             None => None,
@@ -604,6 +604,9 @@ fn api_on_handle(m: &ModState, ei: usize, h: Handle, args: &[Val]) -> JsResult<V
     let what = format!("{owner}.{}.on()", ev.name);
     sub_enter(m, &what, ev.permission, ev.feature)?;
     no_options(m, &what, args)?;
+    if let Some(Err(e)) = m.shared.full.with(|s| s.map(|s| s.check_handle_subscription(&m.id, h))) {
+        return Err(throw_api(m, &what, &e));
+    }
     let mut sub = plain_sub(SubKind::Event(ei), &args[0]);
     sub.handle = Some(h);
     subscribe(m, &what, sub)
@@ -684,10 +687,15 @@ pub(crate) fn subscriptions(m: &ModState, ei: usize) -> Vec<(ModId, Option<Value
         .collect()
 }
 
-/// Every mod's live subscription to event `ei` on this thread (the mods' runtimes, the one asking among them): what a
-/// watched event's service counts.
-fn watched_now(m: &ModState, ei: usize) -> Vec<(ModId, Option<Value>)> {
-    m.shared.mods().iter().flat_map(|o| subscriptions(o, ei)).collect()
+/// Every mod's live subscription to a watched event (`filter_required`) on this thread (the mods' runtimes, the one
+/// asking among them): what a watched event's service counts, the watches of one kind shared by several events
+/// (`game.flagChanged` and `game.flagsChanged`) together. Each filter says which event it is of by its fields.
+fn watched_now(m: &ModState) -> Vec<(ModId, Option<Value>)> {
+    let events = &m.shared.tables.events;
+    let watched: Vec<usize> =
+        (0..events.len()).filter(|&ei| events[ei].filter.as_ref().is_some_and(|f| f.required)).collect();
+    let mods = m.shared.mods();
+    watched.iter().flat_map(|&ei| mods.iter().flat_map(move |o| subscriptions(o, ei))).collect()
 }
 
 // ---- firing
@@ -706,10 +714,24 @@ pub(crate) fn listener_where(t: &Tables, ei: usize) -> String {
     }
 }
 
+/// What a fire hands its subscribers: one payload, to each whose filter takes it; or one made for each from its filter
+/// (`ScriptHost::fire_each`: `None` tells it nothing).
+pub(crate) enum Payload<'a> {
+    One(&'a Value),
+    Each(&'a mut dyn FnMut(Option<&Value>) -> Option<Value>),
+}
+
 /// One mod's subscribers of the event (of the one handle, when given), in the order it subscribed, each with its own
 /// copy of the payload and its own budget. A listener added during the round waits for the next; one taken off is not
 /// called.
-pub(crate) fn fire_mod(m: &ModState, ei: usize, handle: Option<Handle>, payload: &Value, round: u64, at: &str) {
+pub(crate) fn fire_mod(
+    m: &ModState,
+    ei: usize,
+    handle: Option<Handle>,
+    payload: &mut Payload<'_>,
+    round: u64,
+    at: &str,
+) {
     let ev = &m.shared.tables.events[ei];
     if m.stopped.get() || !delivered(m, ev.permission) {
         return;
@@ -719,7 +741,7 @@ pub(crate) fn fire_mod(m: &ModState, ei: usize, handle: Option<Handle>, payload:
         if m.stopped.get() {
             break;
         }
-        let f = {
+        let (f, made) = {
             let b = m.bind.borrow();
             let Some(s) = b.subs.get(i) else { break };
             if s.kind != SubKind::Event(ei) || s.round == round {
@@ -730,13 +752,22 @@ pub(crate) fn fire_mod(m: &ModState, ei: usize, handle: Option<Handle>, payload:
             {
                 continue;
             }
-            if !filter_takes(s.matcher.as_ref(), payload) {
-                continue;
-            }
-            match &s.func {
-                Some(f) => f.clone(), // (the slot may be taken off while it runs: the call holds its own)
-                None => continue,
-            }
+            // (the slot may be taken off while it runs: the call holds its own)
+            let Some(f) = s.func.clone() else { continue };
+            let made = match payload {
+                Payload::One(p) if filter_takes(s.matcher.as_ref(), p) => None,
+                Payload::One(_) => continue,
+                Payload::Each(make) => match make(s.matcher.as_ref()) {
+                    Some(p) => Some(p),
+                    None => continue,
+                },
+            };
+            (f, made)
+        };
+        let payload = match (&made, &*payload) {
+            (Some(p), _) => p,
+            (None, Payload::One(p)) => *p,
+            (None, Payload::Each(_)) => continue,
         };
         m.cx.update_stack_top();
         match values::to_js(m, payload, false) {
@@ -1060,6 +1091,11 @@ struct CallHostImpl<'a> {
 }
 
 impl CallHost for CallHostImpl<'_> {
+    fn release_handle_events(&mut self, children: &[Handle]) {
+        let retired: std::collections::HashSet<_> = children.iter().copied().collect();
+        free_handle_subs(self.m, |handle| retired.contains(&handle));
+    }
+
     fn promise(&mut self) -> Promise {
         let m = self.m;
         let id = m.shared.promise_serial.get() + 1;
@@ -1366,9 +1402,12 @@ pub(crate) fn api_call(m: &ModState, fi: usize, this_handle: Option<Handle>, arg
     // a handle released: its events' subscriptions go with it (they would never fire again)
     if res.is_ok()
         && f.dispose
-        && let (Some(h), Some(ht)) = (this_handle, f.handle)
+        && let Some(h) = this_handle
+        && let Some(ht) = f.handle
     {
-        free_handle_subs(m, h, ht);
+        free_handle_subs(m, |handle| {
+            usize::from(handle.ty) == ht && handle.id == h.id && handle.generation == h.generation
+        });
     }
     let promise = frame_state.promise;
     let kept_as = frame_state.kept_as;
@@ -1463,7 +1502,7 @@ fn call_args(
         let structured = i < 32 && (f.json_args >> i) & 1 == 1;
         let record = i < 32 && (f.record_args >> i) & 1 == 1;
         let arg = if structured {
-            values::to_json(m, a)
+            values::to_json(m, a, f.path == "hooks.call")
         } else if record {
             // (a record's bit is a list of records' too: an array goes as one, anything else as a record)
             values::to_record_list(m, a)
@@ -1500,19 +1539,14 @@ fn bytes_and_handles_as_text(m: &ModState, args: &[Val], vals: &mut [Value]) -> 
     Ok(again)
 }
 
-/// Lets go of every subscription to events of handle `h` (of handle type `ht`), as it is released.
-fn free_handle_subs(m: &ModState, h: Handle, ht: usize) {
-    let t = m.shared.tables;
+/// A released handle and any children retired with it no longer have live event subscriptions.
+fn free_handle_subs(m: &ModState, retired: impl Fn(Handle) -> bool) {
     let ids: Vec<u32> = m
         .bind
         .borrow()
         .subs
         .iter()
-        .filter(|s| {
-            s.func.is_some()
-                && matches!(s.kind, SubKind::Event(e) if t.events[e].handle == Some(ht))
-                && s.handle.is_some_and(|sh| sh.id == h.id && sh.generation == h.generation)
-        })
+        .filter(|s| s.func.is_some() && s.handle.is_some_and(&retired))
         .map(|s| s.id)
         .collect();
     for id in ids {
@@ -1831,8 +1865,13 @@ mod tests {
 
     /// A mod's runtime over hand-made tables (no services lent), its entry `src` run.
     fn runtime(src: &str) -> std::rc::Rc<ModState> {
+        runtime_with(src, Vec::new())
+    }
+
+    /// [`runtime`] over tables with these events.
+    fn runtime_with(src: &str, events: Vec<tables::EvDesc>) -> std::rc::Rc<ModState> {
         let shared = Shared::new(
-            tables::fake::tables(Vec::new(), Vec::new()),
+            tables::fake::tables(Vec::new(), events),
             &[],
             Box::new(crate::runtime::ServiceHooks),
             std::sync::Arc::new(api::call::Settlements::default()),
@@ -1875,7 +1914,19 @@ mod tests {
 
     #[test]
     fn an_events_subscriptions_are_listed_with_their_filters() {
-        let m = runtime("globalThis.on = () => {};\n");
+        // (two events, then a watched one: its filter required)
+        let ev = |name: &'static str, required: bool| tables::EvDesc {
+            path: name,
+            ns: Some(1),
+            name,
+            permission: None,
+            feature: None,
+            handle: None,
+            to_mod: false,
+            filter: required.then_some(tables::EventFilter { name: "F", parse: None, required }),
+            filter_ids: false,
+        };
+        let m = runtime_with("globalThis.on = () => {};\n", vec![ev("a", false), ev("b", false), ev("w", true)]);
         let f = m.cx.get(&m.cx.global(), "on").expect("the global");
         let filter = Value::Record(vec![("flag".into(), Value::String("A".into()))]);
         let mut with = plain_sub(SubKind::Event(0), &f);
@@ -1887,8 +1938,10 @@ mod tests {
         assert_eq!(subscriptions(&m, 0), vec![(id.clone(), Some(filter)), (id.clone(), None)]);
         slot_free(&m, a);
         assert_eq!(subscriptions(&m, 0), vec![(id, None)]);
-        // (the thread's mods: this one, which watched_now counts)
-        assert_eq!(watched_now(&m, 1).len(), 1);
+        // (the thread's mods: this one, which watched_now counts, its watched events' subscriptions alone)
+        assert!(watched_now(&m).is_empty(), "events 0 and 1 are not watched");
+        sub_take(&m, plain_sub(SubKind::Event(2), &f), "a test").expect("a slot");
+        assert_eq!(watched_now(&m).len(), 1);
         m.destroy();
     }
 

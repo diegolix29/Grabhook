@@ -43,6 +43,8 @@ pub mod actors;
 pub mod animations;
 pub mod audio;
 pub mod audio_mix;
+mod benchmark;
+pub mod calls;
 pub mod camera;
 pub mod content;
 pub mod curve;
@@ -64,6 +66,8 @@ pub mod input;
 pub mod inspect;
 pub mod items;
 pub mod longshot;
+pub mod map;
+pub mod materials;
 pub mod memory;
 pub mod menu_flow;
 pub mod menu_input;
@@ -72,16 +76,19 @@ pub mod mods_host;
 pub mod native;
 pub mod nav;
 pub mod net;
+mod nfd_fold;
 pub mod notices;
 pub mod ogg;
 pub mod output;
 pub mod pad_routes;
 mod pause_menu;
 pub mod poses;
+mod progress;
 pub mod recordings;
 pub mod renderer_reasons;
 pub mod restart_note;
 pub mod rules;
+pub mod served;
 pub mod settings_host;
 mod settings_push;
 pub mod shared;
@@ -89,8 +96,10 @@ mod slots;
 mod stats;
 mod store;
 pub mod time;
+mod title_menu;
 pub mod together;
 pub mod ui;
+pub mod ui_map;
 pub mod world;
 pub mod writes;
 
@@ -173,6 +182,9 @@ pub struct Services {
     world: RefCell<world::WorldService>,
     nav: RefCell<nav::NavService>,
     pause_menu: RefCell<pause_menu::PauseMenuService>,
+    map: RefCell<map::MapService>,
+    title_menu: RefCell<title_menu::TitleMenuService>,
+    progress: RefCell<progress::ProgressService>,
     settings_host: RefCell<settings_host::SettingsHostService>,
     mods_host: RefCell<mods_host::ModsHostService>,
     memory: RefCell<memory::MemoryService>,
@@ -230,7 +242,11 @@ impl Services {
             cfg.save_profile.as_deref(),
             cfg.launcher_profile,
         );
-        let shots_dir = cfg.storage_root.parent().map(|user| user.join("screenshots"));
+        // Screenshots belong to the player even when a pack supplies its own mod store.
+        let shots_dir = host_sys::paths::dir(host_sys::paths::Dir::User)
+            .as_deref()
+            .or_else(|| cfg.storage_root.parent())
+            .map(|user| user.join("screenshots"));
         let storage = Storage::new(StorageConfig {
             disk: Arc::clone(&cfg.disk),
             root: cfg.storage_root,
@@ -265,6 +281,9 @@ impl Services {
             world: RefCell::default(),
             nav: RefCell::default(),
             pause_menu: RefCell::default(),
+            map: RefCell::default(),
+            title_menu: RefCell::default(),
+            progress: RefCell::default(),
             settings_host: RefCell::default(),
             mods_host: RefCell::default(),
             memory: RefCell::default(),
@@ -391,6 +410,7 @@ impl Services {
     pub fn mod_starting(&mut self, main: &MainThread, id: &ModId, m: &Arc<ModManifest>, grants: &Grants, system: bool) {
         self.manifests.get_mut().insert(id.clone(), Arc::clone(m));
         self.perms.get_mut().started(id.as_str(), grants.clone());
+        self.pause_menu_followers(id);
         let storage = self.storage.get_mut();
         // (any mod may write the game's state, so the journal follows the saves whatever it holds)
         storage.watch(main);
@@ -420,6 +440,7 @@ impl Services {
         self.journal.get_mut().undo(id);
         self.claims.get_mut().gone(id.as_str());
         self.perms.get_mut().gone(id.as_str());
+        self.pause_menu_followers(id);
         self.settings.get_mut().detach(id.as_str());
         self.running.get_mut().remove(id);
         Rc::make_mut(self.load_order.get_mut()).retain(|o| o != id);
@@ -431,6 +452,7 @@ impl Services {
         self.input_gone(id);
         self.items_gone(id);
         self.actors_gone(id);
+        self.map_gone(id);
         self.world_gone(main, id);
         self.nav_gone(main, id);
         self.reshade_split_drop(id);
@@ -450,13 +472,16 @@ impl Services {
 
     /// `storage.save.loaded` (order 1, after `frame`, before `update`), when the save's data changed.
     pub fn loaded_events(&mut self, main: &MainThread) -> Vec<Outgoing> {
-        self.storage
-            .get_mut()
+        let storage = self.storage.get_mut();
+        storage
             .take_loaded(main)
             .map(|slot| Outgoing {
                 path: "storage.save.loaded",
                 to: None,
-                payload: Value::Record(vec![("slot".into(), slot.map_or(Value::Null, |s| Value::Int(i64::from(s))))]),
+                payload: Value::Record(vec![
+                    ("slot".into(), slot.map_or(Value::Null, |s| Value::Int(i64::from(s)))),
+                    ("playthroughId".into(), Value::String(storage.playthrough_id().to_string())),
+                ]),
             })
             .into_iter()
             .collect()

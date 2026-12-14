@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use api::ModId;
 use api::services::Services;
+use game_core::menus::pause_pages::{self, testing as pause_menu};
 use game_sites::MainThread;
 use serde_json::{Value as J, json};
 
@@ -261,6 +262,13 @@ fn item_reason(name: &str) -> Option<game_core::items::Reason> {
         "museumReturn" => R::MuseumReturn,
         _ => return None,
     })
+}
+
+fn pause_tab(tab: pause_menu::Page) -> J {
+    match tab {
+        pause_menu::Page::Stock(name) => J::from(name),
+        pause_menu::Page::Mod { owner, id, label } => json!({ "owner": owner, "id": id, "label": label }),
+    }
 }
 
 /// One call of the fake game's.
@@ -520,7 +528,8 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
             let key = str_of(&a["id"], "setSetting(id, value): the id")?.to_owned();
             let value = a["value"].to_string();
             let m = g.systems.iter_mut().find(|m| m.name == name).ok_or("systemMod: no such system mod")?;
-            match (started && !m.off, services) {
+            // (after fresh(), before the next frame: the new game's, set at its start, as the player's before it starts)
+            match (started && !g.restart_wanted && !m.off, services) {
                 (true, Some(s)) => {
                     let man = Arc::clone(&m.manifest);
                     let ok = s.settings.borrow_mut().player_set(
@@ -535,14 +544,21 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
                         return Err(format!("setSetting(\"{key}\", {value}): not one of the setting's values"));
                     }
                 }
-                _ => m.settings_waiting.push((key, value)),
+                _ => {
+                    // (after fresh(): refused at once, as in play, though set at the new game's start)
+                    if started && !api::settings::Settings::player_value_ok(&m.manifest, &key, &value) {
+                        return Err(format!("setSetting(\"{key}\", {value}): not one of the setting's values"));
+                    }
+                    m.settings_waiting.push((key, value))
+                }
             }
             Ok(J::Null)
         }
         "setSetting" => {
             let id = str_of(&a["id"], "setSetting(id, value): the id")?;
             let value = a["value"].to_string();
-            match (started, services) {
+            // (after fresh(), before the next frame: the new game's, set at its start, as the player's before it starts)
+            match (started && !g.restart_wanted, services) {
                 (true, Some(s)) => {
                     let m = s.manifest(&g.id).ok_or("setSetting: the mod has no manifest")?;
                     let ok = s.settings.borrow_mut().player_set(
@@ -557,7 +573,14 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
                         return Err(format!("setSetting(\"{id}\", {value}): not one of the setting's values"));
                     }
                 }
-                _ => g.settings_waiting.push((id.to_owned(), value)),
+                _ => {
+                    // (after fresh(): refused at once, as in play, though set at the new game's start)
+                    let man = services.and_then(|s| s.manifest(&g.id));
+                    if started && man.is_some_and(|m| !api::settings::Settings::player_value_ok(&m, id, &value)) {
+                        return Err(format!("setSetting(\"{id}\", {value}): not one of the setting's values"));
+                    }
+                    g.settings_waiting.push((id.to_owned(), value))
+                }
             }
             Ok(J::Null)
         }
@@ -792,7 +815,23 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
             Ok(J::Null)
         }
         "paused" => Ok(json!(game_core::pause::held())),
+        // (what the game reads each frame for the running mods: their cost to its frame while they only wait)
+        "watched" => Ok(json!({
+            "flags": game_core::watch::flags_count(main.ok_or("watched: off the main thread")?),
+            "items": game_core::items::watching(),
+        })),
         "hudHidden" => Ok(json!(!g.world.hud_shown())),
+        // (the markers the game's own reader takes, before the world layer's count and distance; one refused: not there)
+        "markers" => {
+            let s = services.ok_or("markers: no game")?;
+            let map = s.game_state_now().map;
+            Ok(J::Array(
+                s.markers(map.as_deref())
+                    .into_iter()
+                    .map(|m| json!({ "x": m.at[0], "y": m.at[1], "z": m.at[2], "map": m.map, "label": m.label }))
+                    .collect(),
+            ))
+        }
         "actionPrompt" => Ok(game_core::action_prompt::shown()
             .map_or(J::Null, |(button, command)| json!({ "button": button, "command": command }))),
         // (the Insert menu: the renderer's declarations and the Mods tab a test gives, testing_game::menu)
@@ -819,6 +858,11 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
         //  the least of several samples' most) and compares that with its ceiling times cpuScale, read once after the
         //  samples. cpuScale is cpu_ref's: the reference work's least thread CPU time now over QUIET_NS, at least 1, so
         //  it only ever loosens a ceiling, by as much as this PC is slower now than the dev PC was quiet)
+        //  (refused where the tests run beside others, tests.rs's shards: there a CPU time says nothing of the mod)
+        "cpuScale" if super::cpu_ref::refused() => Err(
+            "game.cpuScale: this test times its CPU beside other tests: name it in tests.rs's TIMED, which runs alone"
+                .into(),
+        ),
         "cpuScale" => Ok(json!(super::cpu_ref::scale())),
         // (an unoptimised build's script engine: its times are not the mod's cost, a ceiling set for the release's
         //  engine means nothing there)
@@ -848,6 +892,74 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
             Ok(J::Null)
         }
         "menuSetLang" => super::menu::set_lang(a),
+        "menuSetGameLang" => {
+            let code = str_of(a, "setGameLang(code): the code")?;
+            // (one game language: content.read's own and longshot/i18n's)
+            g.reader.set(&json!({ "language": code }));
+            host_sys::fake::set_game_language(code, code);
+            Ok(J::Null)
+        }
+        "menuPauseButtons" => Ok(J::from(game_core::pause_buttons::labels())),
+        "menuPausePages" => Ok(J::Array(pause_menu::pages().into_iter().map(pause_tab).collect())),
+        "menuActivePage" => Ok(pause_menu::active().map_or(J::Null, pause_tab)),
+        "menuOpenPause" | "menuSelectPage" => {
+            let (owner, id) = if let Some(stock) = a.as_str() {
+                (None, stock)
+            } else {
+                let owner = match a.get("owner") {
+                    Some(value) => str_of(value, "pause page owner")?,
+                    None => g.id.as_str(),
+                };
+                (Some(owner), str_of(&a["id"], "pause page id")?)
+            };
+            let open = op == "menuOpenPause";
+            pause_menu::select(open, owner, id)?;
+            if open {
+                g.world.set_game_paused(true);
+            }
+            Ok(J::Null)
+        }
+        "menuClosePause" => {
+            pause_menu::close();
+            g.world.set_game_paused(false);
+            Ok(J::Null)
+        }
+        "menuPauseFooter" => {
+            if pause_pages::active_page().is_none() {
+                return Ok(J::Array(Vec::new()));
+            }
+            let Some(page) = pause_pages::hosted_page() else { return Ok(J::Array(Vec::new())) };
+            Ok(J::Array(
+                page.footer
+                    .iter()
+                    .filter(|a| a.visible)
+                    .map(|action| {
+                        let button = action.button.map(|b| super::input::BUTTONS[usize::from(b)]);
+                        json!({ "label": action.label, "button": button, "enabled": action.enabled })
+                    })
+                    .collect(),
+            ))
+        }
+        "menuPressFooter" => {
+            let index =
+                a.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or("pressFooter expects a nonnegative index")?;
+            if let Some((visit, key)) = pause_menu::footer_target(index) {
+                g.ui.click_pause_footer(visit, key);
+            }
+            Ok(J::Null)
+        }
+        "menuPressFooterButton" => {
+            let button = match a.as_str() {
+                Some(key @ ("a" | "x" | "y" | "zl" | "zr")) => key,
+                _ => return Err("pressFooterButton expects a pause footer shortcut".into()),
+            };
+            if let Some(index) = super::input::BUTTONS.iter().position(|&b| b == button) {
+                pause_menu::press_footer_button(index);
+                // Resolve each read before another helper can change focus or the binding.
+                g.ui.tick(&game_ui::input::Input::default());
+            }
+            Ok(J::Null)
+        }
         "menuPreview" => super::menu::preview(a),
         "menuCaps" => super::menu::caps(a),
         "frameStats" => super::menu::stats(a),
@@ -985,6 +1097,10 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
         "content" => Ok(g.content.clone().unwrap_or(J::Null)),
         "sitesReach" => g.sites.reach(str_of(&a["name"], "sites.reach(name): the site")?, &a["args"]),
         "sitesValue" => Ok(json!(g.sites.value(str_of(&a["name"], "sites.value(name): the site")?))),
+        "sitesAnswer" => {
+            g.sites.answer(str_of(&a["name"], "sites.answer(name): the function")?, &a["results"]).map(|()| J::Null)
+        }
+        "sitesCalls" => g.sites.calls(str_of(&a["name"], "sites.calls(name): the function")?),
         "sitesNotBuilt" => {
             let name = str_of(&a["name"], "sites.notBuilt(name): the site")?;
             let why = a["why"].as_str().unwrap_or("not found in this game's code");
@@ -1019,6 +1135,9 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
                 return Err("contentData(data): an object".into());
             }
             g.reader.set(a);
+            if let Some(code) = a.get("language").and_then(J::as_str) {
+                host_sys::fake::set_game_language(code, code);
+            }
             Ok(J::Null)
         }
         "romfsActors" => {
@@ -1121,6 +1240,17 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
             g.restart();
             Ok(J::Null)
         }
+        "mapOpen" => g.map.open(a),
+        "mapMinimap" => g.map.minimap(a),
+        "mapPage" => g.map.page(a),
+        "mapPlaces" => g.map.places(a),
+        "mapMarkers" => Ok(g.map.markers()),
+        "mapOverrides" => Ok(g.map.overrides()),
+        "mapCursor" => Ok(g.map.cursor_state()),
+        "mapMoveCursor" => g.map.move_cursor(a),
+        "mapChoose" => g.map.choose(),
+        "naviLines" => Ok(g.map.set_navi(a)),
+        "naviSaid" => Ok(g.map.said()),
         "gfxShapes" => Ok(services.map_or(J::Array(Vec::new()), |s| s.world_shapes_of(&ModId::new(g.id.as_str())))),
         "gfxItems" => Ok(g.drawn.items()),
         "gfxEffects" => {

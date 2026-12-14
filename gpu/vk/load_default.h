@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // (longshot) When kept programs are loaded, where RX_VK_LOAD does not say: at their create calls (create) or all before the
-// title (start), and the safety net that takes an install back to start. Nothing of Vulkan here: tests/test_load_default.py.
+// title (start), and the safety net that takes an install back to start. Nothing of Vulkan here: gpu/vk/tests/pipeline/load_default.cpp.
 #pragma once
 #include <cstdint>
 #include <cstdio>
@@ -151,6 +151,22 @@ inline bool start_cost_write(const std::string& path, uint32_t mb) {
                                           "the title, so the next ones load programs when the game makes them. Delete this file "
                                           "to have it tried again.\n")) > 0;
     return std::fclose(f) == 0 && ok;
+}
+
+// A temporary system/cgroup pressure stop says nothing about the cost of a completed preload.
+// Skip it once on the next automatic start, without changing the measured cost or the wait marker.
+inline std::string pressure_skip_path(const std::string& marker_path) { return marker_path + ".pressure"; }
+inline bool pressure_skip_write(const std::string& marker_path) {
+    FILE* f = std::fopen(pressure_skip_path(marker_path).c_str(), "wb");
+    if (!f) return false;
+    const bool ok = std::fputs("Startup preload stopped due to temporary system RAM pressure; skip one automatic launch.\n", f) >= 0;
+    return std::fclose(f) == 0 && ok;
+}
+inline bool pressure_skip_take(const std::string& marker_path) {
+    return std::remove(pressure_skip_path(marker_path).c_str()) == 0;
+}
+inline bool start_cost_restore(const std::string& path, uint32_t cost) {
+    return cost == kCostNone ? std::remove(path.c_str()) == 0 : start_cost_write(path, cost == kCostDied ? 0 : cost);
 }
 
 inline bool marker_write(const std::string& path, double worst_ms, double total_ms) {
