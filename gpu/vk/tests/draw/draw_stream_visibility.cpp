@@ -57,7 +57,9 @@ std::deque<RecordingRes> res;
 thread_local RecordingRes* cur=nullptr;
 const uint64_t kStream=1024;
 constexpr VkBufferUsageFlags kStreamUse=VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_INDEX_BUFFER_BIT|VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+VkBufferUsageFlags stream_usage(){return kStreamUse;}   // (DrawIdDirect: vk_draw.cpp adds the indirect usage on MoltenVK only; not this device)
 std::atomic<uint64_t> stream_extra{0},stream_grown{0},stream_peak{0},pools_extra{0};
+bool stream_grow_off() { return false; }
 struct BufferRef { VkBuffer buffer{}; uint64_t offset=0,size=0,address=0; };
 void draw_flush_recording(int slot);
 #include "cut/dsv_stream.inc"
@@ -74,6 +76,7 @@ bool work_since_barrier=false;
 struct CmdBound { void reset() {} };   // (vk_draw.cpp's: what the command buffer has bound, forgotten by a new recording)
 CmdBound& bound() { static CmdBound b; return b; }
 void descriptors_disturbed() {}
+void mesh_batch_recording_begun(RecordingRes&) {}   // (MeshBatch: the slot's secondary command buffers back to their pool)
 std::unordered_map<int,int>& handle_hits() { static std::unordered_map<int,int> h;return h; }
 struct BankCache { uint64_t at=0; };
 std::array<std::array<BankCache,2>,2>& bank_cache() { static std::array<std::array<BankCache,2>,2> b;return b; }
@@ -90,9 +93,12 @@ void span_heat_plain_begin_recording() {}
 void draw_overhead_lean_begin_recording() {}
 void push_words_bulk_begin_recording() {}
 void mesh_conv_begin_recording() {}   // (vk_draw.cpp: no indirect mesh draws converted here)
+std::atomic<uint64_t> seg_arena_made{0};   // (SegBind's arena bytes and null_storage: the arena is never taken here)
+void null_storage_make() {}
+void make_stand_ins() {}
 #include "cut/dsv_flush.inc"
 #include "cut/dsv_begin.inc"
-struct Recording { int slot;VkCommandBuffer cmd,upload,init; VkFence fence;uint64_t value=1,batch=0,part=0;bool submitted=false; size_t upload_idx=0; part_adaptive_fast::UploadSlotState upload_state{true, true}; int adaptive_mode = 2; bool upload_eager = false; };
+struct Recording { int slot;VkCommandBuffer cmd,upload,init; VkFence fence;uint64_t value=1,batch=0,part=0;bool submitted=false; size_t upload_idx=0; part_adaptive_fast::UploadSlotState upload_state{true, true}; int adaptive_mode = 2; bool upload_eager = false; bool frame_tail = false, in_order = false; };
 thread_local Recording* up_rec=nullptr;
 struct {
     std::atomic<uint64_t> parts{0}, lazy_skips{0}, mismatches{0};
@@ -104,6 +110,12 @@ std::vector<int> submitted_slots;
 std::map<VkCommandBuffer,int> slots;
 bool texture_uploads_recorded() { return true; }
 void gprof_submitted(int,bool) {}
+void perf_part_submit(int) {}   // (PerfInstr T1: the part's submit on the CPU's clock; RX_VK_GPU_TIMELINE off here)
+void perf_part_held(int) {}
+void perf_batch_sent() {}
+struct Texture;
+Texture* bench_hash_tex = nullptr;   // (PerfInstr B1: no bench here)
+bool perf_bench_copy(Texture*, VkCommandBuffer) { return false; }
 void gpu_time_end(Recording&) {}
 std::map<VkCommandBuffer,int> ended;
 VKAPI_ATTR VkResult VKAPI_CALL vkEndCommandBuffer(VkCommandBuffer c) { ended[c]++; return VK_SUCCESS; }
@@ -117,6 +129,8 @@ std::condition_variable rec_map_cv;
 std::atomic<bool> pend_held{false};
 std::multimap<uint64_t,uint64_t> value_rec;
 std::set<uint64_t> rec_open_values;
+std::set<uint64_t> value_whole;   // (the submissions recorded whole: the render thread's waits, vk_replay.cpp)
+uint64_t completed() { return 0; }   // (the main timeline's passed value: none here)
 struct { std::vector<VkCommandBufferSubmitInfo> cbs;uint64_t signal=0,rec=0;bool any_signal=false;uint64_t reflex=0; } pend;
 uint64_t reflex_frame() { return 0; }   // (vk_reflex.cpp: no Reflex here)
 const void* reflex_submit_id(const void* next, uint64_t = ~0ull) { return next; }   // (vk_reflex.cpp: no tag without Reflex)
@@ -128,6 +142,8 @@ void note_timeline_sent(uint64_t) {}
 bool memory_sparse_wait(VkSemaphoreSubmitInfo*) { return false; }   // (vk_memory.cpp: no sparse mirror binds here)
 void host_read_barrier(VkCommandBuffer) {}   // (vk_replay.cpp: the GPU's writes made visible to the host's reads, not the stream's)
 VkResult submit_or_retry(const VkSubmitInfo2& si, VkFence fence) { return vkQueueSubmit2(dev.queue, 1, &si, fence); }   // (vk_replay.cpp: no refusal here)
+void dlss_async_add_wait(const Recording&, VkSubmitInfo2&, VkSemaphoreSubmitInfo (&)[2]) {}   // (RX_VK_ASYNC_DLSS off: nothing waited for or held)
+VkResult frame_tail_submit(const VkSubmitInfo2& si, VkFence fence, bool, bool) { return submit_or_retry(si, fence); }
 #define PROF(x) ((void)0)
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue) { return VK_SUCCESS; }
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2(VkQueue,uint32_t count,const VkSubmitInfo2* submits,VkFence) {

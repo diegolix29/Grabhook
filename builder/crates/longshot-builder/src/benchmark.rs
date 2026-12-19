@@ -25,7 +25,8 @@ const PRESETS: [(&str, &str); 4] =
 
 /// A preset's LONGSHOT_SET entries (system/graphics's mod.toml; a choice by its index in its `options`): the
 /// output size through `output_res` (the host reads its line, a size as `WxH`, host/nn_applet.c; `custom_output_size` is
-/// the menu's text box alone), `dlss` 6 "Off (no upscaling)", `resolution` 1 "100%". V-Sync and the cap: [`EVERY_RUN`].
+/// the menu's text box alone), `dlss` 6 "Off (no upscaling)", and the legacy `resolution` ID 1 for 100%.
+/// V-Sync and the cap: [`EVERY_RUN`].
 fn preset_entries(size: &str) -> Vec<String> {
     [
         format!("output_res={size}"),
@@ -50,7 +51,7 @@ fn preset(name: &str) -> Option<&'static str> {
 /// off (the run's saves are thrown away, and "Saving" mid-run is noise), and the FPS counter on 5 "Dev", so the run
 /// shows its numbers and the version, GPU and driver it ran on. The mouse camera 2 "Off": a run takes no input. Skip
 /// cinematics on: a story cutscene a run walks into (a first visit's) is skipped, as no area measures one. The
-/// fast-forward trigger 0 "Off" (game/mods/gameplay): a held trigger or F3 would speed the run's game time. The game
+/// Fast-forward keybind empty, no key and no chord (game/mods/gameplay): a held one would speed the run's game time. The game
 /// holds these over every other override of a benchmark start, preset or not (run_set.rs `benchmark_every_run`, kept
 /// in step).
 const EVERY_RUN: [&str; 8] = [
@@ -61,7 +62,7 @@ const EVERY_RUN: [&str; 8] = [
     "system/fps-counter:fps_counter=5",
     "system/controls:mouse_camera=2",
     "system/developer:skip_cinematics=1",
-    "system/gameplay:fast_forward_trigger=0",
+    "system/gameplay:fast_forward_trigger=",
 ];
 
 /// The game's variables for a benchmark start: who asked (`cli`, `menu`), its passes and preset, and its LONGSHOT_SET
@@ -693,11 +694,9 @@ mod tests {
             ("system/graphics", "frame_rate_cap", "Uncapped"),
             ("system/graphics", "vsync", "Off"),
             ("system/graphics", "dlss", "Off (no upscaling)"),
-            ("system/graphics", "resolution", "100%"),
             ("system/graphics", "frame_generation", "Off"),
             ("system/fps-counter", "fps_counter", "Dev"),
             ("system/controls", "mouse_camera", "Off"),
-            ("system/gameplay", "fast_forward_trigger", "Off"),
         ];
         let v = vars("cli", 1, Some("1080p"), None);
         let set = v.iter().find(|(k, _)| *k == "LONGSHOT_SET").map(|(_, v)| v.clone()).unwrap();
@@ -712,6 +711,10 @@ mod tests {
             let n: usize = set[&(id.to_string(), key.to_string())].parse().unwrap();
             assert_eq!(options.get(n).map(String::as_str), Some(label), "{id}:{key}={n}");
         }
+        // Resolution overrides use the legacy wire ID, not the index in the graphics manifest.
+        assert_eq!(set.get(&("system/graphics".to_owned(), "resolution".to_owned())).map(String::as_str), Some("1"));
+        // (the Fast-forward keybind: none, its key's and its chord's)
+        assert_eq!(set[&("system/gameplay".to_owned(), "fast_forward_trigger".to_owned())], "");
         // (the toggles: on or off as meant)
         for (id, key, on) in [
             ("system/skip-title", "skip_opening", "1"),

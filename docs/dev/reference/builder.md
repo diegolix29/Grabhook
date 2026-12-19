@@ -23,12 +23,14 @@ and writes the game folder and its assets.
 | `crates/mir` | The mid IR: a function's blocks of typed SSA values over the guest state's locations, a verifier, a text dump |
 | `crates/sem` | Each instruction's semantics, from the Arm ARM, as mid IR: every integer, memory, atomic, system, floating-point and Advanced SIMD form the game uses |
 | `crates/lift` | The function builder: one discovered function as mid IR (blocks, transfers, tail calls, jump tables, setjmp calls, traps), its edits written in as it is built; and `whole`, the whole lift ([below](#the-whole-lift)) |
-| `crates/passes` | Mid IR passes: page marks shared (`marks.rs`), the guest state's dead reads and writes removed and repeated pure ops shared (`simplify.rs`) |
+| `crates/passes` | Mid IR passes: page marks shared, in a block and past its branches (`marks.rs`), the guest state's dead reads and writes removed and repeated pure ops shared (`simplify.rs`) |
 | `crates/llvm` | The LLVM IR writer: the lifted code's ABI, the state synced with the context only where it must be (`sync.rs`) |
 | `crates/profile` | The [guest profile](#the-guest-profile) |
 | `crates/launcher-profile` | A player's profile folder: `profile.json` read and written, every key it does not know kept, and the folder's paths ([profiles](profiles.md)); play reads and writes the file through it alone, and the game may link it (serde and serde_json only) |
 | `crates/game-files` | The read stage: the .nup (listed, verified, its exefs unpacked, its romfs indexed for the game to read in place: `longshot_romfs.idx`, format in `src/romfs.rs`), the code modules (LZ4 and ZBIC, `src/zstd.rs`), the dump's checks, the mods' ExeFS patches, the game's title, the disk |
-| `crates/build-core` | What every stage shares: errors with their codes, the events (`report.rs`), the worker count (`jobs.rs`), the memory gate (`memory.rs`), the work folder's lock, keys, file writes by rename |
+| `crates/build-base` | What the builder and the game's Rust share: errors with their codes, file writes by rename (`fsx.rs`), keys, the work folder's and the game folder's locks; nothing that starts or confines a program, so a change to those rebuilds none of the game |
+| `crates/wire` | What the builder and the game both write on the game's connections to its builder (the frames, the pads' requests, the file requests): one codec for both ends, plain std, which the game links too |
+| `crates/build-core` | What every stage shares: the events (`report.rs`), the worker count (`jobs.rs`), the memory gate (`memory.rs`), the programs a build starts, the game's start (its command line, sandbox, channel and controllers) |
 | `crates/build-compile` | The compile: every unit and its flags, keys by content, the object store, the scheduler under the memory gate, the links ([below](#the-compile)) |
 | `crates/build-assets` | The finish's assets, from the romfs (the index or a folder): the texts reworded for a PC, the button prompts (the icon font, the textures in ASTC and BC4, the ring and hint places), the shader list, the shipped pipeline lists, the window's icon and the exe's name, the pipeline list's zip for `share`; each output cached by exactly its inputs |
 | `crates/build-driver` | The driver: the stages in order with their caches, the work folder and the stores, the game folder's files ([below](#a-build)) |
@@ -116,23 +118,46 @@ flowchart TD
    path for the first preparation and `LONGSHOT_SHADER_STORE` to its current path. The old path need no longer exist.
    Once preparation succeeds, the builder remembers it. A completion record from an older builder applies only to its original game folder. The first
    matching preparation completed by this builder can then serve other instances. A new renderer binary or driver can require another pipeline pass even when translated shaders are available.
-   When the game folder's caches are made from nothing (a first build, or its caches deleted; Linux), the
-   preparation starts beside the compile instead (`shaders::Early`): the renderer's units and the preparation's
-   driver's go first, both are linked as soon as they are compiled, and once the finish's assets are made the driver
+   When the game folder's caches are made from nothing (a first build, or its caches deleted; Linux, and Windows for
+   a Windows game built there), the preparation starts beside the compile instead (`shaders::Early`): the renderer's
+   units and the preparation's driver's go first, both are linked as soon as they are compiled, and once the finish's assets are made the driver
    runs in `<work>/prepare/` (the assets, the renderer and the fetched files linked in) once the build's memory gate,
-   the compile's own, has room for it (9.5 GB, at most `LONGSHOT_MEM_LIMIT_GB`) beside the compilers running, or no
+   the compile's own, has room for it (9.5 GB, on Linux at most `LONGSHOT_MEM_LIMIT_GB`; the game is told it in
+   `LONGSHOT_PREPARE_MB`, and on Windows keeps its translation's workers to it, [the run](shader-preparation.md#the-run)) beside the compilers running, or no
    compiler is in it: one limit holds both, and the compile keeps its floor while the preparation runs. The driver is the game's executable without the lifted game (`build_compile::link_prepare`: the
    host, the game's Rust and the lift's runtime, the lifted game's few symbols the host names stood in for), named `longshot-game` as the
    game is, since NVIDIA's driver files its shader cache by the program's name; `--prepare-shaders` returns before the
-   image and the OS layer, so it runs the game's own code for this. Its lines wait until this step, so its progress
+   image and the OS layer, so it runs the game's own code for this. On Windows it is `longshot-game.exe`, linked by the
+   game's own link command (its manifest, whose segment heap gives the preparation its workers, and its resources),
+   with a shared FFmpeg's DLLs beside it; the renderer is copied into the staging folder, not linked (Windows refuses
+   to replace a file a program has loaded). There it goes into the gate only once its room fits with 1 GB more for
+   each compiler of Windows' floor (up to 4, let in beside it whatever they need), never because the gate is empty,
+   and its room is 9.5 GB and 768 MB for each worker past half the CPUs (`shaders::prepare_need_mb`,
+   gpu/vk/prepare_workers.h), never cut to `LONGSHOT_MEM_LIMIT_GB`: the game counts its workers once, from that room
+   and the memory free at its start, and one started with less would keep fewer for its whole run than after the
+   build. Its room not come before the shader step (a 16 GB PC, a lower limit), it gives way to the preparation there.
+   On Linux the gate holds the room to the limit, and the game is told the room it was let in for. Its lines wait until this step, so its progress
    never shows as the compile's; from the step on they are said as they come while the build waits for its end
    ([events](build-events.md)). A game folder built for a profile keeps its caches in the shared shader cache folder
-   ([where things are](build.md#where-things-are)): the early preparation writes there itself, and nothing moves.
-   Otherwise its `cache/` is moved into the game folder's at this step, each entry put beside its
+   ([where things are](build.md#where-things-are)): on Linux the early preparation writes there itself, and nothing
+   moves. Otherwise (always on Windows) its `cache/` is moved into that folder at this step, each entry put beside its
    place first (renamed, or copied when the work folder is on another drive) and only then swapped for the old one;
-   one that can't be moved leaves the preparation to run in the game folder now, as without it. A build that stops
-   before this step (an error in the compile or the finish) stops the preparation with it: its game killed, its
-   staging folder removed. `LONGSHOT_PREPARE_EARLY=0`: after the finish, as before.
+   one that can't be moved leaves the preparation to run in the game folder now, as without it, and so does a
+   staging folder that can't be made (an earlier one that can't be removed) or a driver that could not start or load
+   (not started, the loader's exit status: 127 on Linux, 0xC0000135 and the like on Windows). One that ran and failed
+   is "not prepared", as the preparation after the build would be, on Linux; on Windows, whose driver (the host's code
+   around its stand-ins) no Windows PC had run, it gives way too, but for no usable Vulkan (exit 3) and a run stuck for
+   minutes (silent, or the game's watchdog, exit 4), which end the same on another try. On Windows the early run's
+   driver faults list (`longshot_driver_faults.txt`, the programs never asked of that driver again) is its own: a copy
+   in the staging folder's caches, which start as the shader cache folder's, never moved out, so the game's and the
+   shared folder's lists never get what it attributes however the builder ends (a stand-in reached while a driver call
+   was open would be taken for that program's fault). A run that added any gives way: the preparation after the build,
+   with the game itself, decides. A build that stops before this step (an error in the compile or the finish) stops
+   the preparation with it: its game killed, its staging folder removed (on Windows tried again for two seconds while
+   a file in it is held); the progress window's Cancel and close and a panic, which exit at once, do the same first,
+   waiting 5 s at most (`shaders::stop_early_preparations`). A builder that ends however it ends takes the game with it
+   (build_core::child: on Windows its job object); a staging folder left by one stopped outright (Ctrl+C, a launcher's
+   stop, a kill) is removed at the next build's start. `LONGSHOT_PREPARE_EARLY=0`: after the finish, as before.
 
 A build stopped in the swap itself (the PC lost power: the swap takes milliseconds) can leave some files of each
 build, a `<name>.old` whose `<name>` is missing, or a `<name>.new` never swapped in. The next build's finish first
@@ -154,6 +179,7 @@ that changed are made again.
 | `longshot_vk.so` / `longshot_vk.dll` | The renderer, beside the game |
 | `longshot_nvngx.dll_nr.dll` | Windows, a build with NVIDIA's NGX SDK: DLSS 5's forwarder beside the renderer, through which it calls the community FP16 model ([DLSS 5](../../user/dlss5.md)); `gpu/vk/dlss_nr_forwarder.c`, linked by `build-compile`'s `link_forwarder` |
 | `libSDL2-2.0.so.0` / `SDL2.dll`, `SDL3.dll` | The controllers' library, beside the game; on Windows a shared FFmpeg's DLLs too |
+| `libopenxr_loader.so.1` / `openxr_loader.dll` | Khronos' OpenXR loader, the headset's (tools.lock's `openxr`; on Linux the system's comes first: [headset](headset.md#the-loader)) |
 | `image.bin` | The game's image: its modules laid out, patched and relocated. Made from the dump: it never leaves the PC |
 | `longshot_romfs.idx` | The romfs's index: where each file of the romfs is in the player's .nup ([below](#the-romfs-read-in-place)) |
 | `longshot_romfs.dir` | Only for an unpacked dump whose romfs can't be hard-linked into the game folder: the path of the dump's `romfs` folder |
@@ -363,30 +389,80 @@ writer: every unit lifted, only the units whose text changed written.
 
 ### Smaller lifted code
 
-`LONGSHOT_SLIM` ([build](build.md#the-lift-switches); on by default, `0` turns it off) has the IR writer (`llvm::Slim`) write three things
+`LONGSHOT_SLIM` ([build](build.md#the-lift-switches); on by default, `0` turns it off) has the IR writer (`llvm::Slim`) write five things
 smaller. What the game sees is the same; the host's diagnostics may see a register stored earlier (below, `sync`):
 
 - `marks`: a page mark tests the bit of its first page alone. A mark spans 4 KB at most, so it ends on that page or the
   next, and the host sets the bits of each GPU mapping's guest pages, at whatever GPU address, and of the page before
   (`host/nvdrv.c` `map_add`, `host/mark_bitmap.c`): a mark that ends on a GPU page starts on a page whose bit is set
   (`host/tests/marks/map_pages.c`). The marks are made in `@lifter.mark`, one internal function of each unit that keeps
-  every register; with `mark_calls` the test is there too.
-- `slow`: an interrupt poll's call goes through `@lifter.poll`, its branch unlikely, and the float slow paths' helpers are
-  called the same way (`preserve_mostcc`): the general registers live there stay in registers. The vectors are the
-  caller's to keep: a helper that kept them too (`preserve_allcc`) would give back the 256-bit registers and then clear
-  their upper halves, as LLVM puts a `vzeroupper` before its return.
+  every register. A function the profile saw never run calls it at every mark and leaves the test to it.
+- `slow`: an interrupt poll's call goes through `@lifter.poll`, its branch unlikely. On x86-64 that helper keeps every
+  general register but RAX and the 128 bits of the vector ones (`coldcc`; on arm64 `preserve_allcc`), so what lives
+  across a poll stays in registers. The float slow paths' helpers, which give a vector register back, keep the general
+  registers (`preserve_mostcc`); the vectors are the caller's to keep. A helper that kept the 256-bit registers too
+  (`preserve_allcc` on x86-64) would give them back and then clear their upper halves, as LLVM puts a `vzeroupper`
+  before its return.
 - `sync`: where a location is written on some ways into a block and not on others, and every way on gives it to the
   context before it is written again, it is stored on the ways that wrote it. Without it the store is made at that later
   point, and the ways that did not write it load it only to store it back. A host fault between the two points (a crash
   record's registers, or `HOS_CHAIN`'s link register at a poll) shows the stored value where the plain code shows the one
   before: the guest never sees it. `sync::check` follows each function's slots and
   context on their own and finds a stale one; a builder with debug assertions runs it on every function it lifts.
+  A function the profile saw never run has no copies to keep in step (unless it calls setjmp): but for X19 to X28, V8
+  to V15 and the flags it reads and writes the context itself. That is less to compile and smaller, and a little slower
+  where it does run.
+- `summaries`: before the units are written, the lift works out for every function what it may read from the context
+  before it writes it, on any way through it and the functions it calls directly or by a tail call, and what may be read
+  after it returns (`llvm::summarize_all`; of a function the mods' switches change, or one with a wrapper, over all the
+  code a call of it may run). A direct call then stores a register the caller wrote only if the callee may read it, if
+  the caller may read it after the call, or if it is SP, the link register or a system register; a return stores one
+  only if a caller may read it. Where the other side of a call is not known (an indirect call or jump, an SVC, a host
+  call with the context, an SDK function the host has in the game's place) the calling convention says what passes: not
+  X9 to X17, the flags or V16 to V31. A hook's callback reads the registers its site names besides.
+  X19 to X28 and V8 to V15, which a callee gives back, stay in their function's variables over a guest call: the context
+  holds none of them for the callee, whose save of one to its stack and load of it back are left out. The top of
+  `sync.rs` has the rules, and what code that does not keep to the convention gets (setjmp and longjmp, a TLS
+  descriptor's resolver, code the compiler cut out of its caller). A host call, an SVC and a setjmp find those the
+  function has a value of stored again; a host function that looks at its caller's, or never returns, is named in `HOST`
+  (builder/crates/lift/src/whole/mod.rs); and the host keeps them over its own calls of guest code (host/hos.h
+  `hos_own`). A host function in a guest function's place returns with them in the context as it found them: a function
+  may jump on to it, and that function's callers then read from the context the ones a function before the jump changed.
+  A function's saves are left out also where it hands the address of another place of its frame to other code, which is
+  trusted to stay in what it was given: one that looked past it would load what the stack held before in place of the
+  caller's register (a store there changes nothing: the caller keeps its register whatever the function loads back).
+  Keeping every save of a function that gives any address of its frame away was measured on the game: 48,736 of its
+  294,510 functions save registers and give one away, and with their saves kept the executable was 9 % larger (436 to
+  478 MB) and a frame took 2.5 to 5.3 % more CPU time in the Market. The trust was tested instead, with a local build
+  that keeps a marker in every left-out save place and reports where lifted code loads one (in a load of four bytes or
+  more) or a function does not find its own at its load back. On a scripted walk through 63 of the game's places no
+  function missed its marker; at least 47,200 of the about 140,500 functions with left-out saves ran their checks,
+  16,999 or more of them among the 48,736. The one load of a marker it reported was the game's random-number generator
+  reading its own state, where the marker's 32 bits stood once in each of the four words over four calls in a row, as a
+  number it has just made does. That is the likely reading; the check cannot tell it from a read of a left-out save.
+  Eight more starts of that part of the walk reported none. A planted function that reads or writes past its array is
+  reported. Loads of one or two bytes, exclusive and atomic operations and the host's own reads of guest memory are not
+  checked. A crash record may show an older value of a register than the guest wrote, or another function's in X19 to
+  X28 and V8 to V15. Whether a callee writes FPCR is asked of the functions up to two direct calls above one that sets
+  it; past those, and over an indirect call, the calling convention is trusted to keep it.
+  `sync::check` checks each call and return against the summaries; `LONGSHOT_SYNC_CHECK=1` runs it in a release builder
+  too, on every function the lift writes in that run. The switch is in no key: a lift that is unchanged, taken from the
+  store or keeps units of the last lift checks none of theirs. To check every function, remove `<dir>/gen/units.txt` and
+  run `longshot-builder dev lift ... --force` without `--store`. A function's key holds its own summary, and what its
+  callees read and do not give back. The pass takes about 40 s of a whole lift's 80 on a 5700X3D; with `summaries` off
+  neither it nor the liveness it gives the writer runs.
+- `loop_polls`: a branch back to a lower address polls for an interrupt, the virtual core's checkpoint. That covers
+  every loop, but also code that runs once, as a cold block placed after the code it returns to. With this part a poll
+  stays only on the edges that close a loop: those back to a block that a walk through the function, depth first, is
+  still on its way from (`passes::polls_on_cycles`). Every loop has one. Control may also come round through functions
+  that jump to each other, so with this part a tail call of an entry at or below the function's own polls too, and every
+  indirect jump. Guest values are the same, but a thread asked for its core gives it at another place of its code.
 
 ## Units
 
 Functions go into units in address order, the profile's hot ones into `lifted_hot_*` units of their own, and the
-ones it saw never run into `lifted_cold_*` units of their own (`--cold-unit-cost`, 240,000: built at `-O0`, a fifth of
-the time, they can be three times larger; `0` keeps them in the regular units). A unit holds
+ones it saw never run into `lifted_cold_*` units of their own (`--cold-unit-cost`, 240,000, so that they can be built at
+another level, `RX_COLD_OPT`; `0` keeps them in the regular units). A unit holds
 about `--unit-cost` (80,000) of estimated compile cost, a hot one `--hot-unit-cost` (20,000): a function costs its
 instructions plus their square over 4,096, as LLVM's passes over one big function grow faster than its size. Where a
 unit ends depends on the functions around it only: past half its budget, before a function whose entry's hash ends in
@@ -460,7 +536,7 @@ recompiler, sirit, ReShade's FX compiler and zbic's zstd. `cargo run -p build-co
 --work <dir>` prints every unit it would compile and its flags.
 
 - **Levels**: lifted units at `-O1` (`LONGSHOT_IR_LEVEL`), hot units at `-O2` (`RX_HOT_OPT`), cold units (functions
-  the guest profile saw never run) at `-O0` (`RX_COLD_OPT`), the runtime at `-O2`
+  the guest profile saw never run) at `-O1` (`RX_COLD_OPT`), the runtime at `-O2`
   (`RX_A64_RT_O2=0`: at the lifted units' level). The renderer is built with its play profile,
   `assets/profiles/longshot_vk.profdata.xz` (`RX_VK_PGO` overrides it), and on Linux with ThinLTO: its own files
   optimised together at its link (`RX_VK_LTO=0`: each on its own).
@@ -682,7 +758,7 @@ another clang made them stale, and they said only hot or not of a function.
 - **Used**: branch weights and entry counts in the IR, so any clang reads them; the functions that never ran marked
   `cold` (laid out apart from the code that runs); the hottest, those that hold 95 % of the counted runs (at most
   4,000), in `lifted_hot_*.ll` units built at `RX_HOT_OPT`; the functions it saw never run in `lifted_cold_*.ll` units
-  built at `RX_COLD_OPT` (`-O0`). The profile is in the lift's key: a new profile lifts again.
+  built at `RX_COLD_OPT` (`-O1`). The profile is in the lift's key: a new profile lifts again.
 - **Hot-cold splitting** (on by default, `LONGSHOT_HOT_SPLIT=0` off; `longshot-builder dev lift` reads the switch, `--no-hot-split` over it): in the
   hot units a branch whose block ran but that the profile never saw taken is weighted 0 (else it has no weights), or 1
   when it goes to a block that ran through another edge (a join, which must not look cold), and the hot units are
@@ -725,39 +801,32 @@ check is a NaN result or any subnormal (FZ or not: rare, and it keeps the check 
 branch weighted unlikely) the exact semantics run instead, in a helper written once per unit (`internal`, `noinline`,
 `cold`), taking the operands and FPCR. The semantics check counts both paths and fails unless both ran.
 
-A build leaves the add, subtract, multiply, divide, fused multiply-add and square root without that check (`native` in
-`crates/sem/src/fpfast.rs`, before the other passes; `LONGSHOT_FP_NATIVE=0` keeps it: [build
-switches](build.md#build-switches)). Their flush then comes from the host: every MSR FPCR is followed by a call of
-`a64_fpn_mxcsr` with the value written (`host/hos_thread.c`), which gives the thread's MXCSR FTZ and DAZ as FPCR has
-FZ, and a guest thread's start and a fiber's do the same with the FPCR they start with. On Linux a thread made by
-`pthread_create` would inherit its maker's MXCSR: the `CreateThread` shim starts each at the default (`0x1F80`), as
-Windows does, so a thread whose FPCR.FZ is 0 never flushes. Host threads made with `std::thread` or Rust's threads
-still inherit their maker's; they run host code only. x86 flushes under FTZ and DAZ as the model does (a
-result tiny after rounding); what differs is a NaN result's bits: x86's default NaN is negative, FPCR.DN is not
-followed, and which operand's NaN an operation passes on can differ. No other operation's value changes: the others
-keep their check, which still sends a subnormal operand to the exact semantics, and a result FTZ flushes is one FZ
-flushes too (tiny after rounding, as the model has it). The game's host calls on its threads run under that MXCSR too. The semantics check runs the fixed NaN cases so in every run, and every
-form with `--fp-native`, each under the MXCSR its FPCR gives; the lanes of those six may hold another NaN than
-Unicorn's, and nothing else may differ. Its first form (#2235, on the old lift) measured the Steam Deck at 12 to 20 %
-less CPU time a frame; on the Rust lift, the game's loop is 8 to 9 % shorter in the Market, Hyrule Field and Lake
-Hylia on a Ryzen 9 3900X and an RTX 3080 (fps +7 %, +8 % and +1 %), and the Steam Deck spends 7 to 9 % less CPU time a
-frame.
-
-With `LONGSHOT_FP_NAN_MID=1` (off by default since 2026-11-29: [build switches](build.md#build-switches)), the slow
-path of an add, subtract, multiply, divide, FMULX or fused multiply-add in a hot unit has a middle path (`nan_mid` in
-`crates/sem/src/fpfast.rs`, after `simplify`): where no operand lane and no lane of the fast value is subnormal, every
-flush of the exact semantics is the identity, so their value is the NaN choice applied to the host's operation, inline;
-only a subnormal lane takes the helper. A vector with a NaN in one lane (the cloth keeps one in its fourth) so takes a
-few instructions instead of the call. The test reads its values through an empty `asm` so that LLVM keeps it apart
-from the fast path's own classifications, which stay merged (the slow path's code can still make a function save more
-callee-saved registers on Windows: 14 of the 1,470 hot functions at `-march=native` on a Zen 3); the middle path's code
-is the hot units' only (about the size of the fast path again in a float-heavy unit; their compile takes about a third
-longer). The log counts the fast paths given one, of the functions given it. The switch is in the hot units' keys
-alone (with the skip list's entries among each one's functions; a hot unit with all of them on the list keeps its key
-without the option) and in the lift's whole key; the other units' keys do not move. The semantics check runs
-fixed NaN cases without it, with it and with a wrong test (the operands' lanes untested), which must fail under FZ, and
-counts the middle path's runs (`--fp-nan-mid` runs all of it so; `--march x86-64-v2` or `v3` compiles for the
-targets the harness checks).
+A build leaves the add, subtract, multiply, divide, fused multiply-add, square root, FMAX, FMIN (not their NM forms) and
+FCVT between single and double without that check (`native` in `crates/sem/src/fpfast.rs`, before the other passes;
+`LONGSHOT_FP_NATIVE=0` keeps it: [build switches](build.md#build-switches)). (A function that writes FPCR, or calls one
+that may, keeps it for FMAX, FMIN and FCVT: LLVM would take one after the write for the same one before it. So does
+every function on an arm64 host, whose FPCR does not follow the guest's. Such a function is also compiled as it is
+written, `optnone`: LLVM does not know what the call below changes, and would move float operations and compares over
+it. Operations on opposite sides of an FPCR write are computed separately.) Their flush then comes from the host: every
+MSR FPCR is followed by a call of `a64_fpn_mxcsr` with the value written (`host/hos_thread.c`), which gives the thread's
+MXCSR FTZ and DAZ as FPCR has FZ, and a guest thread's start and a fiber's do the same with the FPCR they start with. On
+Linux a thread made by `pthread_create` would inherit its maker's MXCSR: the `CreateThread` shim starts each at the
+default (`0x1F80`), as Windows does, so a thread whose FPCR.FZ is 0 never flushes. Host threads made with `std::thread`
+or Rust's threads still inherit their maker's; they run host code only. x86 flushes under FTZ and DAZ as the model does
+(a result tiny after rounding); what differs is a NaN result's bits: x86's default NaN is negative, FPCR.DN is not
+followed, and which operand's NaN an operation passes on can differ (FMAX and FMIN give their NaN its quiet bit, as a
+later FMAXNM or FMINNM tells the two kinds apart); and LLVM takes a sum with a zero and a product or
+quotient by one for the other operand, without the flush FZ asks of it. (It would do the same to the maximum or minimum
+of a value and itself or an infinity and to a conversion to double and back, and make a compare and a select of the same
+two values one `minss`, which flushes what the select keeps: the writer puts those operands behind
+`llvm.arithmetic.fence` or an empty asm, a register copy at most.) No other operation's value changes: the others keep
+their check, which still sends a subnormal operand to the exact semantics, and a result FTZ flushes is one FZ flushes
+too (tiny after rounding, as the model has it). The game's host calls on its threads run under that MXCSR too. The
+semantics check runs the fixed NaN cases so in every run, and every form with `--fp-native`, each under the MXCSR its
+FPCR gives; the lanes of those may hold another NaN than Unicorn's, and nothing else may differ. Its first form (#2235,
+on the old lift) measured the Steam Deck at 12 to 20 % less CPU time a frame; on the Rust lift, the game's loop is 8 to
+9 % shorter in the Market, Hyrule Field and Lake Hylia on a Ryzen 9 3900X and an RTX 3080 (fps +7 %, +8 % and +1 %), and
+the Steam Deck spends 7 to 9 % less CPU time a frame.
 
 ## Building and checking the builder
 
@@ -778,7 +847,7 @@ python -I tests/py/test_lifter_semantics.py --cargo cargo --cxx clang++
 - `mise run rust` (CI's `rust` job) runs rustfmt's check, clippy with warnings as errors, and `cargo test`. The workspace lints
   deny `unsafe` and ask for docs on every public item. A module or function that reaches the system itself (a call
   into the system or a C library, or a raw handle or descriptor taken, a file mapped into memory) allows it
-  (`#[allow(unsafe_code)]`): `build-core/src/sys.rs`'s Windows module (Win32), `vulkan.rs` (the Vulkan loader asked
+  (`#[allow(unsafe_code)]`): `build-core/src/sys.rs`'s Windows module (Win32), `build-base`'s files (`sys.rs`, a link count), `vulkan.rs` (the Vulkan loader asked
   for its GPUs, `doctor`'s), `game-files/src/disk.rs` (`statvfs`, the Windows volume queries), the sandboxes' and the
   game's file service (`sandbox_windows.rs`, `sandbox_linux.rs`, `files_windows.rs`, `files_linux.rs`), the pads and
   the controller drivers (`pads.rs`'s SDL3, `switch2.rs`'s WinUSB and HID), the game's log and crash record
@@ -819,13 +888,12 @@ made from the game: no instruction words of it, no addresses beyond what a
 
 ## Still to come
 
-- A driver shader cache folder of Longshot's own (`__GL_SHADER_DISK_CACHE_PATH`, `MESA_SHADER_CACHE_DIR`, set by the
-  game when no one else did), shared by the preparation and play: not done, since on Linux NVIDIA files its cache by
-  the program's name (both are `longshot-game`) and play was measured to find all 38,021 pipelines the preparation built
-  (3.9 s to load them, against 188 s to build them); it would cost every player one rebuild. Only if Mesa (RADV) is
-  measured to miss what the preparation made. The preparation's `.built` marker likewise waits for RADV's first-play
-  numbers.
-- The early preparation on Windows (its driver linked with lld-link's stand-ins).
+- The first start after a preparation measured on Mesa (RADV): the preparation and play share Longshot's own driver
+  cache folders (`build_core::driver_caches`), and that start trusts the preparation's `.built` marker after a sample
+  of the caches ([shader preparation](shader-preparation.md#the-run)).
+- The early preparation on Windows is built but not yet run on a Windows PC: whether NVIDIA's and AMD's Windows
+  drivers file their own shader caches by the program's path (the staging folder's, not the game folder's) is not
+  known, so whether play finds what it made in them, besides Longshot's own pipeline cache, waits for that run.
 - The build tools' compiler built from the pinned LLVM source with only the targets the build needs, about half the
   size of LLVM's release trimmed ([releases](releases.md#toolslock)).
 - Guest registers passed between functions in machine registers was tried (direct calls into `preserve_none`

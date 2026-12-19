@@ -35,6 +35,9 @@
 #define HT_WRAP_LOCKS   /* (LONGSHOT_TRACY: this file's locks that have to wait are zones) */
 #include "hos_tracy.h"
 #endif
+#if defined(__APPLE__)
+#include "posix/darwin_mem.h"
+#endif
 #ifndef LONGSHOT_ENV_H   /* (env_on: the switches' one rule) */
 #include "../gpu/vk/compat/longshot_env.h"
 #endif
@@ -938,7 +941,10 @@ uint32_t hos_ui_texture_make(uint32_t slot, uint32_t format, uint32_t width, uin
     d.format = format ? NVN_FORMAT_R8 : NVN_FORMAT_RGBA8_SRGB;   /* (the game's UI pictures are sRGB, its shadows one channel) */
     d.flags = NVN_TEXTURE_FLAGS_LINEAR;
     d.width = width, d.height = height, d.depth = d.levels = 1;
-    d.swizzle_r = 2, d.swizzle_g = 3, d.swizzle_b = 4, d.swizzle_a = 5;
+    /* (RGBA as stored; a one-channel picture (a marker's shadow) as 1,1,1,R, as the game reads its own BC4 shadows:
+       white, its one channel the alpha. Read as R,G,B,A it was red where the shadow is and opaque everywhere else) */
+    if (format) d.swizzle_r = d.swizzle_g = d.swizzle_b = 1, d.swizzle_a = 2;
+    else d.swizzle_r = 2, d.swizzle_g = 3, d.swizzle_b = 4, d.swizzle_a = 5;
     nvn_texlayout L;
     nvn_tex_layout(&d, &L);
     const uint32_t bpp = format ? 1 : 4, stride = nvn_tex_linear_stride(&d);
@@ -1074,6 +1080,84 @@ NV(nvnTextureGetViewOffset) {
 }
 /* RX_NVN_WATCH_TEXELS_SRC=<w>x<h> (debugging): after each WriteTexels into a texture that size its source buffer's pages are made read-only, and the
    next write to them is logged with the writer's call stack (f_XXXXXXXX frames are guest code), then allowed */
+#if defined(__APPLE__)
+/* Publish only fixed-size fault records in the signal handler. Formatting and
+   logging run on the rearm thread; its own stack is not the faulting stack. */
+static struct { uintptr_t addr, pc; char name[64]; unsigned ready; } wts_events[12];
+static unsigned wts_reports;
+static pthread_once_t wts_once = PTHREAD_ONCE_INIT;
+static int wts_started, wts_all_threads;
+static ULONGLONG wts_after;
+static LONG CALLBACK wts_handler(EXCEPTION_POINTERS *e) {
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || e->ExceptionRecord->NumberParameters < 2 ||
+        e->ExceptionRecord->ExceptionInformation[0] != 1) return EXCEPTION_CONTINUE_SEARCH;
+    const uintptr_t a = (uintptr_t)e->ExceptionRecord->ExceptionInformation[1];
+    if (hos_posix_guest_watch_fault((void *)a) != 1) return EXCEPTION_CONTINUE_SEARCH;
+    HosThread *th = hos_self();   /* TLS lookup and stable current-thread name, no ownership lock. */
+    const char *tn = th ? hos_thread_name(th) : "?";
+    if ((wts_all_threads || strcmp(tn, "Resource Memory")) && GetTickCount64() >= wts_after) {
+        unsigned slot = __atomic_load_n(&wts_reports, __ATOMIC_RELAXED);
+        while (slot < 12 && !__atomic_compare_exchange_n(&wts_reports, &slot, slot + 1, 0,
+                                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+        if (slot < 12) {
+            wts_events[slot].addr = a;
+            wts_events[slot].pc = (uintptr_t)e->ExceptionRecord->ExceptionAddress;
+            size_t k = 0;
+            for (; k + 1 < sizeof wts_events[slot].name && tn[k]; k++) wts_events[slot].name[k] = tn[k];
+            wts_events[slot].name[k] = 0;
+            __atomic_store_n(&wts_events[slot].ready, 1, __ATOMIC_RELEASE);
+        }
+    }
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static DWORD WINAPI wts_rearm(void *p) {
+    (void)p;
+    unsigned reported = 0;
+    for (int k = 0; k < 300000 && reported < 12; k++) {
+        Sleep(2);
+        while (reported < 12 && __atomic_load_n(&wts_events[reported].ready, __ATOMIC_ACQUIRE)) {
+            hos_log("nvn: write to watched guest %#llx by %s (fault pc %#llx; deferred report)",
+                    (unsigned long long)(wts_events[reported].addr - (uintptr_t)GP(0)), wts_events[reported].name,
+                    (unsigned long long)wts_events[reported].pc);
+            reported++;
+        }
+        if (reported < 12 && hos_posix_guest_watch_rearm())
+            hos_log("nvn: a native-page watch could not be rearmed (errno %d); its full range remains dirty", errno);
+    }
+    return 0;
+}
+static void wts_init(void) {
+    wts_after = GetTickCount64() + (getenv("RX_NVN_WATCH_AFTER") ? (ULONGLONG)atoi(getenv("RX_NVN_WATCH_AFTER")) * 1000 : 0);
+    wts_all_threads = env_on("RX_NVN_WATCH_ALL");
+    void *handler = AddVectoredExceptionHandler(1, wts_handler);
+    if (!handler) return;
+    HANDLE thread = CreateThread(NULL, 0, wts_rearm, NULL, 0, NULL);
+    if (!thread) { RemoveVectoredExceptionHandler(handler); return; }
+    CloseHandle(thread);
+    wts_started = 1;
+}
+void hos_watch_guest_writes(const uint8_t *data, uint64_t size) {
+    pthread_once(&wts_once, wts_init);
+    if (!wts_started) { hos_log("nvn: cannot initialize guest write-watch handler/thread"); return; }
+    if (hos_posix_guest_watch(data, (size_t)size)) {
+        hos_log("nvn: cannot arm guest write watch (errno %d)", errno);
+        return;
+    }
+    hos_log("nvn: watching writes to guest %#llx..%#llx (whole native pages)",
+            (unsigned long long)((uintptr_t)data - (uintptr_t)GP(0)),
+            (unsigned long long)((uintptr_t)data - (uintptr_t)GP(0) + size));
+}
+static void watch_texels_source(const nvn_tex *t, const uint8_t *data, uint64_t size) {
+    static int on = -1;
+    static unsigned want_w, want_h;
+    if (on < 0) on = getenv("RX_NVN_WATCH_TEXELS_SRC") && sscanf(getenv("RX_NVN_WATCH_TEXELS_SRC"), "%ux%u", &want_w, &want_h) == 2;
+    if (!on || t->d.width != want_w || t->d.height != want_h || size < 4096) return;
+    const uintptr_t begin = (uintptr_t)data;
+    if (size > UINTPTR_MAX - begin || begin > UINTPTR_MAX - 4095) return;
+    const uintptr_t lo = (begin + 4095) & ~(uintptr_t)4095, hi = (begin + size) & ~(uintptr_t)4095;
+    if (hi > lo) hos_watch_guest_writes((const uint8_t *)lo, hi - lo);
+}
+#else
 static uintptr_t wts_lo[16], wts_hi[16];
 static int wts_n;
 static volatile LONG wts_reports;
@@ -1147,6 +1231,7 @@ static void watch_texels_source(const nvn_tex *t, const uint8_t *data, uint64_t 
     hos_log("nvn: watching WriteTexels source guest %#llx..%#llx", (unsigned long long)(lo - (uintptr_t)GP(0)),
             (unsigned long long)(hi - (uintptr_t)GP(0)));
 }
+#endif
 /* (longshot) the bytes of the game's buffer that ReadTexels / WriteTexels touch at row and image strides (as
    texture_read_texels walks it: depth images of height rows of wb bytes); 0 when that overflows */
 static uint64_t texels_extent(uint64_t wb, uint64_t hb, uint64_t depth, uint64_t row, uint64_t img) {
@@ -1318,13 +1403,20 @@ NV(nvnSyncSetDebugLabel) {}
 /* HOS_NVN_SYNC_LOG=1 or the live "!synclog" (debugging): fences, sync waits and event reads, with the caller */
 volatile int hos_nvn_sync_log_on;   /* (also the live input file's "!synclog": nn_hid.c) */
 static int sync_log(void) {   /* (the first 30000 calls; HOS_NVN_SYNC_LOG=<n>: from the n-th present on, 400 calls) */
-    static int v = -1;
-    static long long from;
+    /* (the setting in one word: -1 not read yet, 0 unset, else set, from the present it names when over 1. Two words, a
+       second first caller could see it set before its present and log from the start) */
+    static volatile LONG64 setting = -1;
     static volatile LONG n;
     extern volatile LONG64 hos_present_count;   /* display.c */
-    if (v < 0) v = getenv("HOS_NVN_SYNC_LOG") != NULL, from = v ? atoll(getenv("HOS_NVN_SYNC_LOG")) : 0;
-    if (v && from > 1) return hos_present_count >= from && InterlockedIncrement(&n) <= 400;
-    return (v || hos_nvn_sync_log_on) && InterlockedIncrement(&n) <= 30000;
+    LONG64 from = __atomic_load_n(&setting, __ATOMIC_RELAXED);
+    if (from < 0) {
+        const char *e = getenv("HOS_NVN_SYNC_LOG");
+        const long long at = e ? atoll(e) : 0;
+        from = e ? (at > 1 ? at : 1) : 0;
+        __atomic_store_n(&setting, from, __ATOMIC_RELAXED);
+    }
+    if (from > 1) return hos_present_count >= from && InterlockedIncrement(&n) <= 400;
+    return (from || hos_nvn_sync_log_on) && InterlockedIncrement(&n) <= 30000;
 }
 /* Submitted command buffers are held until the queue is flushed (nvnQueueFlush, a present, a finish or a wait on a
    fence): NVN starts a submission's work only then, and the game writes what it reads in between. Handed to the replay
@@ -2002,16 +2094,116 @@ static void copy_unlock_let_go(void) {   /* (copy_lock held: let go, then the le
     if (n) progs_count(s, n, -1);
     if (s != few) free(s);
 }
+/* (longshot) A copy a thread is reading, named in that thread's slot from before check_handle until it is done with it: a
+   call's copy of it into the caller (inline_recording), a submission's resolve (submit_handle: its token on the mark keeps
+   it after). free_dead_copies keeps a copy a slot names. A release and its free fit between a reader's check and its read
+   (a replay that has caught up lets a copy go at the next walk) and the pool hands the block out again at once: the
+   submission walked another recording's bytes ("corrupt recording at submit"), the call copied them. One slot a thread,
+   each on its own cache line: a reader writes its own line alone, the free reads them. A thread that finds every slot
+   taken counts itself in copy_readers_over instead (from then on), and no game copy is let go while it reads; so does a
+   submission that rewrote a recording in place without its token (HOS_NVN_DEFER_COPY=0), until its mark (mark_held: its
+   push, or its flush's when held). A thread's slot
+   is given back as the thread ends, however it ends (ExitThread too): Windows, the image's TLS callback, which the loader
+   runs on the ending thread; elsewhere a pthread key's destructor (the POSIX layer's ExitThread is pthread_exit), as
+   nn_os_sync.c's obj_sets */
+#define COPY_READERS 512
+static struct copy_reader { _Alignas(64) volatile uint64_t h; volatile LONG used; } copy_readers[COPY_READERS];
+static volatile LONG copy_readers_top;   /* (the slots below it were taken once: the free reads those) */
+static volatile LONG copy_readers_over;
+static _Thread_local int copy_reader_slot = -1;   /* (-2: every slot was taken at its first read: the counter) */
+static void copy_reader_gone(int i) {   /* (the ending thread's slot i) */
+    if (i < 0 || i >= COPY_READERS) return;
+    __atomic_store_n(&copy_readers[i].h, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&copy_readers[i].used, 0, __ATOMIC_RELEASE);
+}
+#ifdef _WIN32
+static void NTAPI copy_reader_thread_end(void *image, DWORD why, void *unused) {
+    (void)image, (void)unused;
+    if (why == DLL_THREAD_DETACH) copy_reader_gone(copy_reader_slot), copy_reader_slot = -2;
+}
+/* (the C runtime's TLS directory runs the callbacks from .CRT$XLA to .CRT$XLZ; used: the linker keeps it) */
+__attribute__((section(".CRT$XLF"), used)) static PIMAGE_TLS_CALLBACK copy_reader_tls_end = copy_reader_thread_end;
+static int copy_reader_own(int i) { (void)i; return 1; }   /* 1: slot i is given back as this thread ends */
+#else
+static pthread_key_t copy_reader_key;
+static int copy_reader_key_made;
+static pthread_once_t copy_reader_once = PTHREAD_ONCE_INIT;
+static void copy_reader_key_end(void *v) {   /* (on the ending thread: a later read there counts itself, the slot is another's) */
+    copy_reader_gone((int)(intptr_t)v - 1);
+    copy_reader_slot = -2;
+}
+static void copy_reader_key_make(void) { copy_reader_key_made = !pthread_key_create(&copy_reader_key, copy_reader_key_end); }
+static int copy_reader_own(int i) {
+    return !pthread_once(&copy_reader_once, copy_reader_key_make) && copy_reader_key_made &&
+           !pthread_setspecific(copy_reader_key, (void *)(intptr_t)(i + 1));
+}
+#endif
+/* One read in flight a thread: a slot names one handle, so a read begun inside another's begin/end would take the outer
+   one's protection away (the submit loop ends its read before the push; inline_recording is never reached from a
+   submit). A caller that nests reads needs a slot a level first. Before check_handle: the magic it reads, read after the
+   slot is written */
+static void copy_read_begin(uint64_t h) {
+    int i = copy_reader_slot;
+    if (i == -1) {
+        i = -2;
+        for (int k = 0; k < COPY_READERS && i < 0; k++) {
+            LONG free_ = 0;
+            if (!__atomic_load_n(&copy_readers[k].used, __ATOMIC_RELAXED) &&
+                __atomic_compare_exchange_n(&copy_readers[k].used, &free_, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                i = k;
+        }
+        if (i >= 0 && !copy_reader_own(i)) copy_reader_gone(i), i = -2;   /* (not given back at its end: not taken) */
+        if (i >= 0) {
+            /* (sequentially consistent both ways: a bound read here as another thread's, already past i, is before this
+               thread's slot is written, for every walk) */
+            LONG top = __atomic_load_n(&copy_readers_top, __ATOMIC_SEQ_CST);
+            while (top < i + 1 &&
+                   !__atomic_compare_exchange_n(&copy_readers_top, &top, i + 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
+        }
+        copy_reader_slot = i;
+    }
+    if (i >= 0) __atomic_exchange_n(&copy_readers[i].h, h, __ATOMIC_SEQ_CST);
+    else __atomic_add_fetch(&copy_readers_over, 1, __ATOMIC_SEQ_CST);
+}
+static void copy_read_end(void) {   /* (after the reader's last read of the copy) */
+    const int i = copy_reader_slot;
+    if (i >= 0) __atomic_store_n(&copy_readers[i].h, 0, __ATOMIC_RELEASE);
+    else __atomic_sub_fetch(&copy_readers_over, 1, __ATOMIC_RELEASE);
+}
+static uint64_t copy_reading[COPY_READERS];   /* (copy_lock held: the walk's copy of the slots) */
+static size_t copy_readers_now(uint64_t *h) {   /* (the copies being read now, into h[COPY_READERS]; ~0 alone: any copy) */
+    const LONG top = __atomic_load_n(&copy_readers_top, __ATOMIC_SEQ_CST);
+    size_t n = 0;
+    for (LONG k = 0; k < top; k++) {
+        const uint64_t v = __atomic_load_n(&copy_readers[k].h, __ATOMIC_SEQ_CST);
+        if (v) h[n++] = v;
+    }
+    /* (after the slots: a submission counts itself before it leaves its slot) */
+    if (__atomic_load_n(&copy_readers_over, __ATOMIC_SEQ_CST)) return h[0] = ~0ull, 1;
+    return n;
+}
+static int copy_being_read(const uint64_t *h, size_t n, const copy_prefix *p) {
+    const uint64_t me = (uint64_t)(uintptr_t)(p + 1);
+    for (size_t k = 0; k < n; k++)
+        if (h[k] == me || h[k] == ~0ull) return 1;
+    return 0;
+}
 static uint64_t mark_position(uint64_t q);
 static void free_dead_copies(int own_only) {   /* (copy_lock held; own_only: submit_handle's copies alone) */
     const uint64_t done = rx_nvn_replayed();
     if (done < dead_first) return;
+    size_t nreading = 0;
+    int looked = 0;
     uint64_t first = UINT64_MAX;
     for (size_t i = 0; i < ndead;) {
+        /* (the readers, once, before the first game copy's mark: a reader gone from its slot put its token on the mark before
+           it left) */
+        if (!looked && !dead[i].own && !own_only) looked = 1, nreading = copy_readers_now(copy_reading);
         /* (a game's recording waits for its own mark too: its last submission may be pushed after the release read after, a held
            one flushed later or one between its resolve and its push; not known yet, it is looked at again at the next walk: it
            may settle without the replay moving) */
-        const uint64_t mark = dead[i].own ? 0 : mark_position(__atomic_load_n(&dead[i].p->queued, __ATOMIC_ACQUIRE));
+        const uint64_t mark = dead[i].own ? 0 : copy_being_read(copy_reading, nreading, dead[i].p) ? ~0ull
+                              : mark_position(__atomic_load_n(&dead[i].p->queued, __ATOMIC_ACQUIRE));
         const uint64_t at = mark > dead[i].after ? mark : dead[i].after;
         if (at <= done && (dead[i].own || !own_only)) {
             InterlockedAdd64(&copy_bytes, -(LONG64)(dead[i].p->bytes + dead[i].p->nprogs * 8));
@@ -2062,7 +2254,7 @@ static void release_copies(uint64_t lo, uint64_t hi) {
                 continue;
             }
             copy_prefix *p = (copy_prefix *)n->copy - 1;
-            p->magic = 0;   /* (no submit names it any more) */
+            __atomic_store_n(&p->magic, 0, __ATOMIC_SEQ_CST);   /* (no submit names it any more; copy_read_begin's order) */
             live_handle_remove((uint64_t)(uintptr_t)n->copy);
             dead_copy_add(p, after, 0);
             *pn = n->next;
@@ -2114,7 +2306,7 @@ static size_t sweep_overwritten_copies(void) {   /* (copy_lock held) */
                 continue;
             }
             copy_prefix *pre = (copy_prefix *)n->copy - 1;
-            pre->magic = 0;
+            __atomic_store_n(&pre->magic, 0, __ATOMIC_SEQ_CST);   /* (copy_read_begin's order) */
             live_handle_remove((uint64_t)(uintptr_t)n->copy);
             dead_copy_add(pre, after, 0);
             *pn = n->next;
@@ -2273,22 +2465,27 @@ static void check_handle(uint64_t h) {
         live = live_handle_has(h);
         ReleaseSRWLockShared(&copy_lock);
     }
-    if (!live || ((const copy_prefix *)(uintptr_t)h - 1)->magic != COPY_MAGIC)
+    if (!live || __atomic_load_n(&((const copy_prefix *)(uintptr_t)h - 1)->magic, __ATOMIC_SEQ_CST) != COPY_MAGIC)
         die("command handle %#llx is not a live recording", (unsigned long long)h);
 }
 /* a called recording is copied into the caller at the call (it is complete now; the game may retire it before the
    caller is submitted) */
 static void inline_recording(nvn_cmd *o, uint64_t h) {
+    copy_read_begin(h);   /* (until its last read below: a release meanwhile keeps the copy) */
     check_handle(h);
     const copy_prefix *pre = (const copy_prefix *)(uintptr_t)h - 1;
     const size_t total = (size_t)pre->bytes - sizeof *pre;   /* BEGIN, the records, END: the records in one copy */
-    if (total <= 16) return;
+    if (total <= 16) {
+        copy_read_end();
+        return;
+    }
     const size_t n = total - 16;
     cmd_rec *r = cmd_host(o);
     cmd_reserve_rec(r, n);
     memcpy(r->cur, (const uint8_t *)(uintptr_t)h + 8, n);
     for (uint32_t i = 0; i < pre->nprogs; i++) rec_prog(r, copy_progs(pre)[i]);   /* (its program binds are the caller's now) */
     if (pre->nprogs) __atomic_fetch_add(&prog_moved, 1, __ATOMIC_SEQ_CST);   /* (after they are listed: nvn_program_bound) */
+    copy_read_end();
     size_t hw = n;   /* (longshot) a program bind's record carries the program: charged as its pointer record, as at the bind */
     for (size_t at = 0; at + 8 <= n;) {
         nvn_op_hdr hd;
@@ -2979,8 +3176,25 @@ NV(nvnCommandBufferSetDepthBounds) {
 NV(nvnCommandBufferSetTiledCacheAction) {}
 NV(nvnCommandBufferSetTiledCacheTileSize) {}
 NV(nvnCommandBufferSetSubpixelPrecisionBias) {}
-NV(nvnCommandBufferDiscardColor) {}
-NV(nvnCommandBufferDiscardDepthStencil) {}
+/* (longshot, PerfInstr) The discards change nothing here (every pass loads and stores its attachments). With RX_VK_PERF_LINES they
+   go into the recording as NOP_DISCARD, for the renderer to count where they fall and what reads a discarded target after (L4:
+   whether DONT_CARE would be exact); without it nothing is recorded, as before */
+static int discards_recorded(void) {   /* (read once; two recording threads may ask first together: atomic, either's answer the same) */
+    static int v = -1;
+    int r = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    if (r < 0) r = env_on("RX_VK_PERF_LINES"), __atomic_store_n(&v, r, __ATOMIC_RELAXED);
+    return r;
+}
+NV(nvnCommandBufferDiscardColor) {
+    if (!discards_recorded()) return;
+    nvn_p_discard *d = REC(CB(P(0)), NOP_DISCARD, nvn_p_discard);
+    d->depth = 0, d->index = I(1);
+}
+NV(nvnCommandBufferDiscardDepthStencil) {
+    if (!discards_recorded()) return;
+    nvn_p_discard *d = REC(CB(P(0)), NOP_DISCARD, nvn_p_discard);
+    d->depth = 1, d->index = 0;
+}
 NV(nvnCommandBufferSaveZCullData) {}
 NV(nvnCommandBufferRestoreZCullData) {}
 NV(nvnCommandBufferSetAlphaRef) {}
@@ -3143,9 +3357,9 @@ static int resolve_deferred(uint8_t *p, int write) {
 /* The handle the submission tok replays: h with its deferred binds read now, held by tok (on its mark) until submitted marks
    it, or (*made 1) a copy of its recording when an earlier submission of h may still wait for the replay and the arrays changed
    since, or another submission holds h (*made 2, HOS_NVN_DEFER_COPY=0: h rewritten in place without the token; mark_held
-   marks it only when held). A copy is a handle of the host's alone (not in the live set); copies_after lets it go once the
-   replay passes this submit. (resolve_lock held; the line for the log into why. done: how far the replay is, ~0 not read yet:
-   0 is returned, nothing changed, when it is needed) */
+   marks it with its flush when held, else with its push, never over a token). A copy is a handle of the host's alone (not
+   in the live set); copies_after lets it go once the replay passes this submit. (resolve_lock held; the line for the log
+   into why. done: how far the replay is, ~0 not read yet: 0 is returned, nothing changed, when it is needed) */
 static uint64_t submit_resolve(uint64_t h, uint64_t tok, int *made, uint64_t done, char *why, size_t cap) {
     uint8_t *p = (uint8_t *)(uintptr_t)h;
     copy_prefix *pre = (copy_prefix *)p - 1;
@@ -3179,7 +3393,7 @@ static uint64_t submit_resolve(uint64_t h, uint64_t tok, int *made, uint64_t don
                  "this submission replays a copy" : "rewritten in place, HOS_NVN_DEFER_COPY=0: the earlier one replays these binds",
                  (long long)k);
     }
-    if (!defer_copy_on) {   /* (no token: mark_held marks its flush when held) */
+    if (!defer_copy_on) {   /* (no token: mark_held marks its flush when held, else its push) */
         resolve_deferred(p, 1);
         *made = 2;
         return h;
@@ -3225,7 +3439,7 @@ static void copies_after(const uint64_t *h, const int *made, int n, uint64_t aft
    passed that one a submit resolves it in place again (marked by every submission, it would be copied at every submit while
    one waits). A HOS_NVN_DEFER_COPY=0 one, rewritten in place without the token: held, its flush is marked too (a release may
    read the pushes before that flush and the held count after it), never over a submission's token (that one marks it itself,
-   later: the held marks are written under held_lock, in flush order); not held, it is pushed already */
+   later: the held marks are written under held_lock, in flush order); not held, its push (never back) */
 static void mark_held(const uint64_t *own, const int *made, int n, uint64_t tok, uint64_t to) {
     for (int i = 0; i < n; i++) {
         int first = 1;   /* (a recording twice here is marked at its first only: once marked, a release may let it go) */
@@ -3234,7 +3448,15 @@ static void mark_held(const uint64_t *own, const int *made, int n, uint64_t tok,
         if (made[i] == 1) continue;   /* (a copy's: its recording is not read again after the push) */
         volatile uint64_t *q = &((copy_prefix *)(uintptr_t)own[i] - 1)->queued;
         if (made[i]) {
-            if (!(to & HELD_MARK)) continue;
+            if (!(to & HELD_MARK)) {   /* (pushed: its mark names this push, so a release read before it waits for its replay;
+                                           never back, never over a token. Left: another submission's token on it, whose own
+                                           mark, an earlier push, may land after this one. HOS_NVN_DEFER_COPY=0 is the old
+                                           path, kept to compare against (its checks must fail); waiting here for that mark
+                                           could hang a thread that holds it) */
+                for (uint64_t o = __atomic_load_n(q, __ATOMIC_ACQUIRE); !(o & SUBMIT_MARK) && mark_position(o) < to;)
+                    if (__atomic_compare_exchange_n(q, &o, to, 0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) break;
+                continue;
+            }
             for (uint64_t o = __atomic_load_n(q, __ATOMIC_ACQUIRE); !(o & SUBMIT_MARK) && o != to;)
                 if (__atomic_compare_exchange_n(q, &o, to, 0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) break;
             continue;
@@ -3270,10 +3492,14 @@ NV(nvnQueueSubmitCommands) {
             hos_log("nvn: QueueSubmitCommands #%ld: queue %p (its #%llu), %d handles (lr %#llx)", (long)i, (void *)q,
                     (unsigned long long)q->submits, n, (unsigned long long)c->x[30]);
     }
+    int in_place = 0;   /* (a recording rewritten in place without its token, HOS_NVN_DEFER_COPY=0: counted until its mark) */
     for (int i = 0; i < n; i++) {
+        copy_read_begin(h[i]);   /* (until its resolve is done: then its token on the mark keeps it, or it was copied) */
         check_handle(h[i]);
         own[i] = h[i];
         h[i] = submit_handle(h[i], tok, &made[i]);
+        if (made[i] == 2 && !in_place) in_place = 1, __atomic_add_fetch(&copy_readers_over, 1, __ATOMIC_SEQ_CST);
+        copy_read_end();
     }
     if (!hold_on()) {
         /* (the replay runs here, on this thread, for ~9 ms a frame (vk_replay.cpp submit_q, RX_VK_ASYNC off): the virtual
@@ -3283,6 +3509,7 @@ NV(nvnQueueSubmitCommands) {
         rx_nvn_submit_q(h, n, (uint64_t)(uintptr_t)q);
         if (away) hos_vcore_back();
         submitted(own, h, made, n, tok, rx_nvn_pushed());
+        if (in_place) __atomic_sub_fetch(&copy_readers_over, 1, __ATOMIC_RELEASE);
         return;
     }
     AcquireSRWLockExclusive(&held_lock);
@@ -3294,6 +3521,7 @@ NV(nvnQueueSubmitCommands) {
     mark_held(own, made, n, tok, HELD_MARK | held_gen);   /* (held: the flush pushes it; its copies go then, held_go) */
     __atomic_store_n(&nheld, nheld + 1, __ATOMIC_RELEASE);
     ReleaseSRWLockExclusive(&held_lock);
+    if (in_place) __atomic_sub_fetch(&copy_readers_over, 1, __ATOMIC_RELEASE);
 }
 
 /* ---- window ---- */
@@ -4018,10 +4246,13 @@ static void draw_mesh(Ctx *c, int kind) {
     if (kind == 0) r->x = I(1), r->y = I(2), r->z = I(3);
     else if (kind == 1) r->indirect = U64(1), r->max = 1;
     else r->indirect = U64(1), r->count_addr = U64(2), r->max = I(3), r->stride = I(4);
-    static volatile LONG64 n;
-    const LONG64 k = InterlockedIncrement64(&n);
+    /* (one counter a kind: direct, indirect, multi with a count, each printed at its own first three calls and every 20,000th.
+       One counter shared by the three named the call that reached the K-th of them all, so a kind could be called thousands of
+       times and never be named: now the first MultiDrawMeshTasksIndirectCount the game records is named at once) */
+    static volatile LONG64 n[3];
+    const LONG64 k = InterlockedIncrement64(&n[kind == 0 ? 0 : kind == 1 ? 1 : 2]);
     if (k <= 3 || k % 20000 == 0)
-        hos_log("nvn: DrawMeshTasks%s: %lld so far (x1 %#llx x2 %#llx x3 %#llx x4 %#llx)",
+        hos_log("nvn: DrawMeshTasks%s: %lld so far of this kind (x1 %#llx x2 %#llx x3 %#llx x4 %#llx)",
                 kind == 0 ? "" : kind == 1 ? "Indirect" : " (multi, indirect count)", (long long)k,
                 (unsigned long long)c->x[1], (unsigned long long)c->x[2], (unsigned long long)c->x[3],
                 (unsigned long long)c->x[4]);

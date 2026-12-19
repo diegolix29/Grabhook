@@ -120,6 +120,46 @@ after a newer request does not hold what that request marked. A full journal
 forgets no write whose count it still waits for.
 A dungeon's small keys taken back are taken from its count ever got too, and given back add none to it.
 
+The game has no answer for "no room": its add is reached and taken for every name it has pouch content of, whether or
+not Link can hold more, and comes back with the add site's "added" while the count does not move (seen in the game:
+bombs at the small bag's most, Deku Nuts or Sticks with no bag). Ammunition (`travel::AMMO_BAGS`: Deku Sticks, Deku
+Nuts, Deku Seeds, bombs, Bombchus, arrows) is cut to the most Link can hold, which the add asks the game's own function
+for (`items.pouchMax`, asked as the count is: the pouch manager and a name record): his largest bag's, none with no bag.
+So `give_of` asks that most (`pouch_max`) beside the count before the action. At it, the action is not run and the give
+is `Given::Full`, naming the ammunition with no room (`no_room`): the grant waits and is tried again every
+`FULL_RETRY_FRAMES`, the log told once, with nothing reported and no window. Below it, the give's count is cut to what
+fits, as the add cuts it, and so is the count its add reports (what `granted` says). The item the action adds is the one
+the gift site will pick: `rewards::gift_instead`, the best gift (`GiftTable::best`) of the item with no giver (a give
+has none) on the current map, when it gives another item; else its own, a gift of its own (a count) too. That item is
+the one held to its most before the action, the grant's own ammunition or a gift's: at it, the give is `Given::Full`
+naming it and the action is not run; below it, a gift's count is cut to what fits, in the journal and in `granted`. A
+`Full` naming an item waits with no table asked (below): its most was read, so the game has it, while the grant's own
+name may have no pouch content (a mod's token a gift turns into arrows); the log line names both. A gift's item other
+than the one foreseen (a gift changed in the action), or the grant's own given where a gift's was foreseen, is given,
+its count cut by its most read after the action (a gift's item's count read then too), which a take not shown yet makes
+too low the same way. Three run as before, and ammunition with no room is then given with nothing added: the undo
+journal's give back, a build with no `items.pouchMax`, and a count or a most the game does not answer. The count read
+before the action is the one the game shows, which a change in the same frame may not show yet: one taken shows no room
+for a while (tried again later), or less room than there is (the cut count, what `granted` and the journal say, is then
+below what was added, and a stop takes back that); one added lets the action run and add none. Any other item the game
+takes as it is (a second Boomerang adds nothing). Otherwise `Given::Full` names no item: an action that finished with no
+add of the give's reached.
+
+A give the action finished having added nothing (no add of its tag reached the pouch's add site) is `Given::Full` too,
+naming no item, and is the game's answer for a name it has no pouch content of. The service tells no room from such a
+name by the table (a `Full` naming an item is no room, its table not asked):
+a running mod's content item, or a row of `PouchActorInfo` as the mods' layers serve it (`content.read`'s reader, read
+on a thread of its own, `lsmod-pouch`, at most `POUCH_READS_MAX` names at once), is a full pouch, and the grant is tried
+again after `FULL_RETRY_FRAMES`; a name with no row is dropped (`dropped`, a warning in the log). While the row is read
+the grant waits `POUCH_ASK_FRAMES`. An answer is used only while the reader serves what it served when the name was
+asked (the tables the layers made live, `Layers::published`, and `ContentReader::revision`, which a fake game's test
+data counts): an answer is kept only when both were the same before and after its read. The reader keeps the files it
+read by the same count, and keeps none read while another table was made live, so a table that came and went (the
+same files again, the same fingerprint) is never taken for the one before. After a dev mode's reload or new test
+data, the name is asked again, and a drop is decided only on the answer of what is served still.
+Past `POUCH_ASKED_MAX` answers the answers read are let go. A name that cannot be told (no reader, the table not read,
+no thread) waits as for a full pouch.
+
 A grant is queued, then given (the game took it since its last save: a save loaded or the game's next start puts it
 back to queued), then saved (the game saved after it: one with a key is kept so for ever, so the key stays known; one
 without is dropped). Each grant belongs to the save slot whose playthrough was loaded when it was made. The queue is one
@@ -257,8 +297,41 @@ count. A giver's reward wins over a map's, a map's over one for any map. The giv
 when the save keeps it by its id (an NPC whose own tree gives, as a shopkeeper), else the placement id of the actor that
 started the event playing (`EVENT_STARTER` in the event manager's event, the event's own actor link, read whether or not
 the save keeps the placement by it). A game chest's item-get event is one: its action runs in the game's
-`PouchSystemActor` (an actor of no place) and its starter is the chest. Such a gift changes only what reaches the pouch;
-the chest's reward by place (above) changes the item itself.
+`PouchSystemActor` (an actor of no place) and its starter is the chest. Such a gift changes what reaches the pouch and
+the event's item-get texts (below), not the model it holds up; the chest's reward by place (above) changes the item
+itself.
+
+**An event's get text**: an item-get event's message and caption are its item's labels in the item texts
+(`ActorMsg/PouchContent`: `<item>_GetMessage`, `<item>_GetCaption`, and a second caption some events show), made from
+the item's name the event keeps for its text. They are made before the event's action gives, on other threads (seen on
+build e0f3ccfa, 2026-12-15: a chest's 0.6 s before its give, a shop's 1.7 s, an NPC's 0.2 s), so `rewards.gift`
+cannot tell them. Two sites at the entry of the message's and the caption's label builders (`rewards.giftMessage`,
+`rewards.giftCaption`) point the builder's name at the gift's item while an event plays (`rewards::text_name`): the
+best gift for that name, its giver the event's starter (the give's giver in every event seen, a chest's, a shop's and
+an NPC's: the action's owner had no placement), the map the current one, as `rewards::gift` decides. An event's labels of one name
+follow the first one's decision for a second (`rewards::decided`): its message and its caption name one item even when
+a mod's rules change between them, or their builders run on two workers at once (`rewards::decide` keeps the
+first). The text is the gifts' own pool of names (`GiftTable::with_texts`, 1,024 names
+beside the rewards by place's 1,024), never freed; the name's slot is the builder's caller's. Two more
+sites, after each builder's lookup (`rewards.giftMessageFound`, `rewards.giftCaptionFound`), put the game's name back
+in the slot whatever the lookup found (the caller may make another label from it, which a chain of gifts would
+otherwise name twice), and give a label the gift's item has not the game's text back: the builder called again with
+the game's name, its sites leaving that call's name alone. A second caption the item has not is its item-get message
+instead: the second caption is the event's whole text, shown when a bottle content is caught again, where the first
+caption is a line describing the item, and a label left missing holds the event. Seen on build e0f3ccfa (2026-12-15):
+the Kokiri shop's shield given as an item with a name and no item-get texts showed the shield's texts; a second bug
+caught, given as the fish, showed the fish's second caption, and given as the Boomerang, its message. Left alone: a gift
+that keeps the game's text (`give.text: "keep"`), a gift of the same item (a count), a dungeon's item a chest was made
+with or a gift of its kind (the event gives that name), and an item picked up from the ground, which plays a get
+event of its own (its starter the item, named as the label's name) that no action gives through. `rewards::gift` logs
+once when an event's give gave other than its texts said. The texts are decided before the give, so a few gives it
+cannot foresee name the gift's item while giving the game's: an item name longer than the action's name buffer, a
+dungeon's item by Longshot's name in place of a take (nothing given), and a chest's dungeon item asked of the event's
+starter where the give asks of the action's owner. The give is right in each; only its text and that line differ,
+and the line is said where the give settles (a dungeon's item at the count's site). Once a gift that names the texts
+was published, the gifts' table stays up for the run (an empty one with no rule, `rewards::GIFT_TEXTS`), so a found
+site runs even when the rule went between it and its label's entry; a found site writes back only a slot still holding
+the gift's text. The model the event holds up stays the event's item's.
 
 **A dungeon's item by Longshot's name** (`Item_Dungeon_SmallKey_ForestTemple`) as a chest's reward by place: no actor
 has that name, so the chest makes the game's own item of the kind (`Item_Dungeon_<Map|Compass|BossKey|SmallKey>`, which
@@ -300,8 +373,23 @@ map's chest set the Deku Tree's map and its slingshot's chest added a key to the
 nothing; since, they gave the Forest Temple's map and small key (0 to 1 each), the Deku Tree's staying at 0. The
 compass and the Boss Key inside another dungeon were not run.
 
-A gift of a dungeon's item by Longshot's name a mod adds itself must replace the game's item of its kind; a drop keeps
-its own item. A dungeon's item by Longshot's name of a dungeon the player's game has no `DungeonInfo` flag of (a typo,
+A gift of a dungeon's item by Longshot's name a mod adds itself (`where.gives`) may replace any item an event gives
+(#3924): in place of the game's item of its kind, as above; in place of another item, `rewards.gift`'s rule writes the
+game's item of the kind into the action's name buffer (as any gift's name, within the buffer's capacity) and keeps the
+event's own name, and `rewards.giftCount`'s rule gives the named dungeon's flags, the gift's `count` of small keys or
+one (never the action's count: ten bombs are not ten keys), and hands the action a count of one, whose add of the
+game's item is held inside another dungeon as above. The action reads its name between the two sites, so
+`rewards.gift` writes the game's item only for a give it knows gives: it reads the action's count from the action's
+node first, as the count's site loads it (`[x19 + 0x30]`, the pointer's low two bits a tag, then its first word; x19 is
+the node from the action's entry to both sites, on build e0f3ccfa), and the named dungeon must be one the game has
+flags of. A take (a count below 1), a count it cannot read, or a dungeon the game has no flags of is not written: the
+action reads its own name throughout, and nothing is given or held. If the later count rules out the give, the context is missing
+or the item cannot be given, the original name is restored only while the buffer still holds the replacement.
+The count mismatch is logged once. For `items.grant`, the undo journal keeps the named dungeon item and the
+amount added. The grant queue keeps the original request. A dungeon item has no pickup window.
+Once a dungeon's item was a gift, the gifts' table stays published (empty
+with no rule), so `rewards.giftCount` finishes a give `rewards.gift` wrote even when its rule went between the sites.
+A drop keeps its own item. A dungeon's item by Longshot's name of a dungeon the player's game has no `DungeonInfo` flag of (a typo,
 as `Item_Dungeon_SmallKey_ForestTempl`) is refused when it is added (`items::dungeon_known`), once the game's data is
 there to ask; one added before that is checked again when the chest asks for its item (`rewards::content`), and the
 chest keeps its own item. A reward by place of a dungeon's item is a game chest's alone (`Obj_TBox_...`, as the
@@ -347,5 +435,11 @@ These cases still need in-game verification:
   change. A chest that appears (on a switch or a room cleared) shows and gives its reward by place. A dungeon's
   compass or Boss Key by Longshot's name in a chest inside another dungeon.
 - A shop's price set is the one shown and the one paid.
+- For event rewards (#3924), check a regular shop sale inside another dungeon if one is available. Check undo
+  by disabling the mod by hand before saving. Automated Windows runs covered a business scrub inside another
+  dungeon, a non-shop NPC, and undo after a scripted fault stopped the mod. The scrub sale charged once and
+  the Forest Temple key survived a reload. Scripted grants also covered multiple keys, a map, a compass and
+  a Boss Key. Removing a nut took one nut and gave no key. The Kakariko rooftop event has a separate Heart
+  Piece step that still runs after its other reward is replaced.
 - A cow's milk is replaced by a bottle rule's content.
 - A rupee rule scales gains of its reason, and the wallet's size still holds a scaled gain.

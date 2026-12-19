@@ -38,10 +38,13 @@ ls_test(same_bind SOURCES same_bind.cpp CUTS same_bind WARN)
 ls_test(split_ub_flush SOURCES split_ub_flush.cpp CUTS split_ub_decision NEEDS vulkan_headers INCLUDES "${REPO}/gpu/vk")
 ls_test(skip_tail_wait SOURCES skip_tail_wait.cpp NO_DOCTEST CUTS skip_tail_before_draw skip_tail_note skip_tail_on skip_tail_wait
         FLAGS -O1 -Wno-unused-function -Wno-unused-variable -Wno-unused-parameter WARN)
+ls_test(batch_inflight SOURCES batch_inflight.cpp INCLUDES "${REPO}/gpu/vk" WARN)
 ls_test(slow_frame_limit SOURCES slow_frame_limit.cpp NO_DOCTEST CUTS slow_frame_log WARN)
 ls_test(status_line SOURCES status_line.cpp WARN)
 # (batch 25-26: a submission in parts maps to its last part, #997; real occlusion counts and their switch)
 ls_test(value_rec_last_part SOURCES value_rec_last_part.cpp CUTS value_rec_map WARN)
+# (the render thread's fences per queue: RX_VK_ASYNC_QUEUE_FENCES)
+ls_test(queue_fences SOURCES queue_fences.cpp CUTS value_rec_map async_wait_whole async_queue_flush_for async_wait_rec_seq async_fence_wait async_fence_q WARN)
 ls_test(occlusion_ring SOURCES occlusion_ring.cpp CUTS occ_ring occ_guard occ_batch
         FLAGS -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable WARN)
 ls_test(occlusion_switch SOURCES occlusion_switch.cpp NO_DOCTEST CUTS occ_gate occ_switch
@@ -58,3 +61,5 @@ ls_test(replay_bench SOURCES replay_bench_selftest.cpp "${REPO}/host/nvn_layout.
 ls_test(sync_watch_event SOURCES sync_watch_event.cpp CUTS swe_kick swe_fns swe_signal NO_DOCTEST INCLUDES "${REPO}/gpu/vk"
         FLAGS -O1 -fwrapv -Wno-unused-function WARN TIMEOUT 300)
 ls_test(sync_watch_switch SOURCES sync_watch_switch.cpp CUTS swe_switch NO_DOCTEST)
+ls_test(queue_hold_watch SOURCES queue_hold_watch.cpp CUTS qhw_queue_mutex qhw_watch FLAGS -Wall -Wextra -Wno-unused-parameter
+        -Wno-unused-function)

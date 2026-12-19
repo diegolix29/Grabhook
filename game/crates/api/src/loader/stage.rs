@@ -15,8 +15,8 @@
 //!   values of its settings marked `restart`: a start with the same ones runs no script, and its plan goes through
 //!   [`Services::content_added`] as the module's own declarations would. A plan with saved flags is not taken while the
 //!   mod lacks `save.flags` (the module runs again, and says why). A module that read the game's data at the call
-//!   (`read.placementsSync`, `rowSync`, `mapParamSync`: the ordered view of the game with the changes of the mods above
-//!   it, `super::view`) keeps what it read in its plan, each file with the hash of its inputs: the plan is taken only
+//!   (`read.placementsSync`, `rowSync`, `mapParamSync`, `mapPagesSync`: the ordered view of the game with the changes
+//!   of the mods above it, `super::view`) keeps what it read in its plan, each file with the hash of its inputs: the plan is taken only
 //!   while each hashes the same, so a mod above that changed a file it read runs it again.
 //! - `<key>/`: the outputs, by the plan, the game files they name and the mod's files they copy (size, last write):
 //!   a start with the same ones writes nothing. [`Loader::publish_layers`] serves them as the mod's own files: its
@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+pub(super) use content::fnv::{SEED, mix, mix_str};
 use content::merge::Rom;
 use content::plan::{Content, Game, GameFiles, GameModel, GameSchedule, OutputFile};
 
@@ -50,6 +51,8 @@ use crate::services::host::AudioDecode;
 
 /// The stage's folder in `modcache/`.
 pub const CONTENT_DIR: &str = "content";
+/// What to say of a stage's outputs at each start, one line each, beside their `plan.json` (none: no file).
+const NOTES_FILE: &str = "notes.txt";
 /// Script files a plan's key reads, at most.
 const PLAN_FILES: usize = 512;
 /// A script file's most bytes read for the key (`MODRT_MODULE_MAX`).
@@ -64,19 +67,6 @@ const PLAN_MAX: usize = 16 << 20;
 const WALK_DEPTH: usize = 8;
 /// The pause menu's table (an item's slot).
 const POUCH_TABLE: &str = "UI/Pouch/PouchTable/PouchTable.game__ui__PouchTable.bgyml";
-
-/// FNV-1a 64's start.
-pub(super) const SEED: u64 = 0xcbf2_9ce4_8422_2325;
-
-/// FNV-1a 64 over `bytes`, from `h`.
-pub(super) fn mix(h: u64, bytes: &[u8]) -> u64 {
-    bytes.iter().fold(h, |h, &c| (h ^ u64::from(c)).wrapping_mul(0x100_0000_01b3))
-}
-
-/// FNV-1a 64 over a string and a NUL after it, from `h`.
-pub(super) fn mix_str(h: u64, s: &str) -> u64 {
-    mix(mix(h, s.as_bytes()), &[0])
-}
 
 /// A script module's name (what the plan's key reads by content): JavaScript, or the TypeScript the game compiles; and
 /// the manifest (`mod.toml`).
@@ -185,21 +175,49 @@ impl GameFiles for GameRom<'_> {
         Ok(GameSchedule::read(file, doc.root.as_ref()))
     }
 
-    fn runs(&self, actor: &str) -> Result<bool, String> {
+    fn has(&self, path: &str) -> bool {
+        self.0.game_size(path).is_some()
+    }
+
+    fn animations_of(&self, actor: &str) -> Result<Vec<String>, String> {
+        Ok(self.animation_entries(actor)?.into_iter().map(|(project, _)| project).collect())
+    }
+
+    fn retargets(&self, actor: &str) -> Vec<(String, String)> {
+        let entries = self.animation_entries(actor).unwrap_or_default();
+        entries.into_iter().filter_map(|(project, retarget)| Some((project, retarget?))).collect()
+    }
+
+    fn plays(&self, animations: &[String], clips: &[&str]) -> bool {
+        animations.iter().any(|project| {
+            self.0.game(&content::plan::animation_path(project)).is_some_and(|b| content::assets::anim_named(&b, clips))
+        })
+    }
+}
+
+impl GameRom<'_> {
+    /// A game actor's animation files, in its Animation component's order: each one's name, and a retargeted one's
+    /// `RetargetModel` ("" when its entry names none).
+    fn animation_entries(&self, actor: &str) -> Result<Vec<(String, Option<String>)>, String> {
+        use content::byml::Node;
         let Some(pack) = self.0.game(&format!("Pack/Actor/{actor}.pack.zs")) else {
             return Err(format!("the game has no actor {actor}"));
         };
-        // (an actor with no Animation component has no clips at all)
-        let Ok((doc, _)) = content::pack::component(&pack, actor, "Animation") else { return Ok(false) };
-        let list = doc.root.as_ref().and_then(|r| r.get("AnimationResources")).and_then(content::byml::Node::as_array);
-        Ok(list.into_iter().flatten().any(|r| {
-            let project = r.get("ModelProjectName").and_then(content::byml::Node::text).unwrap_or_default();
-            !project.is_empty()
-                && self
-                    .0
-                    .game(&format!("Model/{project}.anim.bfres.zs"))
-                    .is_some_and(|b| content::assets::anim_named(&b, &content::plan::RUN_CLIPS))
-        }))
+        // (an actor with no Animation component has no clips at all, and no list to add one to)
+        let Ok((doc, _)) = content::pack::component(&pack, actor, "Animation") else {
+            return Err(format!("the game's {actor} has no Animation component: it plays no animation files"));
+        };
+        let list = doc.root.as_ref().and_then(|r| r.get("AnimationResources")).and_then(Node::as_array);
+        Ok(list
+            .into_iter()
+            .flatten()
+            .filter_map(|r| {
+                let project = r.get("ModelProjectName").and_then(Node::text).filter(|p| !p.is_empty())?;
+                let retarget = matches!(r.get("IsRetarget"), Some(Node::Bool(true)))
+                    .then(|| r.get("RetargetModel").and_then(Node::text).unwrap_or_default().to_owned());
+                Some((project.to_owned(), retarget))
+            })
+            .collect())
     }
 }
 
@@ -289,29 +307,17 @@ impl Loader {
         self.stage_one(services, runner, &rom, i, &m, &module)
     }
 
-    /// What a content module may use: everything its manifest requires granted (a system mod: all it lists).
+    /// What a content module may use: its mod's [`super::start_grants`].
     fn stage_grants(&self, services: &Services, i: usize, m: &ModManifest) -> Result<Grants, String> {
-        let r = &self.rows[i];
-        if r.system {
-            return Ok(m.all_permissions().map(|(p, _)| p.clone()).collect());
+        let perms = services.perms.borrow();
+        // (a mod of low-risk permissions with no way off the PC is never asked: what it requires is its own here, and
+        // the start's grant keeps it in profile.json, crate::perms::Perms::grant_quiet; but one the player took back,
+        // which it waits for as for any)
+        let mut have = perms.granted_for(m);
+        for p in m.permissions.iter().filter(|p| perms.gives_unasked(m, p)) {
+            have.insert(p.clone());
         }
-        if let Some((name, _)) = m.all_permissions().find(|(p, _)| p.schema().system()) {
-            return Err(format!("it asks for {name}, which only Longshot's built-in mods may hold"));
-        }
-        let have = services.perms.borrow().granted(&r.id);
-        let mut grants = Grants::default();
-        let mut missing = Vec::new();
-        for (p, optional) in m.all_permissions() {
-            if have.has(p) {
-                grants.insert(p.clone());
-            } else if !optional {
-                missing.push(p.to_string());
-            }
-        }
-        if !missing.is_empty() {
-            return Err(format!("it waits for the player to grant: {}", missing.join(", ")));
-        }
-        Ok(grants)
+        super::start_grants(m, self.rows[i].system, &have).map_err(|e| e.to_string())
     }
 
     /// The folder a loading mod's content module runs in (a package unpacked into the cache first).
@@ -397,7 +403,7 @@ impl Loader {
         let t0 = host_sys::time::now_ns();
         let id = ModId::new(self.rows[i].id.as_str());
         let system = self.rows[i].system;
-        services.perms.get_mut().listed(id.as_str(), self.rows[i].listed_granted.as_deref(), system);
+        self.list_grants(services, i, system);
         let grants = match self.stage_grants(services, i, m) {
             Ok(g) => g,
             Err(why) => {
@@ -511,7 +517,7 @@ impl Loader {
             self.schema_checked = true;
             content::merge::ainb_schema(rom.as_ref(), &self.cfg.cache_dir);
         }
-        let decoder = services.hosts().decode;
+        let decoder = services.hosts().decode.clone();
         let Some((dir, made)) = self.stage_outputs(&id, &root, &c, rom.as_ref(), decoder.as_deref()) else {
             services.content_forget(&id);
             return false;
@@ -599,8 +605,19 @@ impl Loader {
             }
         }
         let dir = self.cfg.cache_dir.join(CONTENT_DIR).join(format!("{key:016x}"));
+        // (what to say of it: written as it is made, and said again at each start. A folder made before the notes were
+        // has another key: `content::plan::VERSION` is in it, so no plan.json is found with notes never made)
+        let notes_path = dir.join(NOTES_FILE);
+        let say = |line: &str| warn(&format!("mods: {id}: content: {line}"));
         if disk.kind(&dir.join("plan.json")) == Some(EntryKind::File) {
+            let notes = disk.read(&notes_path, PLAN_MAX).unwrap_or_default();
+            String::from_utf8_lossy(&notes).lines().for_each(say);
             return Some((dir, None));
+        }
+        let notes = c.notes(&game);
+        notes.iter().for_each(|line| say(line));
+        if !notes.is_empty() && !(disk.make_dirs(&dir) && disk.write_atomic(&notes_path, notes.join("\n").as_bytes())) {
+            warn(&format!("mods: {id}: content: {} cannot be written", notes_path.display()));
         }
         let mut written = 0;
         // (an alias not made: its folder is left without its plan, made again at the next start, as a full disk or a
@@ -707,6 +724,11 @@ mod tests {
     use content::plan::{Content, Game, GameFiles, GameModel, GameSchedule, OutputFile};
 
     use super::GameRom;
+
+    #[test]
+    fn the_stages_key_stays_fnv_1a() {
+        assert_eq!(super::mix_str(super::mix(super::SEED, b"longshot"), "stage"), 0xe4ad_6f78_de0f_c9cd);
+    }
 
     /// The game's files in memory.
     struct Files(BTreeMap<String, Vec<u8>>);
@@ -838,8 +860,11 @@ mod tests {
         fn schedule_of(&self, actor: &str) -> Result<GameSchedule, String> {
             self.0.schedule_of(actor)
         }
-        fn runs(&self, _actor: &str) -> Result<bool, String> {
-            Ok(true)
+        fn animations_of(&self, _actor: &str) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+        fn plays(&self, _animations: &[String], _clips: &[&str]) -> bool {
+            true
         }
     }
 

@@ -40,7 +40,9 @@ int setting_value(const char *field, int otherwise) {
 }
 static uint64_t pads_down;      /* (by position, 1 << HOS_PAD_*: every pad SDL has, merged as pad_sdl.c merges them) */
 static int32_t pads_stick[4];
-int hos_sdl_pads(uint64_t *buttons, int32_t stick[4], int *deck_builtin_input) { (void)deck_builtin_input; *buttons |= pads_down; memcpy(stick, pads_stick, sizeof pads_stick); return 2; }
+int hos_sdl_pads(uint64_t *buttons, int32_t stick[4], int *deck_builtin_input, int *r2_pull, int *touch_presses) {
+    if (r2_pull) *r2_pull = 0;
+    if (touch_presses) *touch_presses = 0; (void)deck_builtin_input; *buttons |= pads_down; memcpy(stick, pads_stick, sizeof pads_stick); return 2; }
 static void player_used(void) {}
 static void binds_load(void) {}
 static void binds_fresh(void) {}
@@ -82,6 +84,9 @@ static volatile LONG pad_left_raw[2];
 #include "cut/aim_hid_range.inc"
 static int32_t pad_aim[2];
 #include "cut/aim_hid_pads.inc"
+typedef int64_t LONG64;   /* (the chords' word: read_input's pad block sets it, its value read by input_background) */
+static void InterlockedExchange64(volatile LONG64 *p, LONG64 v) { *p = v; }
+#include "cut/input_pad_player.inc"
 static void ff_pad_poll(uint64_t raw) { (void)raw; }   /* (nn_hid.c's Fast-forward toggle: a poll's trigger presses; its latch is host/tests/input/fast_forward_toggle.c's) */
 static void game_pads(uint64_t *buttons, int32_t stick[4]) {
     uint64_t down = 0;
@@ -196,3 +201,4 @@ int main(void) {
     }
     return 0;
 }
+int hos_headset_pads(uint64_t *raw, int32_t stick[4]) { (void)raw; (void)stick; return 0; }   /* (host/headset_pad.c: no headset) */

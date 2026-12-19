@@ -163,11 +163,22 @@ rewards.add({ where: { gives: "Item_Bottle_Empty", giver: "00a1b2c3d4e5f607" }, 
 ```
 
 It applies where the event's action gives the item, each time it does: the new item reaches the pouch (its category
-follows), while the event's text and the item it shows stay the game's. `give.count` (1 to 999) is how many an event's
-give gives, in place of the event's own count (**Preview**: not confirmed by a run yet):
+follows), and the event's item-get message and caption are the new item's own (its `_GetMessage` and `_GetCaption`
+texts; a mod's content item writes them, [content](content.md#items)), while the model the event holds up stays the
+game's. Each text the new item has not is the game's, but for a second caption: some events show one in place of the
+caption, as their whole text (a bottle content caught again), and when the new item has none, its item-get message shows
+there, else the game's second caption. `give.text: "keep"` keeps the game's message and caption:
 
 ```ts
-rewards.add({ where: { gives: "Item_Bomb", map: "KokiriForest" }, give: { item: "Item_Bomb", count: 5 } });
+rewards.add({ where: { gives: "Item_WeirdEgg" }, give: { item: "Item_Boomerang", text: "keep" } });
+```
+
+The texts follow the gift the event's starter matches (a chest, a shopkeeper, an NPC: the giver an event's give
+matches in every event run so far), as the give does. `give.count` (1 to 999) is how many an event's give gives, in
+place of the event's own count (**Preview**: not confirmed by a run yet):
+
+```ts
+rewards.add({ where: { gives: "Item_Bomb", map: "KokiriForest_Child" }, give: { item: "Item_Bomb", count: 5 } });
 ```
 
 A chest's reward that has no item model of its own (a song) is still given (the song learned), with its own get
@@ -190,12 +201,36 @@ out. `items.granted` reports both: the game's item through the pouch (`Item_Dung
 counts for no dungeon) and the named one (reason `event`). The game's own item alone (`Item_Dungeon_SmallKey` as a
 reward) counts for the dungeon the player is in when it is given, and outside one for none. A dungeon's item by
 Longshot's name is a chest's reward: a pot's or an enemy's drop keeps its own item. A chest's reward of one wins over
-any gift naming the chest. An event's gift of one (`where.gives`) must replace the game's own item of its kind
-(`gives: "Item_Dungeon_SmallKey"`), and gives its `count` of small keys (none: the event's own count) when the event
-gives; an event that takes the game's item is left alone. A name of a dungeon the game has no flags of (a typo, as
-`Item_Dungeon_SmallKey_ForestTempl`) is an ArgumentError; added before the game has loaded its data, the chest keeps
-its own item instead. A chest gives what it was made with when its map loaded: a reward removed, replaced or added
-while the chest is there changes it the next time the map loads.
+any gift naming the chest.
+
+An event reward (`where.gives`) can also become a named dungeon item. Automated Windows runs covered shop
+and scrub sales, an NPC gift, and scripted grants of keys, a map, a compass and a Boss Key. A separate step
+in the event can still give another reward. For example, replacing the rooftop gift in Kakariko left its
+separate Heart Piece step intact.
+
+This example replaces the Kokiri shop's shield with a Forest Temple key.
+
+```ts
+// (the Kokiri shop's Deku Shield: a sale gives it as Weapon_Shield_Deku)
+rewards.add({ where: { gives: "Weapon_Shield_Deku", map: "KokiriForest_Child" }, give: { item: "Item_Dungeon_SmallKey_ForestTemple" } });
+```
+
+The event gives the game's own item of the kind (`Item_Dungeon_SmallKey`) in place of its own, and the named
+dungeon's: its `count` of small keys, else one (a map, compass or Boss Key is one, whatever the `count`). In place of the game's own item of the kind
+(`gives: "Item_Dungeon_SmallKey"`), no `count` gives the event's own count; in place of any other item, one, never
+the event's count (ten bombs give one key, not ten), and the event gives one of the game's item. The named dungeon gets the keys.
+Suppressing the current dungeon's credit depends on the next dungeon update following the gift without another
+reward action intervening. An intervening action on another thread can clear that protection in a simulated
+sequence. This has not been observed in play. An event that takes the item keeps its original behavior.
+
+`where.gives` is the item as the event names it, which is not always the
+name a chest or `items.grant` uses: a shop sells its Deku Shield as `Weapon_Shield_Deku` (an `items.granted` listener
+shows the name, `reason: "bought"`).
+
+A name of a dungeon the game has no flags of (a typo, as `Item_Dungeon_SmallKey_ForestTempl`) is an ArgumentError;
+added before the game has loaded its data, the chest keeps its own item instead, and an event gives its own. A chest
+gives what it was made with when its map loaded: a reward removed, replaced or added while the chest is there changes
+it the next time the map loads.
 
 A placement always gives one of its item, so a `count` on a placement's reward is an ArgumentError: give a bundle item
 (one the game counts as several) for more. `map` narrows it to one map, `giver` to one
@@ -331,6 +366,28 @@ A rule needs the tier of what it reaches: `hooks.observe` to capture a site's ar
 `hooks.captures(name)` at the next frame), `hooks.change` to change them, `hooks.unsafe` for a field through a pointer, a
 string, or a site of your own. `Longshot.exe mod check` checks each rule against its site and your snapshot. The format
 in full: [hooks.md](../dev/reference/hooks.md#rules).
+
+A site of your own (a `[[site]]` of your `sites.toml`, [unsafe.md](unsafe.md#your-own-hook-sites-sitestoml-and-longshothooks))
+is named as `sites.toml` names it, and its arguments as its `args` do:
+
+```toml
+format = 1
+
+[[rule]]
+site = "linkModel"                     # your sites.toml's [[site]] name = "linkModel", args = ["w1:u32:model"]
+when = { arg = "model", eq = 3 }
+set  = "model"
+by   = 7
+```
+
+The rule runs in the game's code on whatever thread reaches the site, at once: on a worker site, where a listener hears
+the hit only at the next frame, a rule changes the value before the game reads it. It runs after your site's listeners
+(they hear the game's values), and has the last word on the site's arguments. A worker site's rules change registers and
+fields, never the site's answer; `answer` is for a serial site whose form reads one (`branch`, `allow`, or one that can
+return), and is the site's only when none of its listeners answered. A rule at a site the build left out ("Waits for a
+build", "Not available for your game version") stops your mod's start with why, as does one at a data rule or a
+`[[function]]`. A name your `sites.toml` has is your site's, as for `hooks.listen`, even when one of the game's sites
+has it too.
 
 ## Not yet
 

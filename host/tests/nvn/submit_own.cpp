@@ -43,6 +43,10 @@ TEST_CASE("each submission replays its own binds") {
         {"release-held", {{"HOS_NVN_HOLD", "1"}}, true, nullptr, nullptr},
         {"release-submitting", {}, true, nullptr, nullptr},
         {"release-pushed", {}, true, nullptr, nullptr},
+        {"release-resolving", {}, true, nullptr, nullptr},
+        {"release-called", {}, true, nullptr, nullptr},
+        {"release-inplace", {{"HOS_NVN_DEFER_COPY", "0"}}, true, "submitted again", nullptr},
+        {"reader-slots", {}, true, nullptr, nullptr},
         {"twice", {}, true, nullptr, nullptr},
         {"unheld", {{"HOS_NVN_DEFER_COPY", "0"}}, true, "submitted again", nullptr},
         {"unheld-twice", {{"HOS_NVN_DEFER_COPY", "0"}}, true, "submitted again", nullptr},
@@ -73,7 +77,7 @@ TEST_CASE("do_present calls release_rebound under the replay's lock") {
                                           "void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation = 0) {");
     const size_t lock = src_at(present, "{\n");
     size_t at = present.find("std::lock_guard lk(replay_mu);", lock);
-    for (const char* n : {"bench_frame(presents);", "SlowWatch slow(\"present\");", "frame_submits.clear();", "release_rebound();"}) {
+    for (const char* n : {"bench_frame(presents, t);", "SlowWatch slow(\"present\");", "frame_submits.clear();", "release_rebound();"}) {
         const size_t next = present.find(n, at);
         CHECK_MESSAGE((at != std::string::npos && next != std::string::npos && present.find('}', at) > next), n);
         at = next;

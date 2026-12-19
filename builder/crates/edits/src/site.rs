@@ -3,7 +3,7 @@
 //! `hos_site_fn_<ident>` (an `int (*)(Ctx *)`), the replaced call's `hos_site_callee`, and a data rule's value.
 
 use crate::code::{Arg, Cond, Expr, Stmt, Target};
-use mir::{Callee, FBinOp, Global, Loc, Pred, Type};
+use mir::{Callee, FBinOp, Global, Loc, Order, Pred, Type};
 use sites::{Hook, Placed, Point, RegClass, Rule};
 
 /// The code a site adds, by where it goes.
@@ -41,24 +41,34 @@ fn slot(ident: &str) -> Callee {
     Callee::Slot(Global::new(format!("hos_site_fn_{ident}")))
 }
 
+/// The callback's arguments: the context, in which it reads the registers its site names. Those are the function's
+/// reads, so that a caller that wrote one stores it before its call.
+fn args(p: &Placed) -> Vec<Arg> {
+    let reads = p.args.iter().map(|a| match a.class {
+        RegClass::X | RegClass::W => Loc::X(a.reg),
+        RegClass::S | RegClass::D => Loc::V(a.reg),
+    });
+    std::iter::once(Arg::Ctx).chain(reads.map(Arg::Reads)).collect()
+}
+
 /// The callback called for what it does.
-fn call(ident: &str) -> Stmt {
-    Stmt::Call(slot(ident), vec![Arg::Ctx], Some(Type::I32))
+fn call(p: &Placed) -> Stmt {
+    Stmt::Call(slot(&p.ident), args(p), Some(Type::I32))
 }
 
 /// The callback's answer is not 0.
-fn says_yes(ident: &str) -> Cond {
-    Cond::test(Pred::Ne, Expr::Call(slot(ident), vec![Arg::Ctx], Type::I32), Expr::k32(0))
+fn says_yes(p: &Placed) -> Cond {
+    Cond::test(Pred::Ne, Expr::Call(slot(&p.ident), args(p), Type::I32), Expr::k32(0))
 }
 
 /// `if (on) fn(c);`
-fn tell(ident: &str) -> Vec<Stmt> {
-    vec![Stmt::If(on(ident), vec![call(ident)], vec![])]
+fn tell(p: &Placed) -> Vec<Stmt> {
+    vec![Stmt::If(on(&p.ident), vec![call(p)], vec![])]
 }
 
 /// `if (on && fn(c)) <then>`
-fn when_yes(ident: &str, then: Stmt) -> Vec<Stmt> {
-    vec![Stmt::If(on(ident).and(says_yes(ident)), vec![then], vec![])]
+fn when_yes(p: &Placed, then: Stmt) -> Vec<Stmt> {
+    vec![Stmt::If(on(&p.ident).and(says_yes(p)), vec![then], vec![])]
 }
 
 /// The register a rule's argument of this name is in.
@@ -90,6 +100,18 @@ fn rule(p: &Placed, rule: Rule, symbol: &str) -> Vec<Stmt> {
             ]
         }
         Rule::NoteU64 => vec![Stmt::SetGlobal(g, Expr::x(arg(p, "what", RegClass::X)))],
+        Rule::OrU32 => {
+            // (the value's bits ORed into W<out>, written as a W write is, zero-extended; 0 is off: X<out> then keeps
+            //  all of its bits. Read with a relaxed atomic load: the serial point stores it while a worker thread may
+            //  be running the site)
+            let out = arg(p, "out", RegClass::W);
+            let k = Expr::Var(0);
+            let ored = Expr::x(out).trunc(Type::I32).or(k.clone()).zext(Type::I64);
+            vec![
+                Stmt::Let(0, Expr::GlobalAtomic(g, Type::I32, Order::Relaxed)),
+                Stmt::Set(Loc::X(out), k.cmp(Pred::Ne, Expr::k32(0)).select(ored, Expr::x(out))),
+            ]
+        }
         _ => crate::rules::code(p, rule, symbol),
     }
 }
@@ -115,24 +137,24 @@ pub fn code(p: &Placed, call_at: impl Fn(u64) -> bool) -> SiteCode {
         };
     }
     match p.point {
-        Point::Entry { can_return: false } => SiteCode::Entry(tell(i)),
-        Point::Entry { can_return: true } => SiteCode::Entry(when_yes(i, Stmt::Return)),
-        Point::Return => SiteCode::Return(tell(i)),
+        Point::Entry { can_return: false } => SiteCode::Entry(tell(p)),
+        Point::Entry { can_return: true } => SiteCode::Entry(when_yes(p, Stmt::Return)),
+        Point::Return => SiteCode::Return(tell(p)),
         // (a wrap site has its wrapper: above)
         Point::Wrap => unreachable!("{}: a wrap site with no wrapper", p.name),
-        Point::After { pc } => SiteCode::After(pc, tell(i)),
-        Point::Before { pc } => SiteCode::Before(pc, tell(i)),
-        Point::Jump { pc, to } => SiteCode::Before(pc, when_yes(i, Stmt::Goto(Target::Pc(to)))),
-        Point::Branch { pc } => SiteCode::Branch(pc, when_yes(i, Stmt::Goto(Target::Taken))),
-        Point::Allow { pc } => SiteCode::Allow(pc, flag(i, false).or(says_yes(i))),
-        Point::Replace { pc, callee } => SiteCode::Replace(pc, replace(i, pc, callee, call_at(pc))),
+        Point::After { pc } => SiteCode::After(pc, tell(p)),
+        Point::Before { pc } => SiteCode::Before(pc, tell(p)),
+        Point::Jump { pc, to } => SiteCode::Before(pc, when_yes(p, Stmt::Goto(Target::Pc(to)))),
+        Point::Branch { pc } => SiteCode::Branch(pc, when_yes(p, Stmt::Goto(Target::Taken))),
+        Point::Allow { pc } => SiteCode::Allow(pc, flag(i, false).or(says_yes(p))),
+        Point::Replace { pc, callee } => SiteCode::Replace(pc, replace(p, pc, callee, call_at(pc))),
     }
 }
 
 /// `if (on) { [x30 = return address; hos_site_callee = callee;] fn(c); } else { the instruction }`: for a call, X30 its
 /// return address first, as the call would set it, and for a bl the function the lift calls there (past PLT stubs) on
 /// the thread, for the callback to call by what this build's code calls.
-fn replace(i: &str, pc: u64, callee: Option<u64>, is_call: bool) -> Vec<Stmt> {
+fn replace(p: &Placed, pc: u64, callee: Option<u64>, is_call: bool) -> Vec<Stmt> {
     let mut on_code = Vec::new();
     if is_call {
         on_code.push(Stmt::Set(Loc::X(30), Expr::k64(pc + 4)));
@@ -140,6 +162,6 @@ fn replace(i: &str, pc: u64, callee: Option<u64>, is_call: bool) -> Vec<Stmt> {
     if let Some(c) = callee {
         on_code.push(Stmt::SetGlobal(Global::thread_local("hos_site_callee"), Expr::k64(c)));
     }
-    on_code.push(call(i));
-    vec![Stmt::If(on(i), on_code, vec![Stmt::Insn])]
+    on_code.push(call(p));
+    vec![Stmt::If(on(&p.ident), on_code, vec![Stmt::Insn])]
 }

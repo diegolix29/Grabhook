@@ -672,11 +672,13 @@ pub enum ReadJob {
         /// The map.
         map: String,
     },
-    /// A page of the maps file ([`content::read::map_param`]).
+    /// A page of the maps files ([`content::read::map_param_in`]).
     MapParam {
         /// The page (a map's name).
         page: String,
     },
+    /// Every page of the maps files, with each one's file, place and capture ([`super::served::map_pages`]).
+    MapPages,
 }
 
 /// The bytes of a part of an answer a reader sends in parts, about (a part ends after the member that passes them).
@@ -709,6 +711,22 @@ pub trait ContentReader: Send + Sync {
     /// that language) or a `HostError` for a file that cannot be read.
     fn read(&self, job: &ReadJob) -> Result<Option<String>, (crate::error::ErrorClass, String)>;
 
+    /// Whether `table` (`RSDB/<table>`, as the layers serve it) has a row of `key`, its value not read: `Some(false)`
+    /// only when the table was read and has none; `None` when that cannot be told (no such table, its file cannot be
+    /// read, a reader that does not say). The item service's grants ask it (`items.rs`, `pouch_content`), where a
+    /// "none" drops a grant: a table that could not be read must never answer it.
+    fn has_row(&self, table: &str, key: &str) -> Option<bool> {
+        let _ = (table, key);
+        None
+    }
+
+    /// The revision of what it serves beyond the mods' layers (`content::layers::LAYERS`, whose publish count tells
+    /// of theirs): a fake game's data that a test replaced. It only grows. An answer kept of an earlier revision (the
+    /// item service's of [`ContentReader::has_row`]) is asked again. 0: it serves nothing of its own.
+    fn revision(&self) -> u64 {
+        0
+    }
+
     /// The language a read with none reads in (the game's own): one of `content.read.version`'s parts.
     fn language(&self) -> String {
         host_sys::info::game_language()
@@ -728,7 +746,8 @@ pub trait ContentReader: Send + Sync {
     }
 }
 
-/// What the content module's sync reads (`read.placementsSync`, `rowSync`, `mapParamSync`) read with, at the call:
+/// What the content module's sync reads (`read.placementsSync`, `rowSync`, `mapParamSync`, `mapPagesSync`) read
+/// with, at the call:
 /// the loader's ordered view in the game (`crate::loader::view`, the game's files with the changes of the mods above
 /// the running one), a fake game's data in a mod's tests ([`ReaderStage`]). On the thread the stage runs on.
 pub trait StageReader {
@@ -752,7 +771,9 @@ impl StageReader for ReaderStage {
 pub trait InPlace: Send + Sync {
     /// Row `row`'s visit (a slot's first row: its whole chain) told now: the site's answer, `visit` holding the values
     /// to write back and the answer passed on. `None`: missed (inside the phase's run, inside another visit, or the
-    /// runtime in use further up this thread: a script's host call reached the game's code), not told, answering 0.
+    /// runtime in use further up this thread: a script's host call reached the game's code), not told: the caller
+    /// decides the site's answer (at a slot: its rules', else what leaves the game's code as it was; at one of the
+    /// game's sites: the rest of its chain's).
     fn visit(&self, row: usize, visit: &mut super::hooks::HookVisit) -> Option<game_sites::modsite::Answer>;
 }
 
@@ -773,6 +794,11 @@ pub trait ItemIcons: Send + Sync {
     /// The map screen's icon `name` (a `MapIcon*` texture of the UI layouts' common textures, the name checked by the
     /// caller): its width, height and RGBA8 pixels, or why there is none.
     fn map_icon(&self, name: &str) -> Result<(u32, u32, Vec<u8>), String>;
+
+    /// The UI texture `name` (one of [`super::images::UI_TEXTURES`], of the UI layouts' common textures, the name
+    /// checked by the caller): its width, height and RGBA8 pixels whole (a one-channel mask made white, its grey
+    /// the alpha, so a tint colours it as the game's layouts do), or why there is none.
+    fn ui_texture(&self, name: &str) -> Result<(u32, u32, Vec<u8>), String>;
 }
 
 /// What the renderer draws of what mods ask of it. A feature it does not draw is absent (`has()` false, its calls
@@ -950,10 +976,11 @@ impl super::Services {
     /// The host's parts, given once at start by `longshot-game`.
     pub fn set_hosts(&self, hosts: Hosts) {
         self.perms.borrow_mut().set_prompts_drawn(hosts.drawn.prompts);
-        *self.hosts.borrow_mut() = hosts;
+        *self.hosts.borrow_mut() = std::rc::Rc::new(hosts);
+        self.features_changed();
     }
 
-    pub(crate) fn hosts(&self) -> Hosts {
-        self.hosts.borrow().clone()
+    pub(crate) fn hosts(&self) -> std::rc::Rc<Hosts> {
+        std::rc::Rc::clone(&self.hosts.borrow())
     }
 }

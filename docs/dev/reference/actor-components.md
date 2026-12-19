@@ -27,7 +27,7 @@ Read on the player's PC from the game's own packs (`pack.rs`):
 
 The content stage writes a spec per new actor (`packs/<name>.txt`): text, a line a fact, `longshot content pack 1`
 first, then `name`, `from <actor>` and lines `component <ref> <patch file>`, `add-file <ref> <member>`,
-`add-from <ref> <actor>`, `remove <ref>` and `tree <id> <spec file> <member>` (plus model and skin lines other steps
+`add-from <ref> <actor>`, `component-from <ref> <actor> <patch file>`, `remove <ref>` and `tree <id> <spec file> <member>` (plus model and skin lines other steps
 read). The builder copies the pack of the `from` actor and makes the changes:
 
 - **a component change** patches the component's file under the new actor's name. A path may go through a reference
@@ -37,17 +37,21 @@ read). The builder copies the pack of the `from` actor and makes the changes:
   component's file, each add's donor files and each tree's member are reserved before any copy is named, a copy's name
   as soon as it is chosen), and the pack takes it as a new member (`sarc::Names`: SARC's name rules, no member of
   that name or hash); the file itself keeps its own name only where the pack has it once. A file reached again
-  through a reference a change already set to a copy is that copy, changed again. None free: `pack.made_twice`;
+  through a reference a change already set to a copy is that copy, changed again. None free: `PackError::MadeTwice`;
+- **component-from** is an `add-from` whose copy is changed as a component change is (`add: [{ ref, from, set }]` of
+  the modder's declaration, and what `holds` and a schedule make): the donor's component is copied under the new
+  actor's name and the patch file's changes are made in the copy. A reference the change goes through is copied for
+  this line alone (no other line's copy of the same source file is reused), under a name free in the pack;
 - **add**: `add-file` points a reference at a member the pack has; `add-from` copies another actor's component of that
   reference from its pack, with the files it needs (at most 32 adds an actor). Each add is planned first, its files by
   name and size. The changes' and the removals' files are put first, then the adds' (each read out of its donor a
   second time, only once the pack is known to take it: 512 writes with what is put, the later adds, the trees and the
-  ActorParam; 256 MiB. At that read a planned file the donor no longer has refuses the pack, `pack.not_in_donor`, and
-  so does a walk of the donor that finds other files or sizes than the plan's, `pack.donor_changed`), then the
+  ActorParam; 256 MiB. At that read a planned file the donor no longer has refuses the pack, `PackError::NotInDonor`, and
+  so does a walk of the donor that finds other files or sizes than the plan's, `PackError::DonorChanged`), then the
   trees'. The references the lines set are set in the spec's order, whatever order
   their files were put in. On a changed game actor (in place), of two lines setting one of its references, the later
   one's value is the one kept; on a new actor, a second line setting the same reference refuses the pack
-  (`pack.changed_twice`);
+  (`PackError::ChangedTwice`);
 - **remove**: the reference set to `""` (at most 32). A removal is **refused** when the actor's own behaviour trees
   have a node whose name holds the component's word as a CamelCase word (`LiftableRef`: a node
   `QueryLiftableIsBindState`); the error names the node and its tree. The game's code may still use a component no tree

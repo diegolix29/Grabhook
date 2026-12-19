@@ -39,6 +39,29 @@ static int fixture_main(int argc, char** argv) {
             confirm_back(a, b, &c, &k);
             NEED(c >= kSouth && c <= kNorth && k >= kSouth && k <= kNorth && c != k);
         }
+    {
+        const uint32_t cross = 1u << kSouth, circle = 1u << kEast;
+        NEED(menu_face_presses(cross, kSouth, kEast, true) == cross);
+        NEED(menu_face_presses(circle, kSouth, kEast, true) == circle);
+        NEED(menu_face_presses(cross | circle, kSouth, kEast, true) == circle);
+        NEED(menu_face_presses(cross | circle, kSouth, kEast, false) == (cross | circle));
+    }
+    {
+        int overrides = 0;
+        auto packed = [&] { ++overrides; return (4 << 13) | (1 << 12) | (kNorth << 8) | (kSouth << 4) | kEast; };
+        auto nintendo = [](int b) { return b ? kSouth : kEast; };
+        const auto insert = face_buttons(insert_face_route(true, true, false), packed, nintendo);
+        NEED(insert.confirm == kSouth && insert.back == kEast && insert.compact == kNorth &&
+              insert.face == 3 && insert.custom);
+        const auto debug = face_buttons(insert_face_route(false, true, false), packed, nintendo);
+        const auto placed = face_buttons(insert_face_route(false, false, false), packed, nintendo);
+        const auto popout = face_buttons(insert_face_route(true, true, true), packed, nintendo);
+        for (const auto& shared : {debug, placed, popout}) {
+            NEED(shared.confirm == kEast && shared.back == kSouth && shared.compact == -1 &&
+                  shared.face == -1 && !shared.custom);
+        }
+        NEED(overrides == 1);
+    }
     {   // (a held key repeats: after 0.35 s, 12 a second, 30 a second once held 1.5 s)
         HeldRepeats r;
         const int64_t ms = 1000000;
@@ -75,16 +98,22 @@ TEST_CASE("A and B confirm and go back; held keys repeat") {
     }
 }
 
-TEST_CASE("the Menu shortcut row, an older file's moved to Esc too, held keys repeat, presses by their moment") {
-    const std::string row = mod_setting(read_repo_file("game/mods/interface/mod.toml"), "menu_shortcut");
-    CHECK(toml_options(row) == std::vector<std::string>{"Insert or F1", "F1 only", "Insert, F1 or Esc"});
-    CHECK(toml_line(row, "default") == "2");
+TEST_CASE("the Open menu keybind and Esc's row, an older file's choices moved to them, held keys repeat, presses by their moment") {
+    const std::string mods = read_repo_file("game/mods/interface/mod.toml");
+    const std::string row = mod_setting(mods, "menu_shortcut");
+    CHECK(toml_line(row, "type") == "\"keybind\"");
+    CHECK(toml_line(row, "default") == "\"Insert\"");
+    CHECK(toml_line(row, "pad") == "\"home\"");
     CHECK(toml_line(row, "presetExempt") == "true");
-    CHECK(src_has(toml_line(row, "place"), "tab = \"controls\""));
-    CHECK(src_has(read_repo_file("game/crates/longshot-game/src/options_store.rs"),
-                  "if version < 5 && matches!(values.get(\"menu_shortcut\"), Some(Saved::Int(0))) {"));
+    CHECK(src_has(toml_line(row, "place"), "tab = \"controls_page\""));
+    const std::string esc = mod_setting(mods, "menu_esc");
+    CHECK(toml_line(esc, "default") == "true");
+    const std::string store = read_repo_file("game/crates/longshot-game/src/options_store.rs");
+    CHECK(src_has(store, "(\"menu_shortcut\", &[\"Insert or F1\", \"F1 only\", \"Insert, F1 or Esc\"]),"));
+    CHECK(src_has(store, "if version.is_none_or(|v| v < 5) && old.menu == Some(0) {"));
     CHECK(std::regex_search(read_repo_file("gpu/vk/vk_ui.cpp"), std::regex(R"(take_keys\(in, keys\);\s*repeat_keys\(in, keys, front, now\);)")));
     CHECK(src_has(read_repo_file("host/display.c"), "if (first && (counts || way_out)) hos_vk_note_key_press((unsigned)wp);"));
+    CHECK(src_has(read_repo_file("host/display.c"), "const int way_out = wp == VK_F1 || (int)wp == HOS_SETTING(menu_shortcut, VK_INSERT);"));
 }
 
 LS_SELF_MAIN(run_case)

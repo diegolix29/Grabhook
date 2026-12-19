@@ -115,7 +115,8 @@ pub fn panes(table: u64) -> HashMap<String, u64> {
     out
 }
 
-/// What the icons say of their map, and the pane they are drawn in: map space to the layout.
+/// What the icons say of their map, and the pane they are drawn in: map space to the layout. Every map layer places
+/// an icon at its spot divided by the pane's own scale ([`lm::PANE_SCALE_X`]), then the pane's transform draws it.
 #[must_use]
 pub fn map_to_layout(screen: u64, icons: u64) -> Option<Affine> {
     let f = |field: crate::mem::Field<f32>| field.read(icons);
@@ -129,8 +130,15 @@ pub fn map_to_layout(screen: u64, icons: u64) -> Option<Affine> {
         mirrored: lm::SCREEN_MIRRORED.read(screen) == Some(1),
     };
     let parent = lm::ICONS_PLACE_PARENT.read_ptr(icons)?;
-    let p = pane(parent)?;
-    let m = frame.to_pane()?.then(&Affine::from_pane(&p.m));
+    let own = Affine {
+        a: 1.0 / lm::PANE_SCALE_X.read(parent)?,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0 / lm::PANE_SCALE_Y.read(parent)?,
+        tx: 0.0,
+        ty: 0.0,
+    };
+    let m = frame.to_pane()?.then(&own).then(&Affine::from_pane(&pane(parent)?.m));
     m.finite().then_some(m)
 }
 
@@ -145,6 +153,38 @@ pub struct RawIcon {
     pub at: u64,
     /// A tick the game hides (a heart's, in a box).
     pub game_hidden: bool,
+    /// The save's flag that says a tick is taken; `None` for an icon of another kind, and for a tick the game never
+    /// draws (a Skulltula of no id, a heart with no actor or no name).
+    pub taken_by: Option<TickFlag>,
+}
+
+/// The save's flag a tick is taken by, which the ticks' update reads each frame: the game draws a tick only once it is
+/// taken, and then as done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TickFlag {
+    /// A Bool64bitKey flag, by a placement's id: a Gold Skulltula's own, a Piece of Heart's actor's.
+    Placement(u64),
+    /// The Bool of the chest a Piece of Heart is in, by the chest's id ([`crate::flags::chest_flag`]).
+    Chest(u64),
+    /// A Bool, by its name's hash.
+    Bool(u32),
+}
+
+/// The flag a Piece of Heart's tick at `at` is taken by, by its entry's [`lm::TICK_TAKEN_BY`].
+fn heart_flag(at: u64) -> Option<TickFlag> {
+    match lm::TICK_TAKEN_BY.read(at)? {
+        lm::TAKEN_BY_ACTOR => lm::TICK_ACTOR.read(at).filter(|&id| id != 0).map(TickFlag::Placement),
+        lm::TAKEN_BY_CHEST => lm::TICK_ACTOR.read(at).map(TickFlag::Chest),
+        // (a Bool's: the game looks in the BoolArray and the BoolExp flags too, which hold none of these names)
+        _ => {
+            let mut name = [0u8; lm::TICK_NAME_ROOM as usize - 1];
+            if !mem::read_bytes(lm::TICK_NAME.read(at)?, 0, &mut name) {
+                return None;
+            }
+            let name = name.split(|&b| b == 0).next().unwrap_or_default();
+            (!name.is_empty()).then(|| TickFlag::Bool(crate::flags::hash(name)))
+        }
+    }
 }
 
 fn spot(at: u64) -> Option<(u64, [f32; 2])> {
@@ -183,6 +223,7 @@ pub fn read_icons(icons: u64, places: u64) -> Vec<RawIcon> {
                 floor: fl(lm::SPOT_FLOOR.read(at)),
                 at,
                 game_hidden: false,
+                taken_by: None,
             });
         }
     }
@@ -196,7 +237,13 @@ pub fn read_icons(icons: u64, places: u64) -> Vec<RawIcon> {
             _ => GameIconKind::Other,
         };
         let game_hidden = kind == GameIconKind::Heart && lm::TICK_INVISIBLE.read(at) == Some(1);
-        out.push(RawIcon { kind, id, xz, floor: fl(lm::TICK_FLOOR.read(at)), at, game_hidden });
+        let taken_by = match kind {
+            // (a Skulltula of no id is never drawn)
+            GameIconKind::Skull => (id != 0).then_some(TickFlag::Placement(id)),
+            GameIconKind::Heart => heart_flag(at),
+            _ => None,
+        };
+        out.push(RawIcon { kind, id, xz, floor: fl(lm::TICK_FLOOR.read(at)), at, game_hidden, taken_by });
     }
     let (a, n) = list(icons, lm::ICONS_TABLET_COUNT, lm::ICONS_TABLET_CAP, lm::ICONS_TABLETS);
     for i in 0..n {
@@ -209,6 +256,7 @@ pub fn read_icons(icons: u64, places: u64) -> Vec<RawIcon> {
                 floor: fl(lm::SPOT_FLOOR.read(at)),
                 at,
                 game_hidden: false,
+                taken_by: None,
             });
         }
     }
@@ -216,14 +264,30 @@ pub fn read_icons(icons: u64, places: u64) -> Vec<RawIcon> {
         && let Some((id, xz)) = spot(icons + lm::ICONS_BOSS)
     {
         let floor = fl(lm::ICONS_BOSS_FLOOR.read(icons));
-        out.push(RawIcon { kind: GameIconKind::Boss, id, xz, floor, at: icons + lm::ICONS_BOSS, game_hidden: false });
+        out.push(RawIcon {
+            kind: GameIconKind::Boss,
+            id,
+            xz,
+            floor,
+            at: icons + lm::ICONS_BOSS,
+            game_hidden: false,
+            taken_by: None,
+        });
     }
     if let Some(a) = lm::ICONS_PLACES.read_ptr(icons) {
         for i in 0..places.min(u64::from(lm::ICONS_PLACE_CAP.read(icons).unwrap_or(0))) {
             let at = a + i * lm::PLACE_STRIDE;
             if let Some((id, xz)) = spot(at) {
                 let floor = fl(lm::SPOT_FLOOR.read(at));
-                out.push(RawIcon { kind: GameIconKind::Facility, id, xz, floor, at, game_hidden: false });
+                out.push(RawIcon {
+                    kind: GameIconKind::Facility,
+                    id,
+                    xz,
+                    floor,
+                    at,
+                    game_hidden: false,
+                    taken_by: None,
+                });
             }
         }
     }
@@ -299,5 +363,130 @@ pub fn init_names(array: u64, from: u32, to: u32) {
         let _ = lm::NAME_CAP.write(at, lm::NAME_ROOM);
         let _ = mem::write::<u8>(at, lm::NAME_INLINE, 0);
         let _ = mem::write::<u8>(at, lm::NAME_END, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCREEN: u64 = 0x8f10_0000;
+    const ICONS: u64 = 0x8f20_0000;
+    const PARENT: u64 = 0x8f30_0000;
+
+    /// A field page's frame: 960 layout px across a 300 m picture centred at (-5, -12).
+    const FRAME: MapFrame = MapFrame {
+        origin: [-5.0, -12.0],
+        scale: 300.0,
+        across: 960.0,
+        up: 1.0,
+        zoom: 1.0,
+        offset: [0.0, 0.0],
+        mirrored: false,
+    };
+
+    /// A map screen whose icons hold [`FRAME`], placed in a parent pane drawn at `drawn` and of its own scale `own`.
+    fn fake_map(drawn: Affine, own: [f32; 2]) {
+        host_sys::fake::reset();
+        host_sys::fake::map(SCREEN, 0x3000);
+        host_sys::fake::map(ICONS, 0x500);
+        host_sys::fake::map(PARENT, lm::PANE_STRIDE as usize);
+        let _ = lm::ICONS_PLACE_PARENT.write(ICONS, PARENT);
+        for (field, v) in [
+            (lm::ICONS_ORIGIN_X, FRAME.origin[0]),
+            (lm::ICONS_ORIGIN_Y, FRAME.origin[1]),
+            (lm::ICONS_SCALE, FRAME.scale),
+            (lm::ICONS_ACROSS, FRAME.across),
+            (lm::ICONS_UP, FRAME.up),
+            (lm::ICONS_ZOOM, FRAME.zoom),
+            (lm::ICONS_OFFSET_X, FRAME.offset[0]),
+            (lm::ICONS_OFFSET_Z, FRAME.offset[1]),
+        ] {
+            let _ = field.write(ICONS, v);
+        }
+        fake_pane(PARENT, drawn);
+        let _ = lm::PANE_SCALE_X.write(PARENT, own[0]);
+        let _ = lm::PANE_SCALE_Y.write(PARENT, own[1]);
+    }
+
+    /// The pane at `at` drawn at `drawn`.
+    fn fake_pane(at: u64, drawn: Affine) {
+        let mut m = [0.0f32; lm::PANE_TRANSFORM_FLOATS];
+        (m[0], m[1], m[3], m[4], m[9], m[10]) = (drawn.a, drawn.b, drawn.c, drawn.d, drawn.tx, drawn.ty);
+        let bytes: Vec<u8> = m.iter().flat_map(|v| v.to_le_bytes()).collect();
+        host_sys::fake::write(at + lm::PANE_TRANSFORM, &bytes);
+    }
+
+    /// #4048 item 3: a field's minimap, its pane drawn at half its size and of its own scale 0.5, draws 960 / 300 =
+    /// 3.2 units a metre (as seen in the game); the pause map's pane, of scale 1, draws what it is drawn at; one scaled
+    /// unevenly divides each way. The page's centre is the pane's origin whatever the scale.
+    #[test]
+    fn an_icon_is_placed_by_its_parent_panes_own_scale() {
+        let drawn = Affine { a: 0.5, b: 0.0, c: 0.0, d: 0.5, tx: 1456.0, ty: -230.0 };
+        let centre = [FRAME.origin[0], FRAME.origin[1]];
+        for (own, per_metre) in [([0.5, 0.5], [3.2, 3.2]), ([1.0, 1.0], [1.6, 1.6]), ([0.5, 0.25], [3.2, 6.4])] {
+            fake_map(drawn, own);
+            let m = map_to_layout(SCREEN, ICONS).expect("a transform");
+            let at = |dx: f32, dz: f32| m.apply([centre[0] + dx, centre[1] + dz]);
+            let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+            let (c, x, z) = (at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0));
+            assert!(near(c[0], drawn.tx) && near(c[1], drawn.ty), "{own:?}: the centre at {c:?}");
+            assert!(
+                near(x[0] - c[0], per_metre[0]) && near(c[1] - z[1], per_metre[1]),
+                "{own:?}: {x:?}, {z:?} from {c:?}"
+            );
+        }
+    }
+
+    /// A minimap's transform is its pane's alone, whatever its place slots hold: its places drawn where the game draws
+    /// them, then the entries a mod's markers no longer use put away, which the game draws clamped into the corner
+    /// towards the put-away spot.
+    #[test]
+    fn a_minimaps_transform_stays_when_its_places_are_put_away() {
+        const SLOTS: u64 = 0x8f40_0000;
+        const PLACES: u64 = 0x8f50_0000;
+        const PARTS: u64 = 0x9000_0000;
+        const N: u64 = 8;
+        let drawn = Affine { a: 0.5, b: 0.0, c: 0.0, d: 0.5, tx: 1456.0, ty: -230.0 };
+        fake_map(drawn, [0.5, 0.5]);
+        let _ = lm::SCREEN_IS_MINIMAP.write(SCREEN, 1);
+        host_sys::fake::map(SLOTS, 0x1000);
+        host_sys::fake::map(PLACES, (N * lm::PLACE_STRIDE) as usize);
+        let _ = lm::ICONS_PLACE_SLOTS.write(ICONS, SLOTS);
+        let _ = lm::ICONS_PLACE_SLOT_COUNT.write(ICONS, N as u32);
+        let _ = lm::ICONS_PLACES.write(ICONS, PLACES);
+        let _ = lm::ICONS_PLACE_COUNT.write(ICONS, N as i32);
+        let local = FRAME.to_pane().expect("a frame");
+        let place = |i: u64, spot: [f32; 2], at: [f32; 2]| {
+            let (slot, part) = (SLOTS + 0x100 + 0x40 * i, PARTS + 0x1000 * i);
+            host_sys::fake::write_u64(SLOTS + 8 * i, slot);
+            let _ = lm::SLOT_SHOWN.write(slot, 1);
+            let _ = lm::SLOT_PART.write(slot, part);
+            let _ = lm::SPOT_X.write(PLACES + i * lm::PLACE_STRIDE, spot[0]);
+            let _ = lm::SPOT_Z.write(PLACES + i * lm::PLACE_STRIDE, spot[1]);
+            fake_pane(part + lm::PLACE_PART_PANE, Affine { a: 0.0, b: 0.0, c: 0.0, d: 0.0, tx: at[0], ty: at[1] });
+        };
+        for i in 0..N {
+            host_sys::fake::map(PARTS + 0x1000 * i, 0x1000);
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let spot = |i: u64| [FRAME.origin[0] + 12.0 * i as f32, FRAME.origin[1] - 9.0 * i as f32];
+        for i in 0..N {
+            let l = local.apply(spot(i));
+            place(i, spot(i), drawn.apply([l[0] / 0.5, l[1] / 0.5]));
+        }
+        let shown = map_to_layout(SCREEN, ICONS).expect("a transform");
+        for i in 2..N {
+            place(i, super::super::PUT_AWAY, drawn.apply([140.0, -140.0]));
+        }
+        assert_eq!(map_to_layout(SCREEN, ICONS), Some(shown));
+        let (a, b) = (shown.apply(FRAME.origin), shown.apply([FRAME.origin[0] + 1.0, FRAME.origin[1]]));
+        assert!((b[0] - a[0] - 3.2).abs() < 1e-3, "{a:?} to {b:?}");
+    }
+
+    #[test]
+    fn a_parent_pane_of_no_scale_places_nothing() {
+        fake_map(Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 }, [0.0, 0.5]);
+        assert_eq!(map_to_layout(SCREEN, ICONS), None);
     }
 }

@@ -112,6 +112,10 @@ impl Level {
 pub struct Settings {
     /// The game is built for Windows (on Windows, or `RX_TARGET=windows` with llvm-mingw).
     pub windows: bool,
+    /// The game is built for macOS (on macOS).
+    pub macos: bool,
+    /// The macOS game's architecture: the builder's own, `arm64` or `x86_64`.
+    pub arch: String,
     /// `LONGSHOT_MINGW`: llvm-mingw's folder, whose clang, headers and libraries build the Windows game.
     pub mingw: Option<PathBuf>,
     /// `LONGSHOT_LLVM`: the Linux compiler's folder (`bin/clang`, `bin/ld.lld`): the builder's tools/llvm (build-driver's
@@ -142,6 +146,17 @@ pub struct Settings {
     pub sdl2: Option<PathBuf>,
     /// `LONGSHOT_SDL_DIR`: the folder of `SDL2.dll` and `SDL3.dll` for a Windows game (else the tree's third_party/sdl2).
     pub sdl_dir: Option<PathBuf>,
+    /// `LONGSHOT_SDL3`: `libSDL3.0.dylib` for a macOS game whose SDL2 is the compat library.
+    pub sdl3: Option<PathBuf>,
+    /// `LONGSHOT_MOLTENVK`: the approved `libMoltenVK.dylib` for a macOS game.
+    pub moltenvk: Option<PathBuf>,
+    /// `LONGSHOT_VULKAN_LOADER`: `libvulkan.1.dylib` for a macOS game (else MoltenVK is loaded directly).
+    pub vulkan_loader: Option<PathBuf>,
+    /// `LONGSHOT_KOSMICKRISP`: `libvulkan_kosmickrisp.dylib` for a macOS arm64 game through the loader.
+    pub kosmickrisp: Option<PathBuf>,
+    /// `LONGSHOT_OPENXR`: the folder of Khronos' OpenXR loader to put beside the game
+    /// ([`crate::OPENXR_LOADER_DLL`], [`crate::OPENXR_LOADER_SO`]: tools.lock's `openxr`); none, no loader beside it.
+    pub openxr: Option<PathBuf>,
     /// `LONGSHOT_NGX_SDK`: NVIDIA's NGX SDK (DLSS).
     pub ngx_sdk: Option<PathBuf>,
     /// `LONGSHOT_SL_SDK`: NVIDIA Streamline's SDK, a developer's (DLSS Frame Generation through Streamline, Windows),
@@ -163,7 +178,7 @@ pub struct Settings {
     pub a64_rt_o2: bool,
     /// The lifted units' level (`LONGSHOT_IR_LEVEL`, O1).
     pub ir_level: Level,
-    /// `RX_COLD_OPT`: the level of the units of the functions the guest profile saw never run (`lifted_cold_*`, O0).
+    /// `RX_COLD_OPT`: the level of the units of the functions the guest profile saw never run (`lifted_cold_*`, O1).
     pub cold_level: Level,
     /// `RX_GAME_MODULE`: the game's link ([`GameLink`]).
     pub game_link: GameLink,
@@ -204,6 +219,13 @@ impl Settings {
     /// The switches as `get` gives each variable (a test's table).
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Settings {
         let windows = cfg!(windows) || get("RX_TARGET").is_some_and(|t| t.eq_ignore_ascii_case("windows"));
+        // (macOS is built on macOS alone, for the builder's own architecture: plan.rs's cx16 and the LLVM build key on it)
+        let macos = !windows && cfg!(target_os = "macos");
+        let arch = if macos {
+            if cfg!(target_arch = "aarch64") { "arm64".into() } else { "x86_64".into() }
+        } else {
+            "x86_64".into()
+        };
         let home = get(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default();
         let emsdk = path(get("EMSDK")).unwrap_or_else(|| {
             if cfg!(windows) { PathBuf::from(r"C:\emsdk") } else { PathBuf::from(home).join("emsdk") }
@@ -217,6 +239,8 @@ impl Settings {
         };
         Settings {
             windows,
+            macos,
+            arch,
             mingw: if windows { path(get("LONGSHOT_MINGW")) } else { None },
             llvm: path(get("LONGSHOT_LLVM")),
             emsdk,
@@ -232,8 +256,16 @@ impl Settings {
             shaderc: path(get("LONGSHOT_SHADERC")),
             cargo: path(get("LONGSHOT_CARGO")),
             rust_store_mb: get("LONGSHOT_RUST_STORE_MB").and_then(|v| v.trim().parse().ok()),
-            sdl2: path(get("LONGSHOT_SDL2")).map(|p| if p.is_dir() { p.join("libSDL2-2.0.so.0") } else { p }),
+            // (a folder: the target's library in it, the name the game folder takes it by: build-compile lib.rs)
+            sdl2: path(get("LONGSHOT_SDL2")).map(|p| {
+                if p.is_dir() { p.join(if macos { "libSDL2-2.0.0.dylib" } else { "libSDL2-2.0.so.0" }) } else { p }
+            }),
             sdl_dir: path(get("LONGSHOT_SDL_DIR")),
+            sdl3: path(get("LONGSHOT_SDL3")),
+            moltenvk: path(get("LONGSHOT_MOLTENVK")),
+            vulkan_loader: path(get("LONGSHOT_VULKAN_LOADER")),
+            kosmickrisp: path(get("LONGSHOT_KOSMICKRISP")),
+            openxr: path(get("LONGSHOT_OPENXR")),
             ngx_sdk: path(get("LONGSHOT_NGX_SDK")),
             sl_sdk: path(get("LONGSHOT_SL_SDK")),
             fsr: get("LONGSHOT_FSR").as_deref() == Some("1"),
@@ -245,7 +277,7 @@ impl Settings {
             // (on unless set off)
             a64_rt_o2: get("RX_A64_RT_O2").is_none_or(|v| build_core::switch(&v) != Some(false)),
             ir_level: level("LONGSHOT_IR_LEVEL", Level::O1),
-            cold_level: level("RX_COLD_OPT", Level::O0),
+            cold_level: level("RX_COLD_OPT", Level::O1),
             game_link: GameLink::parse(get("RX_GAME_MODULE").as_deref()),
             hot_split: crate::hotsplit::on(get("LONGSHOT_HOT_SPLIT").as_deref()),
             mem_gate: get("LONGSHOT_MEM_GATE").as_deref() != Some("0"),
@@ -370,20 +402,29 @@ mod tests {
     fn the_switches_read_from_the_environment() {
         let s = settings(&[]);
         assert!(s.a64_rt_o2 && s.mem_gate);
-        assert_eq!((s.hot_level, s.ir_level, s.cold_level), (Level::O2, Level::O1, Level::O0));
+        assert_eq!((s.hot_level, s.ir_level, s.cold_level), (Level::O2, Level::O1, Level::O1));
         let s = settings(&[
-            ("RX_COLD_OPT", "O1"),
+            ("RX_COLD_OPT", "O0"),
             ("RX_HOT_OPT", "O1"),
             ("RX_VK_PGO", "/p.profdata"),
             ("RX_A64_RT_O2", ""),
             ("LONGSHOT_IR_LEVEL", "-O2"),
             ("LONGSHOT_THIRD_PARTY_OBJECTS", "0"),
         ]);
-        assert_eq!((s.hot_level, s.ir_level, s.cold_level), (Level::O1, Level::O2, Level::O1));
+        assert_eq!((s.hot_level, s.ir_level, s.cold_level), (Level::O1, Level::O2, Level::O0));
         assert_eq!(s.vk_pgo, Pgo::Use("/p.profdata".into()));
         assert!(!s.a64_rt_o2, "RX_A64_RT_O2 set but empty is off");
         assert_eq!(s.third_party_objects, Some(None));
         assert_eq!(settings(&[("RX_VK_PGO", "gen")]).vk_pgo, Pgo::Generate);
+    }
+
+    #[test]
+    fn the_openxr_loader_s_folder_is_its_variable_s() {
+        assert_eq!(settings(&[]).openxr, None);
+        assert_eq!(
+            settings(&[("LONGSHOT_OPENXR", "/t/openxr")]).openxr.as_deref(),
+            Some(std::path::Path::new("/t/openxr"))
+        );
     }
 
     #[test]

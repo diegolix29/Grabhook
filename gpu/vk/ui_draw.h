@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MKW_UI_VERSION 18u
+#define MKW_UI_VERSION 19u
 
 /* a quad's kind */
 #define MKW_UI_QUAD_SHAPE 0u    /* a rounded rect: its fill, and its border inside its edge (a width a side) */
@@ -81,6 +81,9 @@
 #define MKW_UI_OUT_PAD 512u          /* the last input was the controller: the controller's look (the menu's controller bar) */
 #define MKW_UI_OUT_DROPDOWN 1024u    /* a Choice is open as a dropdown: Up/Down move, Confirm picks, Back closes */
 #define MKW_UI_OUT_LISTENS 2048u     /* a Keybind listens: every key is sent, the modifiers and Caps Lock too */
+#define MKW_UI_OUT_LISTENS_PAD 4096u /* with LISTENS: it is a pad Keybind, which takes the controller's buttons (the game's
+                                        read of them, not the renderer's: longshot-game menu_input.rs) and no key but
+                                        Esc and Delete; the controller's moves are none meanwhile */
 /* the cursor's shape the UI asks for (MkwUiOutput.cursor; input.rs's cursor): what a click under the pointer does */
 #define MKW_UI_CURSOR_DEFAULT 0u      /* the arrow: nothing to click, the keys' or the pad's mode, a disabled control */
 #define MKW_UI_CURSOR_POINTER 1u      /* a hand: a click works (a button, a checkbox, a choice, a slider, a tab...) */
@@ -91,6 +94,7 @@
 #define MKW_UI_CURSOR_NWSE_RESIZE 6u  /* a window's grip */
 #define MKW_UI_CURSOR_MOVE 7u         /* a window dragged */
 #define MKW_UI_CURSOR_CROSSHAIR 8u
+#define MKW_UI_CURSOR_NONE 9u         /* none: the pointer hidden (over the pause map while its own cursor is on) */
 /* the mouse's buttons */
 #define MKW_UI_BUTTON_LEFT 1u
 #define MKW_UI_BUTTON_RIGHT 2u
@@ -206,7 +210,7 @@ typedef struct MkwUiInput {
     uint32_t nav;             /* MKW_UI_NAV_* */
     float wheel[2];           /* lines, y up positive */
     float dt;                 /* seconds since the last present */
-    uint32_t glyphs;          /* 0 keyboard, 1 Xbox, 2 PlayStation, 3 Switch, 4 Steam Deck */
+    uint32_t glyphs;          /* low byte: family; nibbles at 8, 12, 16: one-based Confirm, Back, Compact */
     const uint16_t *keys;     /* Windows key codes pressed this present */
     const uint8_t *text;      /* typed UTF-8, ntext bytes, not NUL-terminated */
     const uint8_t *compose;   /* the IME's composition, UTF-8 (ncompose 0: none) */

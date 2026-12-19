@@ -10,10 +10,7 @@
 //! - the IR: `--sync-all-at-calls`, `--mark-each`, `--no-simplify`, `--watch-stores` (the write-watch's stores, as
 //!   `LONGSHOT_WATCH_STORES=1` makes a build's: docs/dev/reference/reverse-engineering.md); `--split-over
 //!   N` (a function of more mid IR instructions is split into pieces for the compiler; 0: none) and `--split-piece N`
-//!   (about how many a piece holds); the hot units' float slow paths have no middle path by default, as a build
-//!   has none: `--fp-nan-mid` lifts with it, as a build with `LONGSHOT_FP_NAN_MID=1` (the log counts them),
-//!   `--fp-nan-mid-skip <entries>` (with it) leaves those functions out (`LONGSHOT_FP_NAN_MID_SKIP`'s list), and
-//!   `--no-fp-nan-mid` (the default) is kept for scripts that name it; the hot units made for LLVM's hot-cold splitting
+//!   (about how many a piece holds); the hot units made for LLVM's hot-cold splitting
 //!   as the build makes them, by `LONGSHOT_HOT_SPLIT` (on unless `0`) and `LONGSHOT_HOT_SPLIT_SKIP`, or `--hot-split`
 //!   (on), `--no-hot-split` (off) and `--hot-split-skip <list>` over them; the float fast paths of an add, subtract,
 //!   multiply, divide, fused multiply-add and square root without their check as the build makes them, by
@@ -41,7 +38,6 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let (mut work, mut repo, mut exefs) = (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
     let (mut share, mut max, mut profile, mut generate) = (0.95, 4000, None::<PathBuf>, false);
     let mut json = false;
-    let (mut mid_on, mut mid_off) = (false, false);
     // (unset: the environment's, as the build reads it)
     let (mut hot_split, mut hot_split_skip) = (None::<&str>, None::<String>);
     let mut native = None::<bool>;
@@ -76,14 +72,6 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--slim" => slim = Some(value("a list of parts")?),
             "--mark-each" => o.mark_each = true,
             "--no-simplify" => o.no_simplify = true,
-            "--fp-nan-mid" => mid_on = true,
-            "--no-fp-nan-mid" => mid_off = true,
-            "--fp-nan-mid-skip" => {
-                let list = value("a list of entries")?;
-                let skip = build_driver::stages::fp_nan_mid(Some("1"), Some(&list)).map_err(|e| e.to_string())?;
-                mid_on = true;
-                o.fp_nan_mid.get_or_insert_with(Default::default).extend(skip.unwrap_or_default());
-            }
             "--split-over" => o.split.over = number(value("a number")?)? as usize,
             "--split-piece" => o.split.piece = number(value("a number")?)?.max(1) as usize,
             "--unit-cost" => o.sizing.budget = number(value("a number")?)?.max(1),
@@ -107,14 +95,6 @@ fn parse(args: &[String]) -> Result<Args, String> {
             }
             other => return Err(format!("unknown argument {other:?}")),
         }
-    }
-    if mid_off {
-        if mid_on {
-            return Err("--no-fp-nan-mid and --fp-nan-mid or --fp-nan-mid-skip: one or the other".into());
-        }
-        o.fp_nan_mid = None;
-    } else if mid_on {
-        o.fp_nan_mid.get_or_insert_with(Default::default);
     }
     if let Some(w) = work {
         if o.image.as_os_str().is_empty() {
@@ -173,7 +153,7 @@ pub fn run(args: &[String]) -> ExitCode {
 
 /// The lift, the work folder of its gen/ held as a build holds it: a compile checks the lift's runtime header against its
 /// tree under that lock and then reads the units, so a lift here waits for no one but may not replace them in between
-/// ([`build_core::lock::WorkLock`]; another build there: refused). Only a work folder's gen/ (the one `dev compile --work`
+/// ([`build_base::lock::WorkLock`]; another build there: refused). Only a work folder's gen/ (the one `dev compile --work`
 /// reads): a lift into another folder holds no one off. A lift whose image is not there answers so first, with no lift
 /// run and no folder or lock made; the lift checks the image again under the lock. A gen/ named through a file is
 /// refused at once (gen_not_a_folder), as is one whose path ends in `..` (gen_path_ends_in_parent: on Linux and macOS a
@@ -204,7 +184,7 @@ fn lift(o: &LiftOptions, r: &Reporter) -> build_core::Result<()> {
             ),
         ));
     }
-    let _lock = match work_of(&o.gen_dir).map(|w| build_core::lock::WorkLock::take(&w)) {
+    let _lock = match work_of(&o.gen_dir).map(|w| build_base::lock::WorkLock::take(&w)) {
         Some(Err(e)) if e.code() == "work_folder_busy" => return Err(e),
         Some(Ok(lock)) => Some(lock),
         Some(Err(_)) | None => None,
@@ -234,7 +214,6 @@ fn work_of(gen_dir: &std::path::Path) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::parse;
-    use std::collections::BTreeSet;
 
     #[test]
     fn a_lift_alone_holds_its_work_folder_as_a_build_does() {
@@ -253,7 +232,7 @@ mod tests {
         };
         let s = |p: std::path::PathBuf| p.to_str().unwrap().to_string();
         let (w, image, gen_dir, other) = (s(d.clone()), s(d.join("image")), s(d.join("gen")), s(d.join("gen-a")));
-        let held = build_core::lock::WorkLock::take(&d).unwrap();
+        let held = build_base::lock::WorkLock::take(&d).unwrap();
         let busy = (code(&["--work", &w]), code(&["--image", &image, "--gen", &gen_dir]));
         let elsewhere = code(&["--image", &image, "--gen", &other]);
         // (a gen/ named through a file: Windows takes `..` off by name, so it is the work folder's gen/ and held off; on
@@ -284,7 +263,7 @@ mod tests {
         let made = d.join("gen").exists();
         drop(held);
         // (a test of this process that starts a program at that moment holds a copy of the lock's file between its fork
-        // and its exec: a few tries, as build-core's lock test allows)
+        // and its exec: a few tries, as build-base's lock test allows)
         let mut free = code(&["--work", &w]);
         for _ in 0..50 {
             if free != "work_folder_busy" {
@@ -365,22 +344,6 @@ mod tests {
         if let Some(linked) = linked {
             assert!(ends(&linked, "linked"), "a linked gen/: the folder the link is in, {linked:?}");
         }
-    }
-
-    fn mid(args: &[&str]) -> Result<Option<BTreeSet<u64>>, String> {
-        let mut all: Vec<String> = ["--work", "w"].iter().map(|s| s.to_string()).collect();
-        all.extend(args.iter().map(|s| s.to_string()));
-        parse(&all).map(|a| a.o.fp_nan_mid)
-    }
-
-    #[test]
-    fn the_float_middle_path_is_off_by_default_as_in_a_build_and_on_with_fp_nan_mid() {
-        assert_eq!(mid(&[]).unwrap(), None, "off by default");
-        assert_eq!(mid(&["--fp-nan-mid"]).unwrap(), Some(BTreeSet::new()), "on");
-        assert_eq!(mid(&["--fp-nan-mid-skip", "f_81c7f880"]).unwrap(), Some(BTreeSet::from([0x81c7_f880])));
-        assert_eq!(mid(&["--no-fp-nan-mid"]).unwrap(), None, "off");
-        assert!(mid(&["--no-fp-nan-mid", "--fp-nan-mid-skip", "f_1"]).is_err());
-        assert!(mid(&["--fp-nan-mid", "--no-fp-nan-mid"]).is_err());
     }
 
     #[test]
